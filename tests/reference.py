@@ -5,22 +5,41 @@ sparse attention during prefill. With them switched off it runs plain MLX ops,
 which is the math our engine also uses today.
 """
 
+import json
+import tempfile
 from pathlib import Path
 
 import mlx.core as mx
+import numpy as np
 from mlx.utils import tree_flatten
 
 DATA = Path(__file__).parent / "data"
 
 
 def load_pair(model_dir):
-    """The reference and our model, sharing one copy of the weights in memory."""
+    """The reference and our model, sharing one copy of the weights in memory.
+
+    Ours loads first (breakaway.load reads in pieces and drops each piece's file
+    pages); the reference is then built lazily on our arrays. Tables are in memory
+    here (map_host=False): the reference gathers table rows on the GPU, which makes a
+    mapped table wholly resident (+11.5 GB wired), so a mapped pair is larger, not
+    smaller. The mapped default is checked against this pair bit for bit
+    (tests/test_load.py).
+    """
     from mlx_lm import load as load_reference
 
     from breakaway.load import load
 
-    ref, tokenizer = load_reference(str(model_dir))
-    ours = load(model_dir, weights=dict(tree_flatten(ref.parameters())))
+    ours = load(model_dir, map_host=False)
+    ref, tokenizer = load_reference(str(model_dir), lazy=True)
+    ref.load_weights(tree_flatten(ours.parameters()), strict=True)
+    # Make the weights resident on the GPU in small steps before any test sends a
+    # 2,000-token call: a first big call doing it at once swapped near the limit.
+    from breakaway.engine import prefill
+
+    warm = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2048])[None]
+    prefill(ours, warm, ours.make_cache(2048), 512)
+    mx.clear_cache()
     return ref, ours, tokenizer
 
 
@@ -60,21 +79,87 @@ def our_step(ours, max_len: int = 4096, chunk: int = 0):
     return step
 
 
-def teacher_forced_logprobs(step, ids: mx.array, prefill: int) -> mx.array:
+ROWS = 128  # positions per piece when scoring: keeps temporaries ~0.1 GB at a 247k vocab
+
+
+def _disk_rows(T: int, V: int) -> np.memmap:
+    """A (T, V) float32 array in a temporary file (removed when the array is): its
+    pages are file pages the OS can drop under pressure instead of swapping. Two
+    full sets of log-probabilities next to the 31 GB pair swapped a 48 GB machine."""
+    with tempfile.NamedTemporaryFile(prefix="logprobs-", suffix=".f32") as f:
+        return np.memmap(f.name, dtype=np.float32, mode="w+", shape=(T, V))
+
+
+def _log_softmax(logits: mx.array) -> mx.array:
+    logits = logits.astype(mx.float32)
+    return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+
+def teacher_forced_logprobs(step, ids: mx.array, prefill: int) -> np.ndarray:
     """Next-token log-probabilities at every position of `ids` (1, T), float32.
 
     The first `prefill` tokens go in one call (the prompt path), the rest one
-    token per call (the decode path). Returns (T, vocab).
+    token per call (the decode path). Returns (T, vocab) as a numpy array on disk
+    (see _disk_rows); each row is computed exactly as on a whole array.
     """
-    out = []
-    logits = step(ids[:, :prefill])[0].astype(mx.float32)
-    out.append(logits - mx.logsumexp(logits, axis=-1, keepdims=True))
-    mx.eval(out[-1])
+    logits = step(ids[:, :prefill])[0]
+    mx.eval(logits)
+    out = _disk_rows(ids.shape[1], logits.shape[-1])
+    for s in range(0, prefill, ROWS):
+        e = min(s + ROWS, prefill)
+        out[s:e] = np.array(_log_softmax(logits[s:e]))
+    del logits
     for t in range(prefill, ids.shape[1]):
-        logits = step(ids[:, t : t + 1])[0].astype(mx.float32)
-        out.append(logits - mx.logsumexp(logits, axis=-1, keepdims=True))
-        mx.eval(out[-1])
-    return mx.concatenate(out, axis=0)
+        out[t] = np.array(_log_softmax(step(ids[:, t : t + 1])[0]))[0]
+    return out
+
+
+LONG_WINDOWS = (8192, 16384, 32768, 65536)  # long-context windows start here
+LONG_STEPS = 300  # one-token steps per window
+
+
+def teacher_forced_windows(feed, step, ids: mx.array, windows=LONG_WINDOWS, n: int = LONG_STEPS) -> list:
+    """Teacher-forced log-probabilities in windows of one long sequence.
+
+    For each start P: the prompt path brings the sequence to P (`feed(ids)`: any
+    number of tokens, returns the last logits), then `n` one-token calls
+    (`step(ids)`) consume tokens P..P+n-1. Returns, per window, (n + 1, vocab)
+    log-probabilities for positions P-1..P+n-1, paired with ids[P-1 : P+n].
+    """
+    out, pos = [], 0
+    for P in windows:
+        lp = [feed(ids[:, pos:P])[0, -1:].astype(mx.float32)]
+        for t in range(P, P + n):
+            lp.append(step(ids[:, t : t + 1])[0].astype(mx.float32))
+            mx.eval(lp[-1])
+        lp = mx.concatenate(lp, axis=0)
+        lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
+        mx.eval(lp)
+        out.append((lp, ids[:, P - 1 : P + n]))
+        pos = P + n
+    return out
+
+
+def chunked_feed(call, chunk: int):
+    """A feed for teacher_forced_windows: `call(ids)` on chunks, each evaluated."""
+
+    def feed(ids):
+        last = None
+        for s in range(0, ids.shape[1], chunk):
+            last = call(ids[:, s : s + chunk])[:, -1:]
+            mx.eval(last)
+        return last
+
+    return feed
+
+
+def quality_windows(base: list, other: list) -> dict:
+    """quality() over several windows from teacher_forced_windows, pooled: each
+    window's last position is dropped on its own (it predicts a token outside it)."""
+    a = mx.concatenate([lp[:-1] for lp, _ in base])
+    b = mx.concatenate([lp[:-1] for lp, _ in other])
+    target = mx.concatenate([ids[0, 1:] for _, ids in base])[None]
+    return _quality(a, b, target[0, :, None])
 
 
 def quality(base: mx.array, other: mx.array, ids: mx.array) -> dict:
@@ -82,15 +167,27 @@ def quality(base: mx.array, other: mx.array, ids: mx.array) -> dict:
 
     Position t predicts token t + 1, so the last position is not scored.
     """
-    a, b = base[:-1], other[:-1]
-    target = ids[0, 1:, None]
-    nll_a = -mx.take_along_axis(a, target, axis=-1).mean()
-    nll_b = -mx.take_along_axis(b, target, axis=-1).mean()
-    kl = (mx.exp(a) * (a - b)).sum(axis=-1)  # KL(base || other) per position
+    return _quality(base[:-1], other[:-1], ids[0, 1:, None])
+
+
+def _quality(a, b, target: mx.array) -> dict:
+    """a, b: (N, vocab) log-probabilities (mx arrays or numpy arrays on disk). Per-
+    position values are computed ROWS positions at a time, then reduced exactly as
+    on whole arrays."""
+    nll_a, nll_b, kl, same = [], [], [], []
+    for s in range(0, a.shape[0], ROWS):
+        x, y, t = mx.array(a[s : s + ROWS]), mx.array(b[s : s + ROWS]), target[s : s + ROWS]
+        nll_a.append(-mx.take_along_axis(x, t, axis=-1))
+        nll_b.append(-mx.take_along_axis(y, t, axis=-1))
+        kl.append((mx.exp(x) * (x - y)).sum(axis=-1))  # KL(base || other) per position
+        same.append(mx.argmax(x, -1) == mx.argmax(y, -1))
+        mx.eval(nll_a[-1], nll_b[-1], kl[-1], same[-1])
+    nll_a, nll_b = mx.concatenate(nll_a).mean(), mx.concatenate(nll_b).mean()
+    kl, same = mx.concatenate(kl), mx.concatenate(same)
     kl_sorted = mx.sort(kl)
     return {
         "positions": int(a.shape[0]),
-        "top1_agreement": (mx.argmax(a, -1) == mx.argmax(b, -1)).astype(mx.float32).mean().item(),
+        "top1_agreement": same.astype(mx.float32).mean().item(),
         "perplexity_base": mx.exp(nll_a).item(),
         "perplexity_other": mx.exp(nll_b).item(),
         "perplexity_abs_diff": abs(mx.exp(nll_a).item() - mx.exp(nll_b).item()),

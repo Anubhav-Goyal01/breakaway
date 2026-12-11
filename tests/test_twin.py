@@ -10,7 +10,10 @@ on purpose. The correctness bar is test_quality.py.
 
 import json
 
+import tempfile
+
 import mlx.core as mx
+import numpy as np
 import pytest
 
 from .reference import DATA, our_step, reference_step, set_reference_kernels
@@ -22,6 +25,15 @@ CALLS = {
     "prompt 2043 (not a multiple of 4), then 4, 8, 1, 3 tokens": [2043, 4, 8, 1, 3],
     "prompt 61, then 4 (no expert sort), 8 (expert sort), 1": [61, 4, 8, 1],
 }
+
+
+def _to_disk(x: mx.array) -> np.ndarray:
+    """x's raw bits (bf16 as uint16) in a temporary file the OS can drop, not swap."""
+    mx.eval(x)
+    with tempfile.NamedTemporaryFile(prefix="twin-", suffix=".u16") as f:
+        out = np.memmap(f.name, dtype=np.uint16, mode="w+", shape=x.shape)
+    out[:] = np.array(x.view(mx.uint16))
+    return out
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +58,11 @@ def test_twin_exact(plain_reference, plain_ours, name):
     pos = 0
     for n in CALLS[name]:
         x = ids[:, pos : pos + n]
-        a, b = ref_step(x), step(x)
-        mx.eval(a, b)
-        assert mx.array_equal(a, b).item(), f"{name}: differs in call of {n} tokens at position {pos}"
+        # One model at a time, the reference's logits parked on disk: next to the
+        # 31 GB pair, both 2,304-token plain prompt passes at once swapped.
+        a = _to_disk(ref_step(x))
+        mx.clear_cache()
+        b = step(x)
+        mx.eval(b)
+        assert np.array_equal(a, np.array(b.view(mx.uint16))), f"{name}: differs in call of {n} tokens at position {pos}"
         pos += n

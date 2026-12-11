@@ -27,6 +27,7 @@ def _decode(model, ids, prompt, steps, max_len=512):
     out = [model.forward(ids[:, :prompt], cache)[:, -1:]]
     for t in range(prompt, prompt + steps):
         out.append(model.forward(ids[:, t : t + 1], cache))
+        mx.eval(out[-1])  # one graph per step: 160 steps in one graph swapped a 48 GB machine
     out = mx.concatenate(out, axis=1)
     mx.eval(out)
     return out, cache

@@ -129,6 +129,11 @@ def delta_rule(q, k, v, decay, beta, state):
         delta = (v[:, t] - (state * kt).sum(axis=-1)) * beta[:, t, :, None]
         state = state + kt * delta[..., None]
         ys.append((state * q[:, t, :, None, :]).sum(axis=-1).astype(q.dtype))
+        if (t + 1) % 256 == 0 and t + 1 < T:
+            # Left as one graph, a long prompt keeps every step's state alive
+            # (2,304 tokens: 5.2 GB). Evaluating in pieces changes no value. Never
+            # reached inside a compiled step (at most 16 tokens).
+            mx.eval(state, ys)
     return mx.stack(ys, axis=1), state
 
 

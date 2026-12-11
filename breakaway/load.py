@@ -6,7 +6,7 @@ import mlx.core as mx
 from mlx.utils import tree_flatten
 
 from breakaway.models import package_for
-from breakaway.tables import map_tensor, safetensors_index
+from breakaway.tables import _DTYPES, drop_cached, map_tensor, safetensors_index
 
 
 def read_weights(path: Path, is_host_tensor=lambda name: False) -> dict[str, mx.array]:
@@ -16,35 +16,47 @@ def read_weights(path: Path, is_host_tensor=lambda name: False) -> dict[str, mx.
     weights = {}
     for file in sorted(path.glob("*.safetensors")):
         weights.update(mx.load(str(file)))
+    return map_host_tables(path, weights, is_host_tensor)
+
+
+def map_host_tables(path: Path, weights: dict[str, mx.array], is_host_tensor) -> dict[str, mx.array]:
+    """`weights` with every host table replaced by a memory map of the file."""
     host = [name for name in weights if is_host_tensor(name)]
-    if host:
-        index = safetensors_index(path)
-        for name in host:
-            weights[name] = map_tensor(index[name])
-    return weights
+    if not host:
+        return weights
+    index = safetensors_index(path)
+    return {**weights, **{name: map_tensor(index[name]) for name in host}}
 
 
-def load(path: str | Path, weights: dict[str, mx.array] | None = None, options=None):
+def load(
+    path: str | Path, weights: dict[str, mx.array] | None = None, options=None, map_host: bool = True, lazy: bool = False
+):
     """Build the model named by config.json's model_type and load every checkpoint
     tensor by name.
 
     Strict: a missing tensor, an extra tensor or a shape mismatch is an error.
-    `weights` lets a caller share already-loaded arrays (no second copy in memory).
+    `weights` lets a caller share already-loaded arrays (no second copy in memory);
+    host tables among them are still mapped from the file unless map_host=False.
     `options` is the model package's Options: how this instance runs.
+    lazy=True skips reading the weights in (see read_in); they load on first use.
     """
     path = Path(path)
     package = package_for(path)
     model = package.build(package.Config.from_file(path / "config.json"), options)
+    is_host = getattr(package, "is_host_tensor", lambda name: False) if map_host else (lambda name: False)
     if weights is None:
-        weights = read_weights(path, getattr(package, "is_host_tensor", lambda name: False))
+        weights = read_weights(path, is_host)
+    else:
+        weights = map_host_tables(path, weights, is_host)
     if hasattr(package, "check_layout"):
         package.check_layout(weights)
     model.load_weights(list(weights.items()), strict=True)
-    read_in(model)
+    if not lazy:
+        read_in(model, path)
     return model
 
 
-def read_in(model, piece_bytes: int = 1 << 30) -> None:
+def read_in(model, path: Path | None = None, piece_bytes: int = 1 << 30) -> None:
     """Read every weight from disk now, about `piece_bytes` per evaluation.
 
     mx.load is lazy: left alone, the first forward call would read the whole
@@ -53,12 +65,27 @@ def read_in(model, piece_bytes: int = 1 << 30) -> None:
     watchdog and the call fails with kIOGPUCommandBufferCallbackErrorTimeout.
     Reading in pieces up front keeps every wait short. Host tables are memory
     maps, already "evaluated": this does not touch their pages.
+
+    With `path`, each piece's file pages are dropped from the OS cache once read:
+    otherwise loading holds the checkpoint twice (our copy plus the file cache),
+    and the kernel compressed and then swapped the freshly read weights rather
+    than drop the clean file pages (measured: +8.5 GB swap in 12 s on a 48 GB Mac).
     """
-    piece, size = [], 0
-    for _, a in tree_flatten(model.parameters()):
+    index = safetensors_index(path) if path is not None else {}
+
+    def done(names):
+        for name in names:
+            if name in index and index[name]["dtype"] in _DTYPES:
+                drop_cached(index[name])
+
+    piece, names, size = [], [], 0
+    for name, a in tree_flatten(model.parameters()):
         piece.append(a)
+        names.append(name)
         size += a.nbytes
         if size >= piece_bytes:
             mx.eval(piece)
-            piece, size = [], 0
+            done(names)
+            piece, names, size = [], [], 0
     mx.eval(piece)
+    done(names)

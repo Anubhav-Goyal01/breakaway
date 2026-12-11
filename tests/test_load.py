@@ -6,7 +6,7 @@ from breakaway.models.qwen4 import check_layout
 
 
 def test_strict_load(qwen4_path):
-    model = load(qwen4_path)
+    model = load(qwen4_path, lazy=True)  # names and shapes only: a second 20 GB copy next to the pair swaps
     params = dict(tree_flatten(model.parameters()))
     assert len(params) == 2271
 
@@ -35,3 +35,35 @@ def test_model_type_picks_the_package(qwen4_path):
     from breakaway.models import package_for
 
     assert package_for(qwen4_path).__name__ == "breakaway.models.qwen4"
+
+
+
+
+
+def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
+    """The default load maps host tables from the file (breakaway.tables); the test
+    pair keeps them in memory, and nothing else differs between the two. So: every
+    table, mapped, gives the same rows as in memory, through the model's own CPU
+    gather (first, last and 4,096 spread rows), bit for bit. One shard at a time: a
+    whole mapped second instance next to the 31 GB pair pushed the machine into swap."""
+    import gc
+
+    import mlx.core as mx
+
+    from breakaway.models.qwen4 import is_host_tensor
+    from breakaway.tables import map_tensor, safetensors_index
+
+    _, ours, _ = pair
+    in_memory = dict(tree_flatten(ours.parameters()))
+    index = safetensors_index(qwen4_path)
+    names = [n for n in index if is_host_tensor(n)]
+    assert len(names) == 48
+    for name in names:
+        mapped = map_tensor(index[name])
+        n = mapped.shape[0]
+        rows = mx.concatenate([mx.array([0, n - 1]), mx.random.randint(0, n, (4096,), key=mx.random.key(len(name)))])
+        a = mx.take(mapped, rows, axis=0, stream=mx.cpu)
+        b = mx.take(in_memory[name], rows, axis=0, stream=mx.cpu)
+        assert mx.array_equal(a, b).item(), name
+        del mapped, a, b
+        gc.collect()
