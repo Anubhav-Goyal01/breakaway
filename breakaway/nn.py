@@ -60,19 +60,22 @@ class QExperts(nn.Module):
 
 
 class QEmbedding(nn.Module):
-    """Row lookup in a quantized (num_rows, dims) table."""
+    """Row lookup in a quantized (num_rows, dims) table.
 
-    def __init__(self, num_rows: int, dims: int, group_size: int, bits: int):
+    host: the table is a big, rarely-read host table (breakaway.tables): rows are
+    gathered on the CPU stream, so the table can stay a memory map of the file.
+    """
+
+    def __init__(self, num_rows: int, dims: int, group_size: int, bits: int, host: bool = False):
         super().__init__()
-        self.group_size, self.bits = group_size, bits
+        self.group_size, self.bits, self.host = group_size, bits, host
         for name, value in _packed((num_rows,), dims, group_size, bits).items():
             setattr(self, name, value)
 
     def __call__(self, ids: mx.array) -> mx.array:
-        return mx.dequantize(
-            self.weight[ids], self.scales[ids], self.biases[ids],
-            group_size=self.group_size, bits=self.bits,
-        )
+        s = mx.cpu if self.host else None
+        rows = [mx.take(t, ids, axis=0, stream=s) for t in (self.weight, self.scales, self.biases)]
+        return mx.dequantize(*rows, group_size=self.group_size, bits=self.bits)
 
 
 class Norm(nn.Module):

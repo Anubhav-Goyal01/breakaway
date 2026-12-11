@@ -4,8 +4,8 @@ on: [push, pull_request]
 
 jobs:
   model-free:
-    # Tests that need no checkpoint: the shared runtime on toy models,
-    # n-gram hashing against Qwen's original code,
+    # Tests that need no checkpoint: the shared runtime on toy models, host tables on a
+    # small hand-written checkpoint, n-gram hashing against Qwen's original code,
     # checkpoint layout checks. Model tests skip without BREAKAWAY_QWEN4. They run on
     # MLX's CPU backend, so a Linux runner is enough.
     runs-on: ubuntu-latest
@@ -19,4 +19,4 @@ jobs:
       - name: model-free tests
         env:
           BREAKAWAY_DEVICE: cpu
-        run: uv run --no-dev --with pytest pytest -q tests/test_runtime.py tests/test_ngram.py tests/test_load.py
+        run: uv run --no-dev --with pytest pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_load.py

@@ -452,7 +452,8 @@ class NGramEmbedding(nn.Module):
         n_tables = (c.ngram_size - 1) * c.heads_per_ngram
         dims = c.ple_embed_dim // n_tables
         assert len(table_rows) == n_tables
-        self.ngram_embedding = [QEmbedding(rows, dims, c.group_size, c.bits) for rows in table_rows]
+        # 11.5 GB over 16 tables, 16 rows read per token: host tables (breakaway.tables).
+        self.ngram_embedding = [QEmbedding(rows, dims, c.group_size, c.bits, host=True) for rows in table_rows]
         self.n, self.heads, self.eos = c.ngram_size, c.heads_per_ngram, c.eos_token_id
         seed = ngram.layer_seed(c.ngram_seed, ple_index)
         self._mults = mx.array(ngram.multipliers(c.vocab_size, c.ngram_size, seed), dtype=mx.int64)

@@ -2,7 +2,8 @@
 hyper-connections and per-layer n-gram embeddings.
 
 What a model package provides to the loader (breakaway.load): Config (with
-from_file), build(config, options) and check_layout(tensor names).
+from_file), build(config, options), check_layout(tensor names) and
+is_host_tensor(name).
 """
 
 from . import ngram
@@ -22,6 +23,12 @@ def check_layout(names) -> None:
                 "and mlx-vlm layouts store norm weights as offsets from 1; use an MLX "
                 "text conversion (tensors named model.layers.*)"
             )
+
+
+def is_host_tensor(name: str) -> bool:
+    """The n-gram embedding tables (weight, scales, biases): mapped from the file and
+    read on the CPU (breakaway.tables)."""
+    return ".ple.ple_embedding.ngram_embedding." in name
 
 
 def build(config: Config, options: Options | None = None) -> Qwen4:
