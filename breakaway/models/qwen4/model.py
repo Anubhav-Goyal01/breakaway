@@ -12,11 +12,15 @@ with no renaming. Layer by layer:
     after the last layer: hyper_connection_mixer merges the 4 streams, lm_head scores the vocab.
 """
 
+import math
+
 import mlx.core as mx
 import mlx.nn as nn
 
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
+from . import ngram
+from .cache import AttentionState, DeltaNetState, LayerState, PLEState
 from .config import Qwen4Config
 
 
@@ -39,10 +43,82 @@ class GatedDeltaNet(nn.Module):
         self.dt_bias = mx.zeros((c.linear_num_value_heads,), dtype=mx.bfloat16)
         self.norm = Norm(c.linear_value_head_dim, c.rms_norm_eps)
         self.out_proj = QLinear(value_dim, c.hidden_size, *q)
+        self.n_k, self.n_v = c.linear_num_key_heads, c.linear_num_value_heads
+        self.dk, self.dv = c.linear_key_head_dim, c.linear_value_head_dim
+        self.key_dim, self.conv_dim = key_dim, conv_dim
+        self.kernel = c.linear_conv_kernel_dim
+        self.gate_act = mx.sigmoid if c.output_gate_type == "sigmoid" else nn.silu
+
+    def __call__(self, x: mx.array, state: DeltaNetState) -> mx.array:
+        B, S, _ = x.shape
+        mixed = self.in_proj_qkv(x)
+        z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
+        b = self.in_proj_b(x)
+        a = self.in_proj_a(x)
+
+        # Short causal convolution over time, one filter per channel. It needs the
+        # last (kernel - 1) inputs of the previous call.
+        past = state.conv
+        if past is None:
+            past = mx.zeros((B, self.kernel - 1, self.conv_dim), dtype=x.dtype)
+        conv_in = mx.concatenate([past, mixed], axis=1)
+        state.conv = mx.contiguous(conv_in[:, -(self.kernel - 1):])
+        conv_out = nn.silu(mx.conv1d(conv_in, self.conv1d.weight, groups=self.conv_dim))
+
+        q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
+        q = q.reshape(B, S, self.n_k, self.dk)
+        k = k.reshape(B, S, self.n_k, self.dk)
+        v = v.reshape(B, S, self.n_v, self.dv)
+
+        # L2-normalize q and k; fold the 1/sqrt(dk) read-out scale into q.
+        inv = self.dk**-0.5
+        eps = 1e-6 * inv**2
+        q = inv**2 * mx.fast.rms_norm(q, None, eps)
+        k = inv * mx.fast.rms_norm(k, None, eps)
+
+        beta = mx.sigmoid(b)  # how much of each new value to write, per head
+        decay = mx.exp(-mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(a + self.dt_bias))
+
+        out, state.state = delta_rule(q, k, v, decay, beta, state.state)
+        out = mx.fast.rms_norm(out, self.norm.weight, self.norm.eps)
+        out = (out * self.gate_act(z.astype(mx.float32))).astype(x.dtype)
+        return self.out_proj(out.reshape(B, S, -1))
+
+
+def delta_rule(q, k, v, decay, beta, state):
+    """Gated delta rule, one token at a time.
+
+    Per value head, the state S is a (dv, dk) matrix. For each token:
+        S = decay * S                       forget a little
+        S = S + beta * (v - S k) k^T        move S's answer for key k toward v
+        y = S q                             read with the query
+    Key heads are shared: value head h uses key head h // (n_v / n_k).
+    """
+    B, T, n_k, dk = q.shape
+    n_v, dv = v.shape[-2:]
+    if state is None:
+        state = mx.zeros((B, n_v, dv, dk), dtype=mx.float32)
+    if n_v > n_k:
+        q = mx.repeat(q, n_v // n_k, axis=-2)
+        k = mx.repeat(k, n_v // n_k, axis=-2)
+    ys = []
+    for t in range(T):
+        state = state * decay[:, t, :, None, None]
+        kt = k[:, t, :, None, :]
+        delta = (v[:, t] - (state * kt).sum(axis=-1)) * beta[:, t, :, None]
+        state = state + kt * delta[..., None]
+        ys.append((state * q[:, t, :, None, :]).sum(axis=-1).astype(q.dtype))
+    return mx.stack(ys, axis=1), state
 
 
 class Indexer(nn.Module):
-    """Scores blocks of past tokens so QSA attends to the best ones only."""
+    """Scores blocks of past tokens so QSA attends to the best ones only.
+
+    Past tokens are grouped in blocks of r (compress ratio). Each block gets one
+    key: the mean of its r indexer keys. A query scores every complete block
+    (sum over indexer heads of relu(q . block_key)), keeps the top budget / r
+    blocks, and attends to their tokens plus the tokens of its own unfinished block.
+    """
 
     def __init__(self, c: Qwen4Config):
         super().__init__()
@@ -50,6 +126,69 @@ class Indexer(nn.Module):
         self.index_qk_proj = QLinear(c.hidden_size, out, c.group_size, c.bits)
         self.q_layernorm = Norm(c.indexer_head_dim, c.rms_norm_eps)
         self.k_layernorm = Norm(c.indexer_head_dim, c.rms_norm_eps)
+        self.n_heads, self.dim = c.indexer_n_heads, c.indexer_head_dim
+        self.budget, self.r = c.indexer_budget, c.indexer_compress_ratio
+        self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
+
+    def rope(self, x: mx.array, offset: int) -> mx.array:
+        return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
+
+    def _add_keys(self, raw_k: mx.array, st: AttentionState) -> mx.array:
+        """Append this call's indexer keys; store, at every new row t, the pooled key of
+        the block of r rows ending at t. Only rows that end a complete block are read."""
+        S, r = raw_k.shape[1], self.r
+        keys = raw_k if st.index_keys is None else mx.concatenate([st.index_keys, raw_k], axis=1)
+        n = keys.shape[1]
+        start = n - S - (r - 1)
+        rows = keys[:, max(start, 0):]
+        if start < 0:  # before the first token: zeros
+            rows = mx.pad(rows, [(0, 0), (-start, 0), (0, 0)])
+        B, m, d = rows.shape
+        windows = mx.as_strided(rows, (B, S, r, d), (m * d, d, d, 1))
+        pooled = windows.astype(mx.float32).mean(axis=2).astype(keys.dtype)
+        # A block's key gets the rotary position of the block's first token.
+        new_blocks = self.rope(self.k_layernorm(pooled), offset=start)
+        st.index_keys = keys
+        st.block_keys = new_blocks if st.block_keys is None else mx.concatenate([st.block_keys, new_blocks], axis=1)
+        return keys
+
+    def __call__(self, x: mx.array, st: AttentionState):
+        """Returns (positions, valid) of shape (B, S, (k + 1) * r), or None when every
+        past token fits in the budget (plain causal attention)."""
+        B, S, _ = x.shape
+        r = self.r
+        qk = self.index_qk_proj(x)
+        split = self.n_heads * self.dim
+        q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
+        offset = 0 if st.index_keys is None else st.index_keys.shape[1]
+        keys = self._add_keys(qk[..., split:].reshape(B, S, self.dim), st)
+        kv_len = keys.shape[1]
+        if kv_len <= self.budget:
+            return None
+
+        n_blocks = kv_len // r
+        block_keys = st.block_keys[:, r - 1 : n_blocks * r : r]
+        q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), offset).astype(mx.float32)
+
+        # A query at position p sees only blocks that are complete at p.
+        n_complete = mx.broadcast_to((offset + 1 + mx.arange(S)) // r, (B, S))
+        all_visible = offset + 1 >= n_blocks * r
+        scores = q @ block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+        scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.dim)  # (B, S, n_blocks)
+        cols = mx.arange(n_blocks)
+        if not all_visible:
+            scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
+        k = min(self.budget // r, n_blocks)
+        top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
+        best = mx.take_along_axis(scores, top, axis=-1)
+        ids = mx.take_along_axis(mx.broadcast_to(cols, scores.shape), top, axis=-1)
+
+        # Picked blocks, then the query's own unfinished block.
+        ids = mx.concatenate([ids, n_complete[..., None]], axis=-1)
+        tok = (ids[..., None] * r + mx.arange(r)).reshape(B, S, -1)
+        picked = mx.concatenate([best > -mx.inf, mx.ones((B, S, 1), mx.bool_)], axis=-1)
+        valid = mx.repeat(picked, r, axis=-1) & (tok <= mx.arange(kv_len - S, kv_len)[:, None])
+        return mx.minimum(tok, kv_len - 1), valid
 
 
 class Attention(nn.Module):
@@ -66,6 +205,59 @@ class Attention(nn.Module):
         self.q_norm = Norm(c.head_dim, c.rms_norm_eps)
         self.k_norm = Norm(c.head_dim, c.rms_norm_eps)
         self.indexer = Indexer(c)
+        self.n_heads, self.n_kv, self.head_dim = c.num_attention_heads, c.num_key_value_heads, c.head_dim
+        self.scale = c.head_dim**-0.5
+        self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
+
+    def rope(self, x: mx.array, offset: int) -> mx.array:
+        return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
+
+    def __call__(self, x: mx.array, st: AttentionState) -> mx.array:
+        B, S, _ = x.shape
+        offset = st.offset
+        # Each head's q_proj output is [query (head_dim), output gate (head_dim)].
+        q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
+        gate = gate.reshape(B, S, -1)
+        q = self.q_norm(q).transpose(0, 2, 1, 3)
+        k = self.k_norm(self.k_proj(x).reshape(B, S, self.n_kv, -1)).transpose(0, 2, 1, 3)
+        v = self.v_proj(x).reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
+        q, k = self.rope(q, offset), self.rope(k, offset)
+
+        if st.keys is not None:
+            k = mx.concatenate([st.keys, k], axis=2)
+            v = mx.concatenate([st.values, v], axis=2)
+        st.keys, st.values = k, v
+
+        selection = self.indexer(x, st)
+        if selection is None:
+            out = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=self.scale, mask="causal" if S > 1 else None
+            )
+        elif S == 1:
+            out = self._attend_selected(q, k, v, *selection)
+        else:
+            out = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=self.scale, mask=_selection_mask(*selection, k.shape[2])
+            )
+        out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+        return self.o_proj(out * mx.sigmoid(gate))
+
+    def _attend_selected(self, q, keys, values, tok, valid):
+        """One query: gather only the selected positions' keys and values."""
+        B, _, T, D = keys.shape
+        first = mx.arange(0, B * self.n_kv * T, T).reshape(B, -1, 1)
+        rows = first + tok[:, :1]
+        k = mx.take(keys.reshape(-1, D), rows, axis=0)
+        v = mx.take(values.reshape(-1, D), rows, axis=0)
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
+
+
+def _selection_mask(tok: mx.array, valid: mx.array, kv_len: int) -> mx.array:
+    """The selection as a dense boolean mask (B, 1, S, kv_len)."""
+    B, S, _ = tok.shape
+    tok = mx.where(valid, tok, kv_len)  # unselected slots go to a dropped column
+    keep = mx.zeros((B, S, kv_len + 1), dtype=mx.bool_)
+    return mx.put_along_axis(keep, tok, mx.array(True), axis=-1)[:, None, :, :kv_len]
 
 
 class SharedExpert(nn.Module):
@@ -79,6 +271,9 @@ class SharedExpert(nn.Module):
 
 
 class Experts(nn.Module):
+    # From this many (token, expert) pairs on, rows are sorted by expert first.
+    SORT_FROM = 64
+
     def __init__(self, c: Qwen4Config):
         super().__init__()
         q = (c.group_size, c.bits)
@@ -86,6 +281,22 @@ class Experts(nn.Module):
         self.gate_proj = QExperts(n, d, w, *q)
         self.up_proj = QExperts(n, d, w, *q)
         self.down_proj = QExperts(n, w, d, *q)
+
+    def __call__(self, x: mx.array, idx: mx.array) -> mx.array:
+        """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d)."""
+        sort = idx.size >= self.SORT_FROM
+        ids = idx
+        if sort:
+            # Group rows by expert so each expert's matrix is read once for all its tokens.
+            k = idx.shape[-1]
+            flat = idx.flatten()
+            order = mx.argsort(flat)
+            x, ids = x.flatten(0, -3)[order // k], flat[order]
+        hidden = nn.silu(self.gate_proj(x, ids, sort)) * self.up_proj(x, ids, sort)
+        out = self.down_proj(hidden, ids, sort)
+        if sort:
+            out = mx.unflatten(out[mx.argsort(order)], 0, idx.shape)
+        return out
 
 
 class MoE(nn.Module):
@@ -98,34 +309,112 @@ class MoE(nn.Module):
         self.switch_mlp = Experts(c)
         self.shared_expert = SharedExpert(c)
         self.shared_expert_gate = QLinear(c.hidden_size, 1, c.group_size, c.bits)
+        self.top_k = c.num_experts_per_tok
+
+    def __call__(self, x: mx.array) -> mx.array:
+        # Router in float32: score all experts, keep the top k, softmax over those k only.
+        logits = x.astype(mx.float32) @ self.gate.weight.astype(mx.float32).T
+        idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
+        weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
+
+        # Each token visits its k experts: (B, S, 1, 1, d) against k expert matrices.
+        xe = mx.expand_dims(x, (-2, -3))
+        routed = self.switch_mlp(xe, idx).squeeze(-2)  # (B, S, k, d)
+        routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
+
+        s = self.shared_expert
+        shared = s.down_proj(nn.silu(s.gate_proj(x)) * s.up_proj(x))
+        return routed + mx.sigmoid(self.shared_expert_gate(x)) * shared
 
 
 class NGramEmbedding(nn.Module):
-    """Hashed bigram and trigram tables: (ngram_size - 1) * heads_per_ngram tables."""
+    """Hashed bigram and trigram tables: (ngram_size - 1) * heads_per_ngram tables.
 
-    def __init__(self, c: Qwen4Config, table_rows: list[int]):
+    For token t, the bigram is (t, t-1) and the trigram is (t, t-1, t-2). Earlier
+    tokens never cross an end-of-sequence token: a position before the last EOS
+    reads as EOS, and so does anything before the start of the text.
+    """
+
+    def __init__(self, c: Qwen4Config, table_rows: list[int], ple_index: int):
         super().__init__()
         n_tables = (c.ngram_size - 1) * c.heads_per_ngram
         dims = c.ple_embed_dim // n_tables
         assert len(table_rows) == n_tables
         self.ngram_embedding = [QEmbedding(rows, dims, c.group_size, c.bits) for rows in table_rows]
+        self.n, self.heads, self.eos = c.ngram_size, c.heads_per_ngram, c.eos_token_id
+        seed = ngram.layer_seed(c.ngram_seed, ple_index)
+        self._mults = mx.array(ngram.multipliers(c.vocab_size, c.ngram_size, seed), dtype=mx.int64)
+        self._rows = mx.array(table_rows, dtype=mx.int64)
+
+    def rows(self, ids: mx.array, st: PLEState) -> mx.array:
+        """Row in each table for each new token: (B, S, n_tables)."""
+        B, S = ids.shape
+        past = st.history if st.history is not None else mx.full((B, self.n - 1), self.eos, ids.dtype)
+        history = mx.concatenate([past, ids], axis=1)
+        st.history = mx.contiguous(history[:, -(self.n - 1):])
+        h = history.astype(mx.int64)
+
+        # tokens[s][t] = token s places back, or EOS if an EOS lies strictly between.
+        tokens = [h[:, self.n - 1:]]
+        blocked = mx.zeros((B, S), dtype=mx.bool_)
+        for s in range(1, self.n):
+            back = h[:, self.n - 1 - s : self.n - 1 - s + S]
+            tokens.append(mx.where(blocked, self.eos, back))
+            blocked = blocked | (back == self.eos)
+
+        mixed = tokens[0] * self._mults[0]
+        out = []
+        for s in range(1, self.n):
+            mixed = mx.bitwise_xor(mixed, tokens[s] * self._mults[s])
+            sizes = self._rows[(s - 1) * self.heads : s * self.heads]
+            out.append(mixed[..., None] % sizes)
+        return mx.concatenate(out, axis=-1)
+
+    def __call__(self, ids: mx.array, st: PLEState) -> mx.array:
+        rows = self.rows(ids, st)
+        return mx.concatenate([t(rows[..., i]) for i, t in enumerate(self.ngram_embedding)], axis=-1)
 
 
 class PLE(nn.Module):
-    """Per-layer n-gram embedding, gated against the current hidden streams."""
+    """Per-layer n-gram embedding, gated against the current hidden streams.
 
-    def __init__(self, c: Qwen4Config, table_rows: list[int]):
+    The n-gram embedding gives one value (added to every stream) and one key per
+    stream. Each stream's gate is how well its normalized activations match its
+    key. A dilated causal convolution then mixes in the last few positions.
+    """
+
+    def __init__(self, c: Qwen4Config, table_rows: list[int], ple_index: int):
         super().__init__()
         hc_dim = c.hc_count * c.hidden_size
         q = (c.group_size, c.bits)
-        self.ple_embedding = NGramEmbedding(c, table_rows)
+        self.ple_embedding = NGramEmbedding(c, table_rows, ple_index)
         self.key_proj = QLinear(c.ple_embed_dim, hc_dim, *q)
         self.value_proj = QLinear(c.ple_embed_dim, c.hidden_size, *q)
-        self.norm_key = Norm(hc_dim, c.rms_norm_eps)
-        self.norm_query = Norm(hc_dim, c.rms_norm_eps)
-        self.norm_conv = Norm(hc_dim, c.rms_norm_eps)
+        self.norm_key = Norm(hc_dim, c.rms_norm_eps, group_size=c.hidden_size)
+        self.norm_query = Norm(hc_dim, c.rms_norm_eps, group_size=c.hidden_size)
+        self.norm_conv = Norm(hc_dim, c.rms_norm_eps, group_size=c.hidden_size)
         self.conv1d = nn.Module()
         self.conv1d.weight = mx.zeros((hc_dim, c.ple_conv_kernel_size, 1), dtype=mx.bfloat16)
+        self.hc, self.d = c.hc_count, c.hidden_size
+        self.dilation = c.ngram_size
+        self.conv_state_len = (c.ple_conv_kernel_size - 1) * self.dilation
+
+    def __call__(self, h: mx.array, ids: mx.array, st: PLEState) -> mx.array:
+        emb = self.ple_embedding(ids, st)
+        key = self.norm_key(self.key_proj(emb)).reshape(*emb.shape[:-1], self.hc, self.d)
+        value = self.value_proj(emb)
+        query = self.norm_query(h).reshape(*h.shape[:-1], self.hc, self.d)
+
+        gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(self.d)
+        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)  # signed square root
+        gated = (mx.sigmoid(gate) * value[..., None, :]).reshape(*h.shape)
+
+        x = self.norm_conv(gated)
+        past = st.conv if st.conv is not None else mx.zeros((x.shape[0], self.conv_state_len, x.shape[-1]), x.dtype)
+        full = mx.concatenate([past, x], axis=1)
+        st.conv = mx.contiguous(full[:, -self.conv_state_len:])
+        conv = nn.silu(mx.conv1d(full, self.conv1d.weight, dilation=self.dilation, groups=x.shape[-1]))
+        return gated + conv
 
 
 class GatedResidual(nn.Module):
@@ -135,9 +424,26 @@ class GatedResidual(nn.Module):
         super().__init__()
         hc_dim = c.hc_count * c.hidden_size
         down = c.hc_lowrank + (c.hc_count if inject else 0)
-        self.hc_norm = Norm(hc_dim, c.rms_norm_eps)
+        self.hc_norm = Norm(hc_dim, c.rms_norm_eps, group_size=c.hidden_size)
         self.input_mix_weight_down = QLinear(hc_dim, down, c.group_size, c.bits)
         self.input_mix_weight_up = QLinear(c.hc_lowrank, hc_dim, c.group_size, c.bits)
+        self.hc, self.d, self.lowrank, self.inject = c.hc_count, c.hidden_size, c.hc_lowrank, inject
+
+    def __call__(self, h: mx.array):
+        """h: (..., hc * d). Returns the mixed input (..., d), and (..., hc) write weights."""
+        normed = self.hc_norm(h)
+        down = self.input_mix_weight_down(normed)
+        # Low-rank gate: one weight per stream per channel, in (0, 1).
+        w = nn.silu(down[..., : self.lowrank] / self.hc)
+        w = mx.sigmoid(self.input_mix_weight_up(w))
+        w = w.reshape(*w.shape[:-1], self.hc, self.d)
+        streams = normed.reshape(*normed.shape[:-1], self.hc, self.d)
+        mixed = (w * streams).mean(axis=-2)
+        if not self.inject:
+            return mixed
+        # The last hc outputs of the down projection: how strongly each stream takes the result, in (0, 2).
+        inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc)
+        return mixed, inject
 
 
 class DecoderLayer(nn.Module):
@@ -150,9 +456,23 @@ class DecoderLayer(nn.Module):
             self.self_attn = Attention(c)
         self.mlp = MoE(c)
         if table_rows is not None:
-            self.ple = PLE(c, table_rows)
+            self.ple = PLE(c, table_rows, c.ple_layer_ids.index(index + 1))
         self.attn_hyper_connection = GatedResidual(c)
         self.mlp_hyper_connection = GatedResidual(c)
+
+    def __call__(self, h: mx.array, ids: mx.array, st: LayerState) -> mx.array:
+        if st.ple is not None:
+            h = h + self.ple(h, ids, st.ple)
+        x, inject = self.attn_hyper_connection(h)
+        mixer = self.linear_attn if self.kind == "linear_attention" else self.self_attn
+        h = _add_to_streams(h, mixer(x, st.mixer), inject)
+        x, inject = self.mlp_hyper_connection(h)
+        return _add_to_streams(h, self.mlp(x), inject)
+
+
+def _add_to_streams(h: mx.array, x: mx.array, inject: mx.array) -> mx.array:
+    """Add x to each of the hc streams, scaled by that stream's weight."""
+    return h + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
 
 
 class Body(nn.Module):
@@ -163,6 +483,14 @@ class Body(nn.Module):
             DecoderLayer(c, i, ple_table_rows.get(i)) for i in range(c.num_hidden_layers)
         ]
         self.hyper_connection_mixer = GatedResidual(c, inject=False)
+        self.hc = c.hc_count
+
+    def __call__(self, ids: mx.array, cache: list[LayerState]) -> mx.array:
+        h = self.embed_tokens(ids)
+        h = mx.tile(h, (1, 1, self.hc))  # every stream starts as the token embedding
+        for layer, st in zip(self.layers, cache, strict=True):
+            h = layer(h, ids, st)
+        return self.hyper_connection_mixer(h)
 
 
 class Qwen4(nn.Module):
@@ -171,3 +499,7 @@ class Qwen4(nn.Module):
         self.config = c
         self.model = Body(c, ple_table_rows)
         self.lm_head = QLinear(c.hidden_size, c.vocab_size, c.group_size, c.bits)
+
+    def __call__(self, ids: mx.array, cache: list[LayerState]) -> mx.array:
+        """ids: (B, S) new tokens. Returns next-token scores (B, S, vocab)."""
+        return self.lm_head(self.model(ids, cache))

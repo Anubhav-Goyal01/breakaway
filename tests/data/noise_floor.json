@@ -1,0 +1,28 @@
+{
+  "about": "reference kernels off vs reference kernels on (base), teacher-forced on tests/data/eval_ids.json",
+  "rule": "ours vs reference kernels on: top1_agreement >= floor, perplexity_abs_diff <= floor, kl_mean <= floor, kl_p99 <= floor",
+  "eval_ids_sha256": "d3c065e32ffb7e36e4692d874e0de8be305ef3831d1ea4eba89f911fbdf61e80",
+  "prefill": 2304,
+  "mlx": "0.32.5",
+  "mlx_lm_commit": "7b35ab57159442082a64f0a8282ea61b4940cd17",
+  "floor": {
+    "positions": 2559,
+    "top1_agreement": 0.9718640446662903,
+    "perplexity_base": 2.8537678718566895,
+    "perplexity_other": 2.839365005493164,
+    "perplexity_abs_diff": 0.01440286636352539,
+    "kl_mean": 0.009940612129867077,
+    "kl_p99": 0.12555517256259918,
+    "kl_max": 0.761287271976471
+  },
+  "kernels_on_repeat": {
+    "positions": 2559,
+    "top1_agreement": 1.0,
+    "perplexity_base": 2.8537678718566895,
+    "perplexity_other": 2.8537678718566895,
+    "perplexity_abs_diff": 0.0,
+    "kl_mean": 0.0,
+    "kl_p99": 0.0,
+    "kl_max": 0.0
+  }
+}

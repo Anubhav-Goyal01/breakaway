@@ -2,7 +2,7 @@
 
 A small, fast inference engine for local LLMs on Apple Silicon, built on [MLX](https://github.com/ml-explore/mlx).
 
-First supported model: Qwen4-35B-A3B. Early development; not usable yet.
+First supported model: Qwen4-35B-A3B. Early development: the forward pass is complete and checked against the reference, not yet fast or served.
 
 ## Setup
 
@@ -16,7 +16,23 @@ uv sync
 BREAKAWAY_QWEN4=/path/to/Qwen4-35B-A3B-4bit-text uv run pytest
 ```
 
-Tests that need the model are skipped when `BREAKAWAY_QWEN4` is not set.
+Tests that need the model are skipped when `BREAKAWAY_QWEN4` is not set. The reference
+is [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pyproject.toml`.
+
+- `test_parity.py`: each part on real inputs recorded from the reference; set
+  `BREAKAWAY_CAPTURE` to a file from `tools/capture_reference.py`. Limits in `tests/tolerance.py`.
+- `test_quality.py`: the correctness bar. Teacher-forced on a frozen text
+  (`tests/data/eval_ids.json`), top-1 agreement, perplexity and per-position KL against the
+  reference as it normally runs must be within the noise floor in `tests/data/noise_floor.json`
+  (the reference's plain path against its own fast kernels).
+- `test_twin.py`: exact match against the reference's plain path, while our engine uses the same ops.
+- `test_ngram.py`: n-gram hash constants and row ids against Qwen's original checkpoint and code.
+
+## Tools
+
+- `tools/capture_reference.py`: record reference inputs and outputs for the part tests.
+- `tools/make_eval_text.py`, `tools/measure_noise_floor.py`: build the frozen text and the floor (run once).
+- `tools/drift.py`: per-layer difference from the reference, logged, not tested.
 
 ## Benchmarks
 

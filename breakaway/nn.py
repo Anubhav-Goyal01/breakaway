@@ -45,12 +45,17 @@ class QExperts(nn.Module):
         for name, value in _packed((num, out_dims), in_dims, group_size, bits).items():
             setattr(self, name, value)
 
-    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
-        """x: (..., 1, in_dims) per selected expert slot; indices: (..., k) expert ids."""
+    def __call__(self, x: mx.array, indices: mx.array, sorted_indices: bool = False) -> mx.array:
+        """x: (..., 1, in_dims) per selected expert slot; indices: (..., k) expert ids.
+
+        sorted_indices: rows of x are grouped by expert id, which lets MLX use its
+        matrix-matrix kernel (used for prompts) instead of one product per row.
+        """
         return mx.gather_qmm(
             x, self.weight, self.scales, self.biases,
             rhs_indices=indices, transpose=True,
             group_size=self.group_size, bits=self.bits,
+            sorted_indices=sorted_indices,
         )
 
 
@@ -71,12 +76,22 @@ class QEmbedding(nn.Module):
 
 
 class Norm(nn.Module):
-    """RMS norm with a learned scale (the checkpoint stores the scale itself)."""
+    """RMS norm with a learned scale (the checkpoint stores the scale itself).
 
-    def __init__(self, dims: int, eps: float):
+    With `group_size`, each consecutive slice of that size is normalized on its
+    own (used on the 4 concatenated hyper-connection streams), then scaled.
+    """
+
+    def __init__(self, dims: int, eps: float, group_size: int | None = None):
         super().__init__()
         self.weight = mx.zeros((dims,), dtype=mx.bfloat16)
         self.eps = eps
+        self.group_size = group_size
 
     def __call__(self, x: mx.array) -> mx.array:
-        return mx.fast.rms_norm(x, self.weight, self.eps)
+        if self.group_size is None:
+            return mx.fast.rms_norm(x, self.weight, self.eps)
+        shape = x.shape
+        x = x.reshape(*shape[:-1], -1, self.group_size)
+        x = mx.fast.rms_norm(x, None, self.eps).reshape(shape)
+        return x * self.weight
