@@ -21,7 +21,8 @@ model.restore(cache, snap)  # back to the snapshot
 
 Qwen4's cache costs 25.6 KB per token plus 64.5 MB (0.90 GB at 32,768 tokens, 1.74 GB at 65,536).
 
-Long prompts go through `breakaway.engine.prefill`,
+`load` picks the model from `model_type` in the checkpoint's `config.json` (registry in
+`breakaway/models/__init__.py`). Long prompts go through `breakaway.engine.prefill`,
 which feeds `forward` in chunks (512 tokens by default) so prompt memory stays flat
 with length.
 

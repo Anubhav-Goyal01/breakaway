@@ -43,7 +43,7 @@ def qwen4_with(pair, qwen4_path):
     from mlx.utils import tree_flatten
 
     from breakaway.load import load
-    from breakaway.models.qwen4.model import Qwen4Options
+    from breakaway.models import package_for
 
     built = {}
 
@@ -51,7 +51,7 @@ def qwen4_with(pair, qwen4_path):
         key = tuple(sorted(options.items()))
         if key not in built:
             weights = dict(tree_flatten(pair[1].parameters()))
-            built[key] = load(qwen4_path, weights=weights, options=Qwen4Options(**options))
+            built[key] = load(qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options))
         return built[key]
 
     return make

@@ -50,7 +50,7 @@ def _hf_cases():
 
 
 def _ngram_module():
-    from breakaway.load import build
+    from breakaway.models.qwen4 import build
     from breakaway.models.qwen4.config import Qwen4Config
 
     c = Qwen4Config(**{**_TINY_DEFAULTS})

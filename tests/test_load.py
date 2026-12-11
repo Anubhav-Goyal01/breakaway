@@ -1,7 +1,8 @@
 import pytest
 from mlx.utils import tree_flatten
 
-from breakaway.load import check_layout, load
+from breakaway.load import load
+from breakaway.models.qwen4 import check_layout
 
 
 def test_strict_load(qwen4_path):
@@ -22,3 +23,15 @@ def test_refuses_offset_norm_layouts(name):
 
 def test_accepts_mlx_text_layout():
     check_layout(["model.layers.3.self_attn.q_norm.weight", "lm_head.weight"])
+
+
+def test_unknown_model_type_is_refused(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "not_a_model"}')
+    with pytest.raises(ValueError, match="unsupported model_type 'not_a_model'"):
+        load(tmp_path)
+
+
+def test_model_type_picks_the_package(qwen4_path):
+    from breakaway.models import package_for
+
+    assert package_for(qwen4_path).__name__ == "breakaway.models.qwen4"
