@@ -122,6 +122,21 @@ def test_compiled_decode_across_bands_above_the_budget(qwen4_with, plain, ids):
         assert_close(a[:, t], b[:, t], f"logits at step {t}")
 
 
+def test_growing_cache_matches_full_allocation(qwen4_with, ids):
+    """Buffers grown by the runtime mid-run (2,048 -> 3,072 rows, during decode
+    above the budget) give the same logits, bit for bit, as buffers allocated for
+    the whole run up front."""
+    model = qwen4_with(decode_band=1024)  # shared instance: grow_by is reset below
+    model.grow_by = 1024
+    try:
+        a, ca = _decode(model, ids, 2000, 160, max_len=4096)
+    finally:
+        del model.grow_by
+    b, cb = _decode(model, ids, 2000, 160, max_len=4096)
+    assert (ca.capacity, cb.capacity) == (3072, 4096)
+    assert mx.array_equal(a, b).item()
+
+
 def test_decode_memory_stays_bounded(qwen4, ids):
     """Every decode step's peak memory stays small, including the step that crosses
     the indexer budget. Guards against state the logits don't read (block keys below

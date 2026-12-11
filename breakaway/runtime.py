@@ -3,12 +3,13 @@ one-token step, snapshot and restore.
 
 A model subclasses `Runtime` (with nn.Module) and provides only its own parts:
 
-- `new_states(max_len)`: its per-layer state objects with every buffer allocated.
-  States are dataclasses (nesting and lists allowed) whose array fields are marked
-  `positional()`, `recurrent()` or `ring()`:
+- `new_states(capacity)`: its per-layer state objects with every buffer allocated
+  for `capacity` positions. States are dataclasses (nesting and lists allowed)
+  whose array fields are marked `positional(axis)`, `recurrent()` or `ring()`:
     positional: row p holds position p, for every position (full attention keys
-      and values). Rolling back is just moving the position: rows past it are
-      always written again before they are read. Snapshots do not keep them.
+      and values), along `axis`. Rolling back is just moving the position: rows
+      past it are always written again before they are read. Snapshots do not
+      keep them. The runtime grows them (below).
     recurrent: a summary of all past tokens (a linear-attention state, a
       convolution's last inputs). Snapshots keep them.
     ring: slots reused as positions advance (sliding-window attention with a ring
@@ -19,23 +20,39 @@ A model subclasses `Runtime` (with nn.Module) and provides only its own parts:
 - `__call__(tokens, states, pos, variant=None)`: the forward pass. `pos` is the
   position of the first token: a Python int on the prompt path, a (1,) int32
   array inside the compiled one-token step.
-- `decode_variant(position, max_len)`: anything besides shapes the compiled
+- `decode_variant(position, capacity)`: anything besides shapes the compiled
   one-token step must be specialized on (default: nothing). One compiled function
-  is built per (max_len, variant).
+  is built per (capacity, variant).
 - `options` with `compile_decode` (default True).
+- `max_context`: the longest sequence the model supports (default cache cap).
+
+Positional buffers grow with the sequence instead of being reserved up front: a
+cache starts with `grow_by` rows and `forward` extends every positional field to
+the next multiple of `grow_by` before a call would pass the end, up to the cache's
+`max_len`. Before each growth it checks the OS's available memory, and raises
+MemoryError instead of growing into swap. So the practical limit is the machine's
+free memory, not a number fixed when the cache is made.
 """
+
+import os
+import re
+import subprocess
 
 from dataclasses import dataclass, field, fields, is_dataclass
 
 import mlx.core as mx
 
+GROW_BY = 8192  # positional buffers grow by this many rows at a time
+MEMORY_RESERVE = 2 << 30  # left free after a growth: activations, other programs
+
 POSITIONAL, RECURRENT, RING = "positional", "recurrent", "ring"
 KEPT_BY_SNAPSHOTS = (RECURRENT, RING)
 
 
-def positional():
-    """A state field with one row per position; rolled back by moving the position."""
-    return field(default=None, metadata={"kind": POSITIONAL})
+def positional(axis: int):
+    """A state field with one row per position along `axis`; rolled back by moving
+    the position, grown by the runtime."""
+    return field(default=None, metadata={"kind": POSITIONAL, "axis": axis})
 
 
 def recurrent():
@@ -49,19 +66,24 @@ def ring():
     return field(default=None, metadata={"kind": RING})
 
 
-def _slots(states, kinds=None):
-    """(object, field name) of every marked array field, in a fixed order."""
+def _fields(states):
+    """(object, field) of every marked array field, in a fixed order."""
     if isinstance(states, (list, tuple)):
         for s in states:
-            yield from _slots(s, kinds)
+            yield from _fields(s)
     elif is_dataclass(states):
         for f in fields(states):
-            k = f.metadata.get("kind")
-            if k is not None:
-                if kinds is None or k in kinds:
-                    yield states, f.name
+            if f.metadata.get("kind") is not None:
+                yield states, f
             else:
-                yield from _slots(getattr(states, f.name), kinds)
+                yield from _fields(getattr(states, f.name))
+
+
+def _slots(states, kinds=None):
+    """(object, field name) of every marked array field, in a fixed order."""
+    for obj, f in _fields(states):
+        if kinds is None or f.metadata["kind"] in kinds:
+            yield obj, f.name
 
 
 def state_arrays(states, kinds=None) -> list[mx.array]:
@@ -105,6 +127,16 @@ class Cache:
         # on every token (walking the dataclasses cost ~0.5 ms of Python per step).
         self._all = list(_slots(self.states))
         self._kept = list(_slots(self.states, KEPT_BY_SNAPSHOTS))
+        self._positional = [(o, f.name, f.metadata["axis"]) for o, f in _fields(self.states)
+                            if f.metadata["kind"] == POSITIONAL]
+
+    @property
+    def capacity(self) -> int:
+        """Positions the buffers hold now (at most max_len)."""
+        if not self._positional:
+            return self.max_len
+        obj, name, axis = self._positional[0]
+        return getattr(obj, name).shape[axis]
 
     def arrays(self) -> list[mx.array]:
         return [getattr(obj, name) for obj, name in self._all]
@@ -138,17 +170,41 @@ class Snapshot:
     restores_seen: int = 0  # len(cache.restores) when taken
 
 
+def available_memory() -> int:
+    """Bytes the OS can hand out without swapping: on macOS free, inactive,
+    speculative and purgeable pages (vm_stat); on Linux MemAvailable."""
+    if os.path.exists("/proc/meminfo"):
+        text = open("/proc/meminfo").read()
+        return int(re.search(r"MemAvailable:\s+(\d+) kB", text).group(1)) * 1024
+    out = subprocess.run(["vm_stat"], capture_output=True, text=True, check=True).stdout
+    page = int(re.search(r"page size of (\d+)", out).group(1))
+    count = lambda name: int(re.search(name + r":\s+(\d+)", out).group(1))  # noqa: E731
+    return page * sum(count(n) for n in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"))
+
+
 class Runtime:
     """The engine interface (breakaway.engine.LanguageModel), shared by every model."""
 
-    def new_states(self, max_len: int) -> list:
+    max_context: int | None = None
+    grow_by: int = GROW_BY
+    memory_reserve: int = MEMORY_RESERVE
+
+    def new_states(self, capacity: int) -> list:
         raise NotImplementedError
 
-    def decode_variant(self, position: int, max_len: int):
+    def decode_variant(self, position: int, capacity: int):
         return None
 
-    def make_cache(self, max_len: int) -> Cache:
-        states = self.new_states(max_len)
+    def available_memory(self) -> int:
+        return available_memory()
+
+    def make_cache(self, max_len: int | None = None) -> Cache:
+        """A cache for up to max_len tokens (default: the model's max_context).
+        Positional buffers start at grow_by rows and grow as the sequence does."""
+        max_len = max_len or self.max_context
+        if not max_len:
+            raise ValueError("max_len is required: the model sets no max_context")
+        states = self.new_states(min(max_len, self.grow_by))
         missing = [f"{type(obj).__name__}.{name}" for obj, name in _slots(states) if getattr(obj, name) is None]
         if missing:
             raise ValueError(f"new_states left state fields unallocated: {missing}")
@@ -156,11 +212,42 @@ class Runtime:
         mx.eval(cache.arrays())
         return cache
 
+    def grow(self, cache: Cache, length: int) -> None:
+        """Make the positional buffers hold at least `length` positions: the next
+        multiple of grow_by, at most max_len. Raises MemoryError, leaving the cache
+        as it was, if the OS has too little memory for the grown buffers."""
+        old = cache.capacity
+        new = min(cache.max_len, -(-length // self.grow_by) * self.grow_by)
+        if new <= old:
+            return
+        # The old and new buffers are both alive during the copy.
+        need = sum(getattr(o, n).nbytes for o, n, _ in cache._positional) * new // old
+        have = self.available_memory() - self.memory_reserve
+        if need > have:
+            raise MemoryError(
+                f"cache cannot grow to {new} positions: needs {need / 2**30:.1f} GiB, "
+                f"{max(have, 0) / 2**30:.1f} GiB available after the reserve"
+            )
+        grown = []
+        for obj, name, axis in cache._positional:
+            a = getattr(obj, name)
+            pad = list(a.shape)
+            pad[axis] = new - old
+            setattr(obj, name, mx.concatenate([a, mx.zeros(pad, dtype=a.dtype)], axis=axis))
+            grown.append(getattr(obj, name))
+        mx.eval(grown)
+        # Compiled steps for the old shapes are never used again.
+        steps = self.__dict__.get("_compiled_steps", {})
+        for key in [k for k in steps if k[0] != new]:
+            del steps[key]
+
     def forward(self, tokens: mx.array, cache: Cache) -> mx.array:
         tokens = tokens.astype(mx.int32)
         S = tokens.shape[1]
         if cache.position + S > cache.max_len:
             raise ValueError(f"cache full: {cache.position} + {S} tokens > max_len {cache.max_len}")
+        if cache.position + S > cache.capacity:
+            self.grow(cache, cache.position + S)
         if S == 1 and getattr(self.options, "compile_decode", True):
             logits = self._decode_step(tokens, cache)
         else:
@@ -195,9 +282,10 @@ class Runtime:
         """One token through a compiled step. The position is an input array, so one
         compiled function serves every position with the same variant; the state
         arrays go in and come out, written in place."""
-        variant = self.decode_variant(cache.position, cache.max_len)
+        capacity = cache.capacity
+        variant = self.decode_variant(cache.position, capacity)
         steps = self.__dict__.setdefault("_compiled_steps", {})
-        key = (cache.max_len, variant)
+        key = (capacity, variant)
         if key not in steps:
             template = _empty_like(cache.states)
 

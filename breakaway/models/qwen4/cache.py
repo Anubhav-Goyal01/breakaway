@@ -1,7 +1,8 @@
 """Qwen4's per-layer state, carried between calls (prompt, then one token at a time).
 
-`Qwen4.new_states` allocates every buffer once at its maximum length; new keys and
-values are written in place at the current position. The cache, the position and
+`Qwen4.new_states` allocates every buffer for a capacity; new keys and values are
+written in place at the current position, and the runtime grows the positional
+buffers as the sequence passes the capacity. The cache, the position and
 snapshots are shared engine machinery (breakaway.runtime): fields are marked
 positional (one row per position, rolled back by moving the position) or recurrent
 (kept by snapshots).
@@ -35,13 +36,14 @@ class PLEState:
 class AttentionState:
     """Buffers only. Which rows are valid is the caller's position, passed to each call."""
 
-    keys: mx.array | None = positional()  # (B, kv_heads, max_len, head_dim)
-    values: mx.array | None = positional()
-    index_keys: mx.array | None = positional()  # indexer keys, (B, max_len, indexer_head_dim)
-    block_keys: mx.array | None = positional()  # at row t: key of the block of r rows ending at t
+    keys: mx.array | None = positional(axis=2)  # (B, kv_heads, capacity, head_dim)
+    values: mx.array | None = positional(axis=2)
+    index_keys: mx.array | None = positional(axis=1)  # indexer keys, (B, capacity, indexer_head_dim)
+    block_keys: mx.array | None = positional(axis=1)  # at row t: key of the block of r rows ending at t
 
     @property
     def max_len(self) -> int:
+        """Rows the buffers hold now (the cache's capacity)."""
         return self.keys.shape[2]
 
     def arrays(self) -> list:

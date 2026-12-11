@@ -62,6 +62,8 @@ class Qwen4Config:
     group_size: int
     bits: int
 
+    max_position_embeddings: int = 262144
+
     @classmethod
     def from_file(cls, path: str | Path) -> "Qwen4Config":
         raw = json.loads(Path(path).read_text())

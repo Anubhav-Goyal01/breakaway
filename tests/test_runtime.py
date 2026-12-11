@@ -12,7 +12,7 @@ from breakaway.runtime import Runtime, positional, recurrent, ring
 
 @dataclass
 class ToyState:
-    rows: mx.array | None = positional()  # (1, max_len, D): one row per position
+    rows: mx.array | None = positional(axis=1)  # (1, capacity, D): one row per position
     total: mx.array | None = recurrent()  # (1, D): running sum of all inputs
 
 
@@ -33,10 +33,10 @@ class Toy(Runtime, nn.Module):
         self.vocab_size, self.dim = vocab, dim
         self.variants_seen = []
 
-    def new_states(self, max_len):
-        return [ToyState(rows=mx.zeros((1, max_len, self.dim)), total=mx.zeros((1, self.dim)))]
+    def new_states(self, capacity):
+        return [ToyState(rows=mx.zeros((1, capacity, self.dim)), total=mx.zeros((1, self.dim)))]
 
-    def decode_variant(self, position, max_len):
+    def decode_variant(self, position, capacity):
         return position // 4  # a new compiled variant every 4 positions
 
     def __call__(self, tokens, states, pos, variant=None):
@@ -117,9 +117,68 @@ def test_cache_full_and_unallocated_state_are_errors():
     model.forward(TOKENS[:, :4], cache)
     with pytest.raises(ValueError, match="cache full"):
         model.forward(TOKENS[:, 4:5], cache)
-    model.new_states = lambda max_len: [ToyState(rows=mx.zeros((1, max_len, 8)))]
+    model.new_states = lambda capacity: [ToyState(rows=mx.zeros((1, capacity, 8)))]
     with pytest.raises(ValueError, match="unallocated"):
         model.make_cache(4)
+
+
+# Growth: positional buffers start at grow_by rows and grow by whole bands.
+
+
+def _grown(grow_by, **kw):
+    model = Toy(**kw)
+    model.grow_by = grow_by
+    return model
+
+
+@pytest.mark.parametrize("compile_decode", [True, False])
+def test_growing_buffers_match_full_allocation(compile_decode):
+    opts = ToyOptions(compile_decode=compile_decode)
+    a, ca = _decode(_grown(4, options=opts))
+    b, cb = _decode(_grown(64, options=opts))
+    assert (ca.capacity, cb.capacity) == (12, 32)  # 11 positions: 3 bands of 4; one cache at max_len
+    for x, y in zip(a, b):
+        assert mx.allclose(x, y, atol=1e-6).item()
+
+
+def test_growth_keeps_only_current_compiled_steps():
+    model = _grown(4)
+    _decode(model)
+    assert {k[0] for k in model._compiled_steps} == {12}
+
+
+def test_restore_replays_exactly_across_a_growth():
+    model = _grown(4)
+    cache = model.make_cache(32)
+    model.forward(TOKENS[:, :3], cache)
+    snap = model.snapshot(cache)
+    first = [model.forward(TOKENS[:, t : t + 1], cache) for t in range(3, 9)]  # grows 4 -> 8 -> 12
+    model.restore(cache, snap)
+    again = [model.forward(TOKENS[:, t : t + 1], cache) for t in range(3, 9)]
+    for x, y in zip(first, again):
+        assert mx.array_equal(x, y).item()
+
+
+def test_growth_refused_without_free_memory():
+    model = _grown(4)
+    cache = model.make_cache(32)
+    model.forward(TOKENS[:, :4], cache)
+    model.available_memory = lambda: 0
+    with pytest.raises(MemoryError, match="cannot grow to 8 positions"):
+        model.forward(TOKENS[:, 4:5], cache)
+    assert (cache.position, cache.capacity) == (4, 4)
+    model.available_memory = lambda: 1 << 40
+    model.forward(TOKENS[:, 4:5], cache)
+    assert (cache.position, cache.capacity) == (5, 8)
+
+
+def test_cap_defaults_to_the_models_max_context():
+    model = _grown(4)
+    with pytest.raises(ValueError, match="max_len is required"):
+        model.make_cache()
+    model.max_context = 20
+    cache = model.make_cache()
+    assert (cache.max_len, cache.capacity) == (20, 4)
 
 
 # Sliding-window attention with a ring buffer: position p lives in slot p % WINDOW.
@@ -135,7 +194,9 @@ class RingState:
 
 @dataclass
 class MismarkedRingState:
-    slots: mx.array | None = positional()  # wrong on purpose: slots are reused
+    # Wrong on purpose: slots are reused. (The runtime also grows it as if it were
+    # per-position; the toy reads only the first WINDOW slots.)
+    slots: mx.array | None = positional(axis=1)
 
 
 class RingToy(Runtime, nn.Module):
@@ -149,7 +210,7 @@ class RingToy(Runtime, nn.Module):
         self.options = options or ToyOptions()
         self.vocab_size, self.state_cls = 11, state_cls
 
-    def new_states(self, max_len):
+    def new_states(self, capacity):
         return [self.state_cls(slots=mx.zeros((1, WINDOW, 8)))]
 
     def __call__(self, tokens, states, pos, variant=None):
@@ -160,7 +221,7 @@ class RingToy(Runtime, nn.Module):
             st.slots = mx.slice_update(st.slots, x[:, i : i + 1], (start + i) % WINDOW, axes=(1,))
         last = start + x.shape[1] - 1
         filled = (mx.arange(WINDOW) <= last)[None, :, None]
-        mean = (st.slots * filled).sum(axis=1) / mx.minimum(last + 1, WINDOW).astype(mx.float32)
+        mean = (st.slots[:, :WINDOW] * filled).sum(axis=1) / mx.minimum(last + 1, WINDOW).astype(mx.float32)
         return self.out(mean[:, None])
 
 

@@ -275,9 +275,9 @@ class Attention(nn.Module):
     def rope(self, x: mx.array, offset: int) -> mx.array:
         return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
 
-    def allocate(self, st: AttentionState, max_len: int, batch: int, dtype) -> None:
-        """Every buffer at max_len, once."""
-        T = max_len
+    def allocate(self, st: AttentionState, capacity: int, batch: int, dtype) -> None:
+        """Every buffer for `capacity` positions (the runtime grows them later)."""
+        T = capacity
         st.keys = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
         st.values = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
         st.index_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
@@ -631,7 +631,11 @@ class Qwen4(Runtime, nn.Module):
     def vocab_size(self) -> int:
         return self.config.vocab_size
 
-    def new_states(self, max_len: int) -> list[LayerState]:
+    @property
+    def max_context(self) -> int:
+        return self.config.max_position_embeddings
+
+    def new_states(self, capacity: int) -> list[LayerState]:
         layers = []
         for layer in self.model.layers:
             if layer.kind == "linear_attention":
@@ -642,7 +646,7 @@ class Qwen4(Runtime, nn.Module):
                 )
             else:
                 mixer = AttentionState()
-                layer.self_attn.allocate(mixer, max_len, 1, mx.bfloat16)
+                layer.self_attn.allocate(mixer, capacity, 1, mx.bfloat16)
             ple = None
             if hasattr(layer, "ple"):
                 p, e = layer.ple, layer.ple.ple_embedding
@@ -653,12 +657,12 @@ class Qwen4(Runtime, nn.Module):
             layers.append(LayerState(mixer, ple))
         return layers
 
-    def decode_variant(self, position: int, max_len: int) -> int:
+    def decode_variant(self, position: int, capacity: int) -> int:
         """How many key blocks the indexer scores in the one-token step at `position`.
         Within the budget, none (plain attention). Above it, the blocks up to the end
         of the options.decode_band-sized band holding the position."""
         if position + 1 <= self.config.indexer_budget:
             return 0
         size = self.options.decode_band
-        band = min(-(-(position + 1) // size) * size, max_len)
+        band = min(-(-(position + 1) // size) * size, capacity)
         return band // self.config.indexer_compress_ratio
