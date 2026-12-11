@@ -37,7 +37,7 @@ def reference_layers(ref, ids):
 
 def our_layers(ours, ids):
     h = mx.tile(ours.model.embed_tokens(ids), (1, 1, ours.model.hc))
-    for layer, st in zip(ours.model.layers, ours.make_cache(ids.shape[1]).layers):
+    for layer, st in zip(ours.model.layers, ours.make_cache(ids.shape[1]).states):
         h = layer(h, ids, st, 0)
         mx.eval(h)
         yield h

@@ -1,8 +1,9 @@
 """The interface every model in breakaway provides.
 
 Generation, speculative decoding and serving depend only on this, never on a
-model's internals. A model owns its cache layout; callers treat caches and
-snapshots as opaque.
+model's internals; callers treat caches and snapshots as opaque. The
+implementation is shared (breakaway.runtime.Runtime): a model provides its
+layers and its cache layout.
 
     cache = model.make_cache(max_len=32768)
     logits = model.forward(prompt_ids, cache)     # (1, S, vocab); cache.position += S

@@ -6,7 +6,10 @@ First supported model: Qwen4-35B-A3B. Early development: the forward pass is com
 
 ## Using a model
 
-Every model provides the interface in `breakaway/engine.py`:
+Every model provides the interface in `breakaway/engine.py`. The implementation is
+shared (`breakaway/runtime.py`): forward, the compiled one-token step, snapshots and
+the cache. A model supplies only its layers, its state layout (fields marked
+positional or recurrent) and what its compiled step specializes on.
 
 ```python
 from breakaway.load import load

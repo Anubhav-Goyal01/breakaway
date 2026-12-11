@@ -21,8 +21,10 @@ import mlx.nn as nn
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
 from breakaway.kernels.delta_rule import delta_rule_kernel
+from breakaway.runtime import Runtime
+
 from . import ngram
-from .cache import DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState, Qwen4Cache, Qwen4Snapshot
+from .cache import DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState
 from .config import Qwen4Config
 
 
@@ -607,7 +609,7 @@ class Body(nn.Module):
         return self.hyper_connection_mixer(h)
 
 
-class Qwen4(nn.Module):
+class Qwen4(Runtime, nn.Module):
     def __init__(self, c: Qwen4Config, ple_table_rows: dict[int, list[int]], options: Qwen4Options | None = None):
         super().__init__()
         self.config = c
@@ -615,19 +617,20 @@ class Qwen4(nn.Module):
         self.model = Body(c, ple_table_rows, self.options)
         self.lm_head = QLinear(c.hidden_size, c.vocab_size, c.group_size, c.bits)
 
-    def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int = 0) -> mx.array:
+    def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int | None = None) -> mx.array:
         """ids: (B, S) new tokens at positions pos.. pos + S - 1. Returns next-token
-        scores (B, S, vocab). Callers outside this class use forward(), which owns
-        the position."""
-        return self.lm_head(self.model(ids, cache, pos, n_blocks))
+        scores (B, S, vocab). n_blocks: the compiled step's variant (decode_variant).
+        Callers outside this class use forward(), which owns the position."""
+        return self.lm_head(self.model(ids, cache, pos, n_blocks or 0))
 
-    # The engine interface (breakaway.engine.LanguageModel).
+    # Engine machinery (forward, compiled one-token step, snapshots) is shared:
+    # breakaway.runtime.Runtime. Qwen4 provides its states and its decode variants.
 
     @property
     def vocab_size(self) -> int:
         return self.config.vocab_size
 
-    def make_cache(self, max_len: int) -> Qwen4Cache:
+    def new_states(self, max_len: int) -> list[LayerState]:
         layers = []
         for layer in self.model.layers:
             if layer.kind == "linear_attention":
@@ -647,75 +650,14 @@ class Qwen4(nn.Module):
                     conv=mx.zeros((1, p.conv_state_len, p.hc * p.d), dtype=mx.bfloat16),
                 )
             layers.append(LayerState(mixer, ple))
-        cache = Qwen4Cache(max_len, layers)
-        mx.eval(cache.arrays())
-        return cache
+        return layers
 
-    def forward(self, tokens: mx.array, cache: Qwen4Cache) -> mx.array:
-        tokens = tokens.astype(mx.int32)
-        S = tokens.shape[1]
-        if cache.position + S > cache.max_len:
-            raise ValueError(f"cache full: {cache.position} + {S} tokens > max_len {cache.max_len}")
-        if S == 1 and self.options.compile_decode:
-            logits = self._decode_step(tokens, cache)
-        else:
-            logits = self(tokens, cache.layers, cache.position)
-        cache.position += S
-        # Make the logits depend on the whole new state, so whatever evaluates the
-        # logits also computes the state. Some of it is not read by the logits
-        # (below the indexer budget nothing reads the block keys): left lazy, each
-        # step would keep its own version of those buffers queued until something
-        # finally read them.
-        return mx.depends(logits, cache.arrays())
-
-    def snapshot(self, cache: Qwen4Cache) -> Qwen4Snapshot:
-        return Qwen4Snapshot(cache.position, tuple(cache.recurrent_arrays()), len(cache.restores))
-
-    def restore(self, cache: Qwen4Cache, snapshot: Qwen4Snapshot) -> None:
-        # Attention entries before the snapshot's position must be the ones it saw:
-        # the cache must not have gone back further than it since it was taken.
-        lowest = min([cache.position, *cache.restores[snapshot.restores_seen:]])
-        if snapshot.position > lowest:
-            raise ValueError(
-                f"snapshot at {snapshot.position} is stale: the cache has since been at {lowest} and rewritten"
-            )
-        cache.set_recurrent_arrays(snapshot.arrays)
-        cache.position = snapshot.position
-        cache.restores.append(snapshot.position)
-
-    def clear_compiled(self) -> None:
-        """Drop compiled decode steps, e.g. after swapping a part's code."""
-        self.__dict__.pop("_compiled_steps", None)
-
-    def _decode_step(self, tokens: mx.array, cache: Qwen4Cache) -> mx.array:
-        """One token through a compiled step. The position is an input array, so one
-        compiled function serves a whole band of options.decode_band positions; the band only
-        sets how many key blocks the indexer scores. Positions within the indexer
-        budget get their own variant (plain attention, no scoring)."""
-        if cache.position + 1 <= self.config.indexer_budget:
-            n_blocks = 0  # every past token fits the budget: no block scoring
-        else:
-            size = self.options.decode_band
-            band = min(-(-(cache.position + 1) // size) * size, cache.max_len)
-            n_blocks = band // self.config.indexer_compress_ratio
-        steps = self.__dict__.setdefault("_compiled_steps", {})
-        key = (cache.max_len, n_blocks)
-        if key not in steps:
-            shape = [(isinstance(st.mixer, AttentionState), st.ple is not None) for st in cache.layers]
-            max_len = cache.max_len
-
-            def step(tokens, pos, *arrays):
-                layers = [
-                    LayerState(AttentionState() if attn else DeltaNetState(), PLEState() if ple else None)
-                    for attn, ple in shape
-                ]
-                view = Qwen4Cache(max_len, layers)
-                view.set_arrays(arrays)
-                logits = self(tokens, layers, pos, n_blocks)
-                return (logits, *view.arrays())
-
-            steps[key] = mx.compile(step)
-        pos = mx.array([cache.position], dtype=mx.int32)
-        logits, *arrays = steps[key](tokens, pos, *cache.arrays())
-        cache.set_arrays(arrays)
-        return logits
+    def decode_variant(self, position: int, max_len: int) -> int:
+        """How many key blocks the indexer scores in the one-token step at `position`.
+        Within the budget, none (plain attention). Above it, the blocks up to the end
+        of the options.decode_band-sized band holding the position."""
+        if position + 1 <= self.config.indexer_budget:
+            return 0
+        size = self.options.decode_band
+        band = min(-(-(position + 1) // size) * size, max_len)
+        return band // self.config.indexer_compress_ratio
