@@ -94,7 +94,7 @@ def main():
         holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(args.pressure_gb)], stdout=subprocess.PIPE, text=True)
         holder.stdout.readline()
     try:
-        cache = model.make_cache()
+        cache = model.make_cache(model.max_context)
         done = 0
         for length in args.lengths:
             swap0 = swapped_out_bytes()

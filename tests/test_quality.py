@@ -16,7 +16,18 @@ import json
 import mlx.core as mx
 import pytest
 
-from .reference import DATA, our_step, quality, reference_step, set_reference_kernels, teacher_forced_logprobs
+from .reference import (
+    DATA,
+    LONG_WINDOWS,
+    chunked_feed,
+    our_step,
+    quality,
+    quality_windows,
+    reference_step,
+    set_reference_kernels,
+    teacher_forced_logprobs,
+    teacher_forced_windows,
+)
 
 
 @pytest.mark.parametrize("chunk", [0, 512], ids=["prompt_in_one_call", "prompt_in_chunks_of_512"])
@@ -74,6 +85,56 @@ def test_short_context_within_noise_floor(pair):
     }
     for k, limit in limits.items():
         print("%-20s %12.6f %12.6f %12.6f" % (k, q[k], f[k], limit))
+    assert q["top1_agreement"] >= limits["top1_agreement"], q
+    for k in ("perplexity_abs_diff", "kl_mean", "kl_p99"):
+        assert q[k] <= limits[k], (k, q)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="fails the frozen long bar on perplexity_abs_diff only (0.00416 vs 0.00311, 2026-12-11); "
+    "top-1 and KL pass, KL below the floor itself. Until it passes, the default context stays unset.",
+)
+def test_long_context_within_noise_floor(pair):
+    """Windows of 300 one-token steps at 8K, 16K, 32K and 64K of a code-heavy text,
+    where the indexer's sparse selection and the cache's growth do the real work.
+    The prompt pass goes through breakaway.engine.prefill (chunks of 512), the cache
+    starts at one band and grows. Floor and bar frozen in data/noise_floor_long.json
+    (tools/measure_long_floor.py)."""
+    from breakaway.engine import prefill
+
+    ref, ours, _ = pair
+    floor = json.loads((DATA / "noise_floor_long.json").read_text())
+    raw = (DATA / "long_eval_ids.json").read_text()
+    assert hashlib.sha256(raw.encode()).hexdigest() == floor["long_eval_ids_sha256"], "evaluation text changed"
+    assert tuple(floor["windows"]) == LONG_WINDOWS
+    ids = mx.array(json.loads(raw))[None]
+
+    set_reference_kernels(ref, True)
+    ref_cache = ref.make_cache()
+    ref_call = lambda x: ref(x, cache=ref_cache)  # noqa: E731
+    base = teacher_forced_windows(chunked_feed(ref_call, 2048), ref_call, ids)
+    del ref_cache
+    mx.clear_cache()
+
+    ours.clear_compiled()
+    cache = ours.make_cache(ours.max_context)
+    got = teacher_forced_windows(lambda x: prefill(ours, x, cache), lambda x: ours.forward(x, cache), ids)
+    assert cache.capacity < cache.max_len  # grown per band, not reserved
+    q = quality_windows(base, got)
+    f, bar = floor["floor"], floor["bar"]
+    print("\nlong context %-20s %12s %12s %12s" % ("", "ours", "floor", "bar"))
+    limits = {
+        "top1_agreement": bar["top1_agreement_min"],
+        "perplexity_abs_diff": bar["perplexity_abs_diff_max"],
+        "kl_mean": bar["kl_mean_max"],
+        "kl_p99": bar["kl_p99_max"],
+    }
+    for k, limit in limits.items():
+        print("%-20s %12.6f %12.6f %12.6f" % (k, q[k], f[k], limit))
+    for P, b, o in zip(LONG_WINDOWS, base, got):
+        w = quality_windows([b], [o])
+        print("window %6d: top1 %.4f  kl_mean %.5f  kl_p99 %.4f" % (P, w["top1_agreement"], w["kl_mean"], w["kl_p99"]))
     assert q["top1_agreement"] >= limits["top1_agreement"], q
     for k in ("perplexity_abs_diff", "kl_mean", "kl_p99"):
         assert q[k] <= limits[k], (k, q)

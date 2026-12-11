@@ -5,7 +5,7 @@ model's internals; callers treat caches and snapshots as opaque. The
 implementation is shared (breakaway.runtime.Runtime): a model provides its
 layers and its cache layout.
 
-    cache = model.make_cache()                    # up to the model's max context
+    cache = model.make_cache(32768)               # up to 32,768 tokens; buffers grow
     logits = model.forward(prompt_ids, cache)     # (1, S, vocab); cache.position += S
     snap = model.snapshot(cache)                  # cheap: references, no copy
     logits = model.forward(guess_ids, cache)      # try several tokens at once
@@ -28,7 +28,7 @@ class LanguageModel(Protocol):
 
     def make_cache(self, max_len: int | None = None) -> Cache:
         """A cache for one sequence of up to max_len tokens (default: the model's
-        max context). Buffers grow as the sequence does; growing raises MemoryError
+        default context, if it sets one). Buffers grow as the sequence does; growing raises MemoryError
         when the machine is out of free memory."""
 
     def forward(self, tokens: mx.array, cache: Cache) -> mx.array:

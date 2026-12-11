@@ -172,11 +172,12 @@ def test_growth_refused_without_free_memory():
     assert (cache.position, cache.capacity) == (5, 8)
 
 
-def test_cap_defaults_to_the_models_max_context():
+def test_cap_defaults_to_the_models_default_context():
     model = _grown(4)
+    model.max_context = 1000  # a supported length is not a default
     with pytest.raises(ValueError, match="max_len is required"):
         model.make_cache()
-    model.max_context = 20
+    model.default_context = 20
     cache = model.make_cache()
     assert (cache.max_len, cache.capacity) == (20, 4)
 

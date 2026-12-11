@@ -25,7 +25,9 @@ A model subclasses `Runtime` (with nn.Module) and provides only its own parts:
   step must be specialized on, for a step whose last token is at `position`
   (default: nothing). One compiled function is built per (capacity, variant, S).
 - `options` with `compile_decode` (default True).
-- `max_context`: the longest sequence the model supports (default cache cap).
+- `max_context`: the longest sequence the model supports.
+- `default_context`: make_cache's cap when none is given. Set only once the model
+  passes its quality bar at that length; until then callers pass max_len.
 
 Positional buffers grow with the sequence instead of being reserved up front: a
 cache starts with `grow_by` rows and `forward` extends every positional field to
@@ -187,6 +189,7 @@ class Runtime:
     """The engine interface (breakaway.engine.LanguageModel), shared by every model."""
 
     max_context: int | None = None
+    default_context: int | None = None  # make_cache's cap when none is given
     grow_by: int = GROW_BY
     compiled_lengths: tuple = (1, 2, 3, 4, 8, 16)  # calls of these many tokens use a compiled step
     memory_reserve: int = MEMORY_RESERVE
@@ -207,11 +210,11 @@ class Runtime:
         return available_memory()
 
     def make_cache(self, max_len: int | None = None) -> Cache:
-        """A cache for up to max_len tokens (default: the model's max_context).
+        """A cache for up to max_len tokens (default: the model's default_context).
         Positional buffers start at grow_by rows and grow as the sequence does."""
-        max_len = max_len or self.max_context
+        max_len = max_len or self.default_context
         if not max_len:
-            raise ValueError("max_len is required: the model sets no max_context")
+            raise ValueError("max_len is required: the model sets no default_context")
         states = self.new_states(min(max_len, self.grow_by))
         missing = [f"{type(obj).__name__}.{name}" for obj, name in _slots(states) if getattr(obj, name) is None]
         if missing:
