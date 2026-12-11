@@ -6,8 +6,9 @@ greedy-decode --tokens tokens. Reports medians over --runs warm runs:
 - tok/s with a pipelined loop (next step queued before waiting, as mlx-lm does)
 - one step: kernel-type graph ops, Python build time, GPU time
 
-Only the engine being measured is loaded. "swapouts_during" must be 0 for the
-numbers to count: a run that pages measures the disk, not the engine.
+Only the engine being measured is loaded. "swapped_out_mb_during_run" is what
+the system swapped out while this engine ran (growth, not the system total). It
+must be 0 for the numbers to count: a run that swaps measures the disk.
 
 usage: python bench/decode.py MODEL_DIR [--engine ours|reference|both]
 """
@@ -37,9 +38,11 @@ def greedy(logits):
     return mx.argmax(logits[:, -1, :], axis=-1)[:, None]
 
 
-def swapouts():
+def swapped_out_bytes():
+    """Bytes the system has swapped out since boot (vm_stat pages x page size)."""
     out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
-    return int(re.search(r"Swapouts:\s+(\d+)", out).group(1)) if "Swapouts" in out else 0
+    page = int(re.search(r"page size of (\d+) bytes", out).group(1))
+    return int(re.search(r"Swapouts:\s+(\d+)", out).group(1)) * page
 
 
 def prompt_then(step, prompt):
@@ -113,7 +116,7 @@ def main():
             model = load(Path(args.model_dir))
             make = lambda: our_step(model)  # noqa: E731
         mx.reset_peak_memory()
-        swap0 = swapouts()
+        swap0 = swapped_out_bytes()
         t = time.perf_counter()
         decode_tps(make(), prompt, 8)  # warm-up (and compile, if any)
         warm_s = time.perf_counter() - t
@@ -122,7 +125,8 @@ def main():
         print(json.dumps({"engine": name, "prompt": args.prompt, "decode_tok_s": round(statistics.median(tps), 1),
                           "runs": [round(x, 1) for x in tps], "warmup_s": round(warm_s, 1), **prof,
                           "peak_gb": round(mx.get_peak_memory() / 1e9, 1),
-                          "swapouts_during": swapouts() - swap0}), flush=True)
+                          "swapped_out_mb_during_run": round((swapped_out_bytes() - swap0) / 1e6, 1)}),
+              flush=True)
         del model, make
         mx.clear_cache()
 
