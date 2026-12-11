@@ -62,6 +62,7 @@ source = { editable = "." }
 dependencies = [
     { name = "mlx" },
     { name = "mlx", extra = ["cpu"], marker = "sys_platform == 'linux'" },
+    { name = "numpy" },
 ]
 
 [package.dev-dependencies]
@@ -74,6 +75,7 @@ dev = [
 requires-dist = [
     { name = "mlx", specifier = "==0.32.5" },
     { name = "mlx", extras = ["cpu"], marker = "sys_platform == 'linux'", specifier = "==0.32.5" },
+    { name = "numpy", specifier = ">=2" },
 ]
 
 [package.metadata.requires-dev]
