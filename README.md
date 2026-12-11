@@ -10,9 +10,19 @@ First supported model: Qwen4-35B-A3B. Early development; not usable yet.
 uv sync
 ```
 
+## Tests
+
+```sh
+BREAKAWAY_QWEN4=/path/to/Qwen4-35B-A3B-4bit-text uv run pytest
+```
+
+Tests that need the model are skipped when `BREAKAWAY_QWEN4` is not set.
+
 ## Benchmarks
 
-`bench/bandwidth.py` measures GPU memory read bandwidth, the main input to decode speed for a memory-bound model.
+- `bench/bandwidth.py`: GPU memory read bandwidth.
+- `bench/dispatch.py`: fixed cost of one GPU job, host build time vs GPU time.
+- `bench/expert_matmul.py`: 4-bit expert matmuls at MoE sizes, one job per expert vs one grouped job.
 
 ```sh
 uv run python bench/bandwidth.py

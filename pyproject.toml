@@ -3,7 +3,15 @@ name = "breakaway"
 version = "0.0.1"
 description = "A small, fast inference engine for local LLMs on Apple Silicon"
 requires-python = ">=3.12"
-dependencies = ["mlx>=0.32"]
+dependencies = ["mlx==0.32.5"]
 
 [dependency-groups]
-dev = ["mlx-vlm==0.8.3"]
+dev = [
+    "pytest>=8",
+    # Reference implementation for parity tests only (Qwen4 support, ml-explore/mlx-lm#2140).
+    "mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

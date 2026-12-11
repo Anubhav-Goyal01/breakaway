@@ -1,0 +1,40 @@
+"""Load a checkpoint directory into a model."""
+
+from pathlib import Path
+
+import mlx.core as mx
+
+from breakaway.models.qwen4 import ngram
+from breakaway.models.qwen4.config import Qwen4Config
+from breakaway.models.qwen4.model import Qwen4
+
+
+def read_weights(path: Path) -> dict[str, mx.array]:
+    """All tensors of all *.safetensors files. mx.load maps them lazily: nothing is read yet."""
+    weights = {}
+    for file in sorted(path.glob("*.safetensors")):
+        weights.update(mx.load(str(file)))
+    return weights
+
+
+def build(config: Qwen4Config) -> Qwen4:
+    n_tables = (config.ngram_size - 1) * config.heads_per_ngram
+    ple_rows = {
+        layer_id - 1: ngram.table_rows(config.ngram_vocab_size_base, n_tables, i)
+        for i, layer_id in enumerate(config.ple_layer_ids)
+    }
+    return Qwen4(config, ple_rows)
+
+
+def load(path: str | Path, weights: dict[str, mx.array] | None = None) -> Qwen4:
+    """Build the model and load every checkpoint tensor by name.
+
+    Strict: a missing tensor, an extra tensor or a shape mismatch is an error.
+    `weights` lets a caller share already-loaded arrays (no second copy in memory).
+    """
+    path = Path(path)
+    model = build(Qwen4Config.from_file(path / "config.json"))
+    if weights is None:
+        weights = read_weights(path)
+    model.load_weights(list(weights.items()), strict=True)
+    return model
