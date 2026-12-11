@@ -1,6 +1,6 @@
 {
   "about": "reference kernels off vs reference kernels on (base), teacher-forced on tests/data/eval_ids.json",
-  "rule": "ours vs reference kernels on: top1_agreement >= floor, perplexity_abs_diff <= floor, kl_mean <= floor, kl_p99 <= floor",
+  "rule": "ours vs reference kernels on must meet every limit in 'bar'",
   "eval_ids_sha256": "d3c065e32ffb7e36e4692d874e0de8be305ef3831d1ea4eba89f911fbdf61e80",
   "prefill": 2304,
   "mlx": "0.32.5",
@@ -24,5 +24,109 @@
     "kl_mean": 0.0,
     "kl_p99": 0.0,
     "kl_max": 0.0
+  },
+  "calibration": {
+    "compiled_parts": {
+      "positions": 2559,
+      "top1_agreement": 0.9718640446662903,
+      "perplexity_base": 2.8537678718566895,
+      "perplexity_other": 2.839365005493164,
+      "perplexity_abs_diff": 0.01440286636352539,
+      "kl_mean": 0.009940612129867077,
+      "kl_p99": 0.12555517256259918,
+      "kl_max": 0.761287271976471,
+      "kind": "correct"
+    },
+    "fp32_activations": {
+      "positions": 2559,
+      "top1_agreement": 0.9675654768943787,
+      "perplexity_base": 2.8537678718566895,
+      "perplexity_other": 2.8344085216522217,
+      "perplexity_abs_diff": 0.019359350204467773,
+      "kl_mean": 0.009350942447781563,
+      "kl_p99": 0.11302053928375244,
+      "kl_max": 0.5978831648826599,
+      "kind": "correct"
+    },
+    "unsorted_experts": {
+      "positions": 2559,
+      "top1_agreement": 0.9710824489593506,
+      "perplexity_base": 2.8537678718566895,
+      "perplexity_other": 2.832023859024048,
+      "perplexity_abs_diff": 0.0217440128326416,
+      "kl_mean": 0.009000019170343876,
+      "kl_p99": 0.1227266937494278,
+      "kl_max": 0.7660131454467773,
+      "kind": "correct"
+    },
+    "explicit_attention": {
+      "positions": 2559,
+      "top1_agreement": 0.9710824489593506,
+      "perplexity_base": 2.8537678718566895,
+      "perplexity_other": 2.8393964767456055,
+      "perplexity_abs_diff": 0.014371395111083984,
+      "kl_mean": 0.008189142681658268,
+      "kl_p99": 0.097913458943367,
+      "kl_max": 0.5928845405578613,
+      "kind": "correct"
+    },
+    "ple_dropped": {
+      "positions": 2559,
+      "top1_agreement": 0.5322391390800476,
+      "perplexity_base": 2.8537678718566895,
+      "perplexity_other": 19.603273391723633,
+      "perplexity_abs_diff": 16.749505519866943,
+      "kl_mean": 2.14281964302063,
+      "kl_p99": 10.86096477508545,
+      "kl_max": 15.413304328918457,
+      "kind": "bug"
+    },
+    "ngram_seed_1235": {
+      "positions": 2559,
+      "top1_agreement": 0.8186792135238647,
+      "perplexity_base": 2.8537678718566895,
+      "perplexity_other": 3.7257046699523926,
+      "perplexity_abs_diff": 0.8719367980957031,
+      "kl_mean": 0.436631441116333,
+      "kl_p99": 4.260457515716553,
+      "kl_max": 9.52796745300293,
+      "kind": "bug"
+    },
+    "norm_plus_one": {
+      "positions": 2559,
+      "top1_agreement": 0.024228215217590332,
+      "perplexity_base": 2.8537678718566895,
+      "perplexity_other": 344047.21875,
+      "perplexity_abs_diff": 344044.36498212814,
+      "kl_mean": 11.962158203125,
+      "kl_p99": 22.876922607421875,
+      "kl_max": 71.07742309570312,
+      "kind": "bug"
+    },
+    "top7_experts": {
+      "positions": 2559,
+      "top1_agreement": 0.9413833618164062,
+      "perplexity_base": 2.8537678718566895,
+      "perplexity_other": 2.888915538787842,
+      "perplexity_abs_diff": 0.035147666931152344,
+      "kl_mean": 0.037413306534290314,
+      "kl_p99": 0.4276989698410034,
+      "kl_max": 2.0408475399017334,
+      "kind": "bug"
+    }
+  },
+  "bar": {
+    "top1_agreement_min": 0.9577960669994354,
+    "perplexity_abs_diff_max": 0.02880573272705078,
+    "kl_mean_max": 0.019881224259734154,
+    "kl_p99_max": 0.25111034512519836,
+    "multiples_of_floor": {
+      "top1_disagreement": 1.5,
+      "perplexity_abs_diff": 2,
+      "kl_mean": 2,
+      "kl_p99": 2
+    },
+    "set": "2026-12-11, from the calibration below, after Phase 1 (commit eb8f0ba) and before any Phase 2 change or custom kernel",
+    "why": "Correct variants (compiled parts, fp32 activations, unsorted experts, explicit fp32 attention) reach at most 1.15x floor top-1 disagreement, 1.51x perplexity diff, 1.0x KL mean, 1.0x KL p99. The mildest planted bug (top-7 experts) reaches 2.08x disagreement, 2.44x perplexity diff, 3.76x KL mean, 3.41x KL p99. 2x sits in the gap for the perplexity and KL numbers; 2x disagreement would sit 6 positions from top-7, so top-1 uses 1.5x. The bar reliably catches bugs at least as large as dropping 1 of 8 experts. Smaller bugs (one layer, long-context-only) are within its noise, so every new kernel must pass its per-part test first; the bar is the backstop, not the main check."
   }
 }
