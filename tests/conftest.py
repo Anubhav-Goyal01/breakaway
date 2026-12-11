@@ -3,6 +3,12 @@ from pathlib import Path
 
 import pytest
 
+if os.environ.get("BREAKAWAY_DEVICE") == "cpu":
+    # CI runners may have no Metal device; the model-free tests run the same on CPU.
+    import mlx.core as mx
+
+    mx.set_default_device(mx.cpu)
+
 
 @pytest.fixture(scope="session")
 def qwen4_path() -> Path:
