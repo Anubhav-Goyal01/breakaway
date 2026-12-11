@@ -222,36 +222,37 @@ class Indexer(nn.Module):
         return mx.minimum(tok, last_row), valid
 
     def decode(self, x: mx.array, st: AttentionState, pos: mx.array, nb: int):
-        """One token at position `pos` (an array), fixed shapes for the compiled step.
-        Scores the first nb key blocks. Returns the selection, or None when nb == 0
-        (the step covers only positions within the budget: plain attention)."""
-        B = x.shape[0]
+        """S new tokens at positions pos.. (pos an array), fixed shapes for the compiled
+        step. Scores the first nb key blocks. Returns the selection, or None when
+        nb == 0 (the step covers only positions within the budget: plain attention)."""
+        B, S, _ = x.shape
         r = self.r
         qk = self.index_qk_proj(x)
         split = self.n_heads * self.dim
-        q = qk[..., :split].reshape(B, 1, self.n_heads, self.dim)
-        raw_k = qk[..., split:].reshape(B, 1, self.dim)
+        q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
+        raw_k = qk[..., split:].reshape(B, S, self.dim)
         st.index_keys = mx.slice_update(st.index_keys, raw_k, pos, axes=(1,))
 
-        # Pooled key of the block of r rows ending here (rows before 0 count as zeros).
-        rows = pos + mx.arange(1 - r, 1)
-        window = mx.take(st.index_keys, mx.maximum(rows, 0), axis=1)
-        window = mx.where((rows >= 0)[None, :, None], window, mx.zeros_like(window))
-        pooled = window.astype(mx.float32).mean(axis=1, keepdims=True).astype(raw_k.dtype)
+        # Pooled key of the block of r rows ending at each new row (rows before 0 are zeros).
+        at = pos + mx.arange(S)  # positions of the new tokens
+        rows = at[:, None] + mx.arange(1 - r, 1)  # (S, r)
+        window = mx.take(st.index_keys, mx.maximum(rows, 0).flatten(), axis=1).reshape(B, S, r, -1)
+        window = mx.where((rows >= 0)[None, :, :, None], window, mx.zeros_like(window))
+        pooled = window.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
         block_key = self.rope(self.k_layernorm(pooled), offset=pos - (r - 1))
         st.block_keys = mx.slice_update(st.block_keys, block_key, pos, axes=(1,))
         if nb == 0:
             return None
 
-        # Score the first nb blocks (a band that covers the position); later ones are masked.
+        # Score the first nb blocks (a band that covers the positions); later ones are masked.
         block_keys = st.block_keys[:, r - 1 : nb * r : r]
         q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
-        n_complete = mx.broadcast_to(((pos + 1) // r).reshape(1, 1), (B, 1))
+        n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
         scores = q @ block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
-        scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.dim)  # (B, 1, nb)
+        scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.dim)  # (B, S, nb)
         cols = mx.arange(nb)
         scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
-        return self._select(scores, cols, n_complete, pos, st.max_len - 1)
+        return self._select(scores, cols, n_complete, at[:, None], st.max_len - 1)
 
 
 def _write(buf: mx.array, x: mx.array, start: int, axis: int) -> mx.array:
@@ -300,7 +301,7 @@ class Attention(nn.Module):
 
     def __call__(self, x: mx.array, st: AttentionState, pos, n_blocks: int = 0) -> mx.array:
         """New tokens x at position `pos`: a Python int on the prompt path, a (1,)
-        array inside the compiled one-token step (which scores n_blocks key blocks)."""
+        array inside a compiled short step (which scores n_blocks key blocks)."""
         if isinstance(pos, mx.array):
             return self._decode(x, st, pos, n_blocks)
         B, S, _ = x.shape
@@ -329,24 +330,31 @@ class Attention(nn.Module):
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _decode(self, x: mx.array, st: AttentionState, pos: mx.array, n_blocks: int) -> mx.array:
-        """One token at position `pos` (an array): write k, v in place, attend to the
-        indexer's selection."""
-        B = x.shape[0]
+        """S tokens at positions pos.. (pos an array; S is small: one token, or a few
+        guesses to check): write k, v in place, attend to the indexer's selection."""
+        B, S, _ = x.shape
         q, k, v, gate = self._qkv(x, pos)
         st.keys = mx.slice_update(st.keys, k, pos, axes=(2,))
         st.values = mx.slice_update(st.values, v, pos, axes=(2,))
         selection = self.indexer.decode(x, st, pos, n_blocks)
         if selection is None:
             # Within the budget: every past token, as plain attention over the first
-            # `budget` rows with the rest masked.
+            # `budget` rows with the rest masked (causally for several tokens).
             n = min(self.indexer.budget, st.max_len)
-            mask = (mx.arange(n) <= pos)[None, None, None]
+            mask = (mx.arange(n)[None] <= (pos + mx.arange(S))[:, None])[None, None]
             out = mx.fast.scaled_dot_product_attention(
                 q, st.keys[:, :, :n], st.values[:, :, :n], scale=self.scale, mask=mask
             )
-        else:
+        elif S == 1:
             out = self._attend_selected(q, st.keys, st.values, *selection)
-        out = out.transpose(0, 2, 1, 3).reshape(B, 1, -1)
+        else:  # each token gathers its own selection
+            tok, valid = selection
+            out = mx.concatenate(
+                [self._attend_selected(q[:, :, i : i + 1], st.keys, st.values, tok[:, i : i + 1], valid[:, i : i + 1])
+                 for i in range(S)],
+                axis=2,
+            )
+        out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _attend_selected(self, q, keys, values, tok, valid):
@@ -661,6 +669,12 @@ class Qwen4(Runtime, nn.Module):
                 )
             layers.append(LayerState(mixer, ple))
         return layers
+
+    def compiles(self, position: int, S: int, capacity: int) -> bool:
+        """Several tokens within the indexer budget stay on the prompt path: the
+        compiled form attends over a fixed, masked row count, and with 8 tokens its
+        rounding measured 1.32x the prompt path's against float32 (bar 1.25x)."""
+        return S == 1 or position + S > self.config.indexer_budget
 
     def decode_variant(self, position: int, capacity: int) -> int:
         """How many key blocks the indexer scores in the one-token step at `position`.

@@ -123,6 +123,76 @@ def test_compiled_decode_across_bands_above_the_budget(qwen4_with, plain, ids):
         assert_close(a[:, t], b[:, t], f"logits at step {t}")
 
 
+@pytest.mark.parametrize("layer", [3, 39])
+@pytest.mark.parametrize("S", [2, 3, 4, 8, 16])
+def test_attention_multi_token_decode_path(qwen4, capture, layer, S):
+    """S tokens at once through the decode path (position as an array: checking
+    guesses) against the prompt path, on recorded hidden states, past the indexer
+    budget. Buffers exactly equal. Outputs: the two paths attend in different
+    orders (fixed masked rows or a per-token gather vs one causal or selection-masked
+    pass), so, as in _check_dense_rounding, both are measured against the same layer
+    run in float32 and the decode path may be no further off than the prompt path."""
+    import copy
+
+    from breakaway.models.qwen4.cache import AttentionState
+
+    att = qwen4.model.layers[layer].self_attn
+    x = capture[f"prefill/layers.{layer}.mixer/call/in.x"]
+    T = x.shape[1]
+    for L in (T - S,):  # past the budget (several tokens within it take the prompt path)
+        st = AttentionState()
+        att.allocate(st, 4096, 1, x.dtype)
+        att(x[:, :L], st, 0)
+        a, b = copy.copy(st), copy.copy(st)
+        last = L + S - 1
+        n_blocks = st.max_len // 4 if last + 1 > att.indexer.budget else 0
+        ya = att(x[:, L : L + S], a, L)
+        yb = att(x[:, L : L + S], b, mx.array([L], dtype=mx.int32), n_blocks)
+        mx.eval(ya, yb, a.arrays(), b.arrays())
+        f32 = lambda t: t.astype(mx.float32)  # noqa: E731
+        sf = AttentionState()
+        att.allocate(sf, 4096, 1, mx.float32)
+        att(f32(x[:, :L]), sf, 0)
+        exact = att(f32(x[:, L : L + S]), sf, L)
+        err = lambda t: mx.abs(f32(t) - exact).mean().item()  # noqa: E731
+        print(f"layer {layer} S={S} at {L}: decode {err(yb):.3e}, prompt path {err(ya):.3e}")
+        assert err(yb) <= 1.25 * err(ya), f"layer {layer} S={S} at {L}: decode {err(yb):.2e} vs prompt {err(ya):.2e}"
+        for name in ("keys", "values", "index_keys", "block_keys"):
+            assert mx.array_equal(getattr(a, name), getattr(b, name)).item(), f"{name} S={S} at {L}"
+
+
+@pytest.mark.parametrize("start", [1000, 2100], ids=["below_budget", "above_budget"])
+def test_compiled_multi_token_steps(qwen4_with, ids, start):
+    """Calls of 2, 3, 4, 8 and 16 tokens past the indexer budget use compiled steps
+    (position as data), equal bit for bit to the same step run uncompiled, logits and
+    every state array; within the budget they take the prompt path. (The
+    whole model's logits differ from the prompt path's by rounding amplified through
+    40 layers; each part is held to the tolerance in the test above and the kernel
+    tests, and the whole model by test_quality.)"""
+    from breakaway.runtime import _empty_like, set_state_arrays, state_arrays
+
+    model = qwen4_with(decode_band=1024)
+    for S in (2, 3, 4, 8, 16):
+        cache = model.make_cache(4096)
+        model.forward(ids[:, :start], cache)
+        mx.eval(cache.arrays())
+        tokens = ids[:, start : start + S].astype(mx.int32)
+        plain_states = _empty_like(cache.states)  # same state arrays, separate objects
+        set_state_arrays(plain_states, cache.arrays())
+        if start + S <= 2048:  # within the indexer budget: the prompt path, not compiled
+            expected = model(tokens, plain_states, start)
+        else:
+            pos = mx.array([start], dtype=mx.int32)
+            expected = model(tokens, plain_states, pos, model.decode_variant(start + S - 1, cache.capacity))
+        got = model.forward(tokens, cache)
+        mx.eval(expected, got, cache.arrays())
+        compiled = any(k[2] == S for k in model.__dict__.get("_compiled_steps", {}))
+        assert compiled == (start + S > 2048), S
+        assert mx.array_equal(got, expected).item(), f"S={S} logits"
+        for x, y in zip(cache.arrays(), state_arrays(plain_states)):
+            assert mx.array_equal(x, y).item(), f"S={S} state"
+
+
 def test_growing_cache_matches_full_allocation(qwen4_with, ids):
     """Buffers grown by the runtime mid-run (2,048 -> 3,072 rows, during decode
     above the budget) give the same logits, bit for bit, as buffers allocated for

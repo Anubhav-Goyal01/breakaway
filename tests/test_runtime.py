@@ -73,8 +73,8 @@ def test_compiled_step_matches_uncompiled():
 
 def test_one_compiled_function_per_variant():
     model = Toy()
-    _decode(model, prompt=3, n=8)  # positions 3..10: variants 0, 1, 2
-    assert sorted(model._compiled_steps) == [(32, 0), (32, 1), (32, 2)]
+    _decode(model, prompt=3, n=8)  # a 3-token call ending at 2, then positions 3..10: variants 0, 1, 2
+    assert sorted(model._compiled_steps) == [(32, 0, 1), (32, 0, 3), (32, 1, 1), (32, 2, 1)]
 
 
 def test_snapshot_keeps_only_recurrent_state():

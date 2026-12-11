@@ -19,10 +19,11 @@ A model subclasses `Runtime` (with nn.Module) and provides only its own parts:
       positional would make restore silently wrong (tests/test_runtime.py).
 - `__call__(tokens, states, pos, variant=None)`: the forward pass. `pos` is the
   position of the first token: a Python int on the prompt path, a (1,) int32
-  array inside the compiled one-token step.
+  array inside a compiled short step (S in `compiled_lengths`: one token, or a
+  few guessed tokens to check at once).
 - `decode_variant(position, capacity)`: anything besides shapes the compiled
-  one-token step must be specialized on (default: nothing). One compiled function
-  is built per (capacity, variant).
+  step must be specialized on, for a step whose last token is at `position`
+  (default: nothing). One compiled function is built per (capacity, variant, S).
 - `options` with `compile_decode` (default True).
 - `max_context`: the longest sequence the model supports (default cache cap).
 
@@ -187,6 +188,7 @@ class Runtime:
 
     max_context: int | None = None
     grow_by: int = GROW_BY
+    compiled_lengths: tuple = (1, 2, 3, 4, 8, 16)  # calls of these many tokens use a compiled step
     memory_reserve: int = MEMORY_RESERVE
 
     def new_states(self, capacity: int) -> list:
@@ -194,6 +196,12 @@ class Runtime:
 
     def decode_variant(self, position: int, capacity: int):
         return None
+
+    def compiles(self, position: int, S: int, capacity: int) -> bool:
+        """Whether a call of S tokens at `position` (S in compiled_lengths) takes the
+        compiled step; otherwise the prompt path. A model can keep some calls on the
+        prompt path where its compiled form is not held to the same bar."""
+        return True
 
     def available_memory(self) -> int:
         return available_memory()
@@ -248,7 +256,11 @@ class Runtime:
             raise ValueError(f"cache full: {cache.position} + {S} tokens > max_len {cache.max_len}")
         if cache.position + S > cache.capacity:
             self.grow(cache, cache.position + S)
-        if S == 1 and getattr(self.options, "compile_decode", True):
+        if (
+            S in self.compiled_lengths
+            and getattr(self.options, "compile_decode", True)
+            and self.compiles(cache.position, S, cache.capacity)
+        ):
             logits = self._decode_step(tokens, cache)
         else:
             logits = self(tokens, cache.states, cache.position)
@@ -279,13 +291,13 @@ class Runtime:
         self.__dict__.pop("_compiled_steps", None)
 
     def _decode_step(self, tokens: mx.array, cache: Cache) -> mx.array:
-        """One token through a compiled step. The position is an input array, so one
-        compiled function serves every position with the same variant; the state
-        arrays go in and come out, written in place."""
-        capacity = cache.capacity
-        variant = self.decode_variant(cache.position, capacity)
+        """A few tokens through a compiled step. The position is an input array, so
+        one compiled function serves every position with the same variant and length;
+        the state arrays go in and come out, written in place."""
+        capacity, S = cache.capacity, tokens.shape[1]
+        variant = self.decode_variant(cache.position + S - 1, capacity)
         steps = self.__dict__.setdefault("_compiled_steps", {})
-        key = (capacity, variant)
+        key = (capacity, variant, S)
         if key not in steps:
             template = _empty_like(cache.states)
 
