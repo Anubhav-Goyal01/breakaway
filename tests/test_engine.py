@@ -1,4 +1,4 @@
-"""The engine interface (breakaway.engine) on Qwen4: snapshots, memory,
+"""The engine interface (breakaway.engine) on Qwen4: compiled decode, snapshots,
 cache limits. Tokens come from the frozen evaluation text."""
 
 import json
@@ -7,6 +7,7 @@ import mlx.core as mx
 import pytest
 
 from .reference import DATA
+from .tolerance import assert_close
 
 
 @pytest.fixture(scope="module")
@@ -14,6 +15,106 @@ def ids():
     return mx.array(json.loads((DATA / "eval_ids.json").read_text()))[None]
 
 
+@pytest.fixture(scope="module")
+def plain(qwen4_with):
+    """Our model with compiled decode off: one-token calls take the prompt path."""
+    return qwen4_with(compile_decode=False)
+
+
+def _decode(model, ids, prompt, steps, max_len=512):
+    """Logits for the last prompt position and each of `steps` single tokens."""
+    cache = model.make_cache(max_len)
+    out = [model.forward(ids[:, :prompt], cache)[:, -1:]]
+    for t in range(prompt, prompt + steps):
+        out.append(model.forward(ids[:, t : t + 1], cache))
+    out = mx.concatenate(out, axis=1)
+    mx.eval(out)
+    return out, cache
+
+
+@pytest.mark.parametrize("layer", [3, 39])
+def test_attention_decode_path_matches_uncompiled(qwen4, capture, layer):
+    """The fixed-shape decode path (position as an array) against the uncompiled path,
+    one token at a time from the same state, on recorded hidden states: buffers
+    exactly equal, outputs within tolerance above the budget. Below it, see
+    _check_dense_rounding. With the long capture this crosses the indexer budget."""
+    import copy
+
+    from breakaway.models.qwen4.cache import AttentionState
+
+    att = qwen4.model.layers[layer].self_attn
+    x = capture[f"prefill/layers.{layer}.mixer/call/in.x"]
+    T = x.shape[1]
+    st = AttentionState()
+    att(x[:, : T - 12], st, 0)
+    for L in range(T - 12, T):
+        a, b = copy.copy(st), copy.copy(st)
+        above = L + 1 > att.indexer.budget
+        ya = att(x[:, L : L + 1], a, L)
+        yb = att(x[:, L : L + 1], b, mx.array([L], dtype=mx.int32), st.max_len // 4 if above else 0)
+        mx.eval(ya, yb, a.arrays(), b.arrays())
+        if above:
+            assert_close(yb, ya, f"layer {layer} position {L}")
+        else:
+            _check_dense_rounding(att, x[:, L : L + 1], a, L)
+        for name in ("keys", "values", "index_keys", "block_keys"):
+            assert mx.array_equal(getattr(a, name), getattr(b, name)).item(), f"{name} at {L}"
+        st = a
+
+
+def _check_dense_rounding(att, x, st, L):
+    """Below the budget the compiled step attends over a fixed number of rows with the
+    rest masked; the plain path attends over exactly L + 1 rows. Same math, different
+    summation order. Against attention computed in float32, the compiled way must be
+    no further off than the plain way (with a little slack for ties in rounding)."""
+    q, _, _, _ = att._qkv(x, L)
+    n = min(att.indexer.budget, st.max_len)
+    k, v = st.keys[:, :, :n], st.values[:, :, :n]
+    sdpa = mx.fast.scaled_dot_product_attention
+    dense = sdpa(q, k, v, scale=att.scale, mask=(mx.arange(n) <= L)[None, None, None])
+    plain = sdpa(q, k[:, :, : L + 1], v[:, :, : L + 1], scale=att.scale)
+    f32 = lambda t: t.astype(mx.float32)  # noqa: E731
+    exact = sdpa(f32(q), f32(k[:, :, : L + 1]), f32(v[:, :, : L + 1]), scale=att.scale)
+    err = lambda t: mx.abs(f32(t) - exact).mean().item()  # noqa: E731
+    assert err(dense) <= 1.25 * err(plain), f"position {L}: compiled {err(dense):.2e} vs plain {err(plain):.2e}"
+
+
+@pytest.mark.parametrize("layer", [3, 39])
+def test_attention_decode_band_size(qwen4, capture, layer):
+    """How many key blocks the decode step scores (its band) must not change which
+    past positions it attends to: the smallest band that covers the position against
+    the whole cache, compared as sets of selected positions, exactly."""
+    import copy
+
+    from breakaway.models.qwen4.cache import AttentionState
+
+    att = qwen4.model.layers[layer].self_attn
+    x = capture[f"prefill/layers.{layer}.mixer/call/in.x"]
+    T = x.shape[1]
+    st = AttentionState()
+    att.allocate(st, 4 * T, 1, x.dtype)
+    att(x[:, : T - 4], st, 0)
+    for L in range(T - 4, T):
+        picked = []
+        for n_blocks in (-(-(L + 1) // 64) * 64 // 4, st.max_len // 4):
+            s2 = copy.copy(st)
+            tok, valid = att.indexer.decode(x[:, L : L + 1], s2, mx.array([L], dtype=mx.int32), n_blocks)
+            picked.append(sorted(set(mx.where(valid, tok, -1).flatten().tolist()) - {-1}))
+        assert picked[0] == picked[1], f"layer {layer} position {L}"
+        att(x[:, L : L + 1], st, L)
+
+
+def test_compiled_decode_across_bands_above_the_budget(qwen4_with, plain, ids):
+    """Whole model through forward(): from 2,040 across the budget (2,048) and three
+    64-position bands, compiled against uncompiled: bit-identical above the budget."""
+    banded = qwen4_with(decode_band=64)
+    a, ca = _decode(banded, ids, 2040, 160, max_len=2560)
+    b, _ = _decode(plain, ids, 2040, 160, max_len=2560)
+    assert ca.position == 2200
+    assert len(banded.__dict__["_compiled_steps"]) >= 4  # within-budget variant + 3 bands
+    assert mx.array_equal(a[:, 9:], b[:, 9:]).item()  # positions 2048+
+    for t in range(9):  # below the budget: rounding only
+        assert_close(a[:, t], b[:, t], f"logits at step {t}")
 
 
 def test_decode_memory_stays_bounded(qwen4, ids):
@@ -38,10 +139,11 @@ def test_decode_memory_stays_bounded(qwen4, ids):
     assert worst[0] < 64, worst
 
 
-def test_guess_restore_then_decode(qwen4, ids):
+@pytest.mark.parametrize("compiled", [True, False])
+def test_guess_restore_then_decode(qwen4, plain, ids, compiled):
     """Phase 4's pattern above the budget: run several guessed tokens in one call,
     restore, then decode one token at a time. Must equal never having guessed."""
-    model = qwen4
+    model = qwen4 if compiled else plain
 
     def run(guess):
         cache = model.make_cache(2560)
@@ -58,8 +160,9 @@ def test_guess_restore_then_decode(qwen4, ids):
         assert mx.array_equal(a, b).item()
 
 
-def test_snapshot_restore_replays_exactly(qwen4, ids):
-    model = qwen4
+@pytest.mark.parametrize("compiled", [True, False])
+def test_snapshot_restore_replays_exactly(qwen4, plain, ids, compiled):
+    model = qwen4 if compiled else plain
     cache = model.make_cache(256)
     model.forward(ids[:, :50], cache)
     snap = model.snapshot(cache)

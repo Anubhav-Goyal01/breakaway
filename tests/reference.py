@@ -43,6 +43,7 @@ def reference_step(ref):
 
 def our_step(ours, max_len: int = 4096):
     """Our engine through its public interface (breakaway.engine.LanguageModel)."""
+    ours.clear_compiled()  # trace again: callers may have swapped code in (calibration variants)
     cache = ours.make_cache(max_len)
     return lambda ids: ours.forward(ids, cache)
 

@@ -15,7 +15,7 @@ model = load(model_dir)
 cache = model.make_cache(max_len=32768)  # every buffer allocated once
 logits = model.forward(prompt_ids, cache)  # runs at cache.position, advances it
 snap = model.snapshot(cache)
-logits = model.forward(next_ids, cache)
+logits = model.forward(next_ids, cache)  # one token: a compiled step
 model.restore(cache, snap)  # back to the snapshot
 ```
 
@@ -43,7 +43,7 @@ is [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pypro
   reference as it normally runs must be within the noise floor in `tests/data/noise_floor.json`
   (the reference's plain path against its own fast kernels).
 - `test_twin.py`: exact match against the reference's plain path, while our engine uses the same ops.
-- `test_engine.py`: the interface: snapshot and restore, memory per decode step, cache limits.
+- `test_engine.py`: the interface: compiled decode against the uncompiled path, snapshot and restore.
 - `test_ngram.py`: n-gram hash constants and row ids against Qwen's original checkpoint and code.
 
 ## Tools

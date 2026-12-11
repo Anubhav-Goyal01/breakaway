@@ -39,7 +39,7 @@ def qwen4(pair):
 @pytest.fixture(scope="session")
 def qwen4_with(pair, qwen4_path):
     """Another instance of our model with other options, on the same weights (no
-    second copy in memory). Usage: qwen4_with(use_kernels=False)."""
+    second copy in memory). Usage: qwen4_with(compile_decode=False)."""
     from mlx.utils import tree_flatten
 
     from breakaway.load import load

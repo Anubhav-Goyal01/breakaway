@@ -34,6 +34,11 @@ class Qwen4Options:
     # Our Metal kernels where we have them. Off: plain MLX ops only, the same ops as
     # the reference's plain path (tests/test_twin.py).
     use_kernels: bool = True
+    # One-token calls through a compiled step with the position as data. Off: the
+    # uncompiled path, the same ops as the prompt path.
+    compile_decode: bool = True
+    # Positions per compiled variant of the decode step above the indexer budget.
+    decode_band: int = 8192
 
 
 class GatedDeltaNet(nn.Module):
@@ -209,6 +214,39 @@ class Indexer(nn.Module):
         valid = mx.repeat(picked, r, axis=-1) & (tok <= last_visible)
         return mx.minimum(tok, last_row), valid
 
+    def decode(self, x: mx.array, st: AttentionState, pos: mx.array, nb: int):
+        """One token at position `pos` (an array), fixed shapes for the compiled step.
+        Scores the first nb key blocks. Returns the selection, or None when nb == 0
+        (the step covers only positions within the budget: plain attention)."""
+        B = x.shape[0]
+        r = self.r
+        qk = self.index_qk_proj(x)
+        split = self.n_heads * self.dim
+        q = qk[..., :split].reshape(B, 1, self.n_heads, self.dim)
+        raw_k = qk[..., split:].reshape(B, 1, self.dim)
+        st.index_keys = mx.slice_update(st.index_keys, raw_k, pos, axes=(1,))
+
+        # Pooled key of the block of r rows ending here (rows before 0 count as zeros).
+        rows = pos + mx.arange(1 - r, 1)
+        window = mx.take(st.index_keys, mx.maximum(rows, 0), axis=1)
+        window = mx.where((rows >= 0)[None, :, None], window, mx.zeros_like(window))
+        pooled = window.astype(mx.float32).mean(axis=1, keepdims=True).astype(raw_k.dtype)
+        block_key = self.rope(self.k_layernorm(pooled), offset=pos - (r - 1))
+        st.block_keys = mx.slice_update(st.block_keys, block_key, pos, axes=(1,))
+        if nb == 0:
+            return None
+
+        # Score the first nb blocks (a band that covers the position); later ones are masked.
+        block_keys = st.block_keys[:, r - 1 : nb * r : r]
+        q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
+        n_complete = mx.broadcast_to(((pos + 1) // r).reshape(1, 1), (B, 1))
+        scores = q @ block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+        scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.dim)  # (B, 1, nb)
+        cols = mx.arange(nb)
+        scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
+        return self._select(scores, cols, n_complete, pos, st.max_len - 1)
+
+
 def _write(buf: mx.array, x: mx.array, start: int, axis: int) -> mx.array:
     """buf with x written at `start` along `axis` (in place when buf has no other user)."""
     return mx.slice_update(buf, x, mx.array([start], dtype=mx.int32), axes=(axis,))
@@ -253,8 +291,11 @@ class Attention(nn.Module):
         v = self.v_proj(x).reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
         return self.rope(q, offset), self.rope(k, offset), v, gate
 
-    def __call__(self, x: mx.array, st: AttentionState, pos: int) -> mx.array:
-        """New tokens x at positions pos.. pos + S - 1."""
+    def __call__(self, x: mx.array, st: AttentionState, pos, n_blocks: int = 0) -> mx.array:
+        """New tokens x at position `pos`: a Python int on the prompt path, a (1,)
+        array inside the compiled one-token step (which scores n_blocks key blocks)."""
+        if isinstance(pos, mx.array):
+            return self._decode(x, st, pos, n_blocks)
         B, S, _ = x.shape
         L = pos
         if st.keys is None:
@@ -278,6 +319,27 @@ class Attention(nn.Module):
                 q, k, v, scale=self.scale, mask=_selection_mask(*selection, k.shape[2])
             )
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+        return self.o_proj(out * mx.sigmoid(gate))
+
+    def _decode(self, x: mx.array, st: AttentionState, pos: mx.array, n_blocks: int) -> mx.array:
+        """One token at position `pos` (an array): write k, v in place, attend to the
+        indexer's selection."""
+        B = x.shape[0]
+        q, k, v, gate = self._qkv(x, pos)
+        st.keys = mx.slice_update(st.keys, k, pos, axes=(2,))
+        st.values = mx.slice_update(st.values, v, pos, axes=(2,))
+        selection = self.indexer.decode(x, st, pos, n_blocks)
+        if selection is None:
+            # Within the budget: every past token, as plain attention over the first
+            # `budget` rows with the rest masked.
+            n = min(self.indexer.budget, st.max_len)
+            mask = (mx.arange(n) <= pos)[None, None, None]
+            out = mx.fast.scaled_dot_product_attention(
+                q, st.keys[:, :, :n], st.values[:, :, :n], scale=self.scale, mask=mask
+            )
+        else:
+            out = self._attend_selected(q, st.keys, st.values, *selection)
+        out = out.transpose(0, 2, 1, 3).reshape(B, 1, -1)
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _attend_selected(self, q, keys, values, tok, valid):
@@ -508,15 +570,15 @@ class DecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(c)
         self.mlp_hyper_connection = GatedResidual(c)
 
-    def __call__(self, h: mx.array, ids: mx.array, st: LayerState, pos: int) -> mx.array:
-        """pos: position of the first new token."""
+    def __call__(self, h: mx.array, ids: mx.array, st: LayerState, pos, n_blocks: int = 0) -> mx.array:
+        """pos: position of the first new token (int, or a (1,) array in the compiled step)."""
         if st.ple is not None:
             h = h + self.ple(h, ids, st.ple)
         x, inject = self.attn_hyper_connection(h)
         if self.kind == "linear_attention":
             out = self.linear_attn(x, st.mixer)
         else:
-            out = self.self_attn(x, st.mixer, pos)
+            out = self.self_attn(x, st.mixer, pos, n_blocks)
         h = _add_to_streams(h, out, inject)
         x, inject = self.mlp_hyper_connection(h)
         return _add_to_streams(h, self.mlp(x), inject)
@@ -537,11 +599,11 @@ class Body(nn.Module):
         self.hyper_connection_mixer = GatedResidual(c, inject=False)
         self.hc = c.hc_count
 
-    def __call__(self, ids: mx.array, cache: list[LayerState], pos: int) -> mx.array:
+    def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int = 0) -> mx.array:
         h = self.embed_tokens(ids)
         h = mx.tile(h, (1, 1, self.hc))  # every stream starts as the token embedding
         for layer, st in zip(self.layers, cache, strict=True):
-            h = layer(h, ids, st, pos)
+            h = layer(h, ids, st, pos, n_blocks)
         return self.hyper_connection_mixer(h)
 
 
@@ -553,11 +615,11 @@ class Qwen4(nn.Module):
         self.model = Body(c, ple_table_rows, self.options)
         self.lm_head = QLinear(c.hidden_size, c.vocab_size, c.group_size, c.bits)
 
-    def __call__(self, ids: mx.array, cache: list[LayerState], pos: int) -> mx.array:
+    def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int = 0) -> mx.array:
         """ids: (B, S) new tokens at positions pos.. pos + S - 1. Returns next-token
         scores (B, S, vocab). Callers outside this class use forward(), which owns
         the position."""
-        return self.lm_head(self.model(ids, cache, pos))
+        return self.lm_head(self.model(ids, cache, pos, n_blocks))
 
     # The engine interface (breakaway.engine.LanguageModel).
 
@@ -594,7 +656,10 @@ class Qwen4(nn.Module):
         S = tokens.shape[1]
         if cache.position + S > cache.max_len:
             raise ValueError(f"cache full: {cache.position} + {S} tokens > max_len {cache.max_len}")
-        logits = self(tokens, cache.layers, cache.position)
+        if S == 1 and self.options.compile_decode:
+            logits = self._decode_step(tokens, cache)
+        else:
+            logits = self(tokens, cache.layers, cache.position)
         cache.position += S
         # Make the logits depend on the whole new state, so whatever evaluates the
         # logits also computes the state. Some of it is not read by the logits
@@ -617,3 +682,40 @@ class Qwen4(nn.Module):
         cache.set_recurrent_arrays(snapshot.arrays)
         cache.position = snapshot.position
         cache.restores.append(snapshot.position)
+
+    def clear_compiled(self) -> None:
+        """Drop compiled decode steps, e.g. after swapping a part's code."""
+        self.__dict__.pop("_compiled_steps", None)
+
+    def _decode_step(self, tokens: mx.array, cache: Qwen4Cache) -> mx.array:
+        """One token through a compiled step. The position is an input array, so one
+        compiled function serves a whole band of options.decode_band positions; the band only
+        sets how many key blocks the indexer scores. Positions within the indexer
+        budget get their own variant (plain attention, no scoring)."""
+        if cache.position + 1 <= self.config.indexer_budget:
+            n_blocks = 0  # every past token fits the budget: no block scoring
+        else:
+            size = self.options.decode_band
+            band = min(-(-(cache.position + 1) // size) * size, cache.max_len)
+            n_blocks = band // self.config.indexer_compress_ratio
+        steps = self.__dict__.setdefault("_compiled_steps", {})
+        key = (cache.max_len, n_blocks)
+        if key not in steps:
+            shape = [(isinstance(st.mixer, AttentionState), st.ple is not None) for st in cache.layers]
+            max_len = cache.max_len
+
+            def step(tokens, pos, *arrays):
+                layers = [
+                    LayerState(AttentionState() if attn else DeltaNetState(), PLEState() if ple else None)
+                    for attn, ple in shape
+                ]
+                view = Qwen4Cache(max_len, layers)
+                view.set_arrays(arrays)
+                logits = self(tokens, layers, pos, n_blocks)
+                return (logits, *view.arrays())
+
+            steps[key] = mx.compile(step)
+        pos = mx.array([cache.position], dtype=mx.int32)
+        logits, *arrays = steps[key](tokens, pos, *cache.arrays())
+        cache.set_arrays(arrays)
+        return logits

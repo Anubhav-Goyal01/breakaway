@@ -1,6 +1,6 @@
 """Twin test: our engine against the reference with its fast kernels switched off.
 
-With our kernels switched off, our forward pass uses the same plain MLX ops in
+With our kernels and compiled decode switched off, our forward pass uses the same plain MLX ops in
 the same order as the reference's plain path, so the two must agree exactly,
 bit for bit. Any difference
 means a changed computation, not rounding. This is a regression test for the
@@ -35,8 +35,8 @@ def plain_reference(pair):
 
 @pytest.fixture(scope="module")
 def plain_ours(qwen4_with):
-    """Ours with our kernels off."""
-    return qwen4_with(use_kernels=False)
+    """Ours with our kernels and compiled decode off."""
+    return qwen4_with(use_kernels=False, compile_decode=False)
 
 
 @pytest.mark.parametrize("name", CALLS)

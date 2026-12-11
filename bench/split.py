@@ -50,7 +50,7 @@ def hc_standin(self, h):
 STANDINS = {
     "delta rule": lambda: patch(Q, "delta_rule_kernel", lambda q, k, v, d, b, s: (v.astype(q.dtype), s)),
     "deltanet (whole)": lambda: patch(Q.GatedDeltaNet, "__call__", lambda self, x, st: x),
-    "attention (whole)": lambda: patch(Q.Attention, "__call__", lambda self, x, st, pos: x),
+    "attention (whole)": lambda: patch(Q.Attention, "__call__", lambda self, x, st, pos, n_blocks=0: x),
     "moe (whole)": lambda: patch(Q.MoE, "__call__", lambda self, x: x),
     "moe routed experts": lambda: patch(Q.Experts, "__call__", lambda self, x, idx: mx.broadcast_to(
         x, (*idx.shape, 1, x.shape[-1]))),
@@ -80,6 +80,7 @@ def main():
     for r in range(args.rounds + 1):
         for name, ctx in variants.items():
             with ctx():
+                model.clear_compiled()  # the step is traced with whatever code is patched in
                 model.restore(cache, start)
                 tok = y
                 for i in range(args.steps):
