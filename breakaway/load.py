@@ -17,6 +17,21 @@ def read_weights(path: Path) -> dict[str, mx.array]:
     return weights
 
 
+# Layouts whose norm weights hold w for a (1 + w) scale. This loader expects the
+# scale itself (as in MLX conversions), so these are refused, not silently misread.
+_UNSUPPORTED_PREFIXES = ("model.language_model.", "language_model.")
+
+
+def check_layout(names) -> None:
+    for name in names:
+        if name.startswith(_UNSUPPORTED_PREFIXES) or ".ngram_embedding.shard" in name:
+            raise ValueError(
+                f"unsupported checkpoint layout (tensor {name!r}): original Hugging Face "
+                "and mlx-vlm layouts store norm weights as offsets from 1; use an MLX "
+                "text conversion (tensors named model.layers.*)"
+            )
+
+
 def build(config: Qwen4Config) -> Qwen4:
     n_tables = (config.ngram_size - 1) * config.heads_per_ngram
     ple_rows = {
@@ -36,5 +51,6 @@ def load(path: str | Path, weights: dict[str, mx.array] | None = None) -> Qwen4:
     model = build(Qwen4Config.from_file(path / "config.json"))
     if weights is None:
         weights = read_weights(path)
+    check_layout(weights)
     model.load_weights(list(weights.items()), strict=True)
     return model

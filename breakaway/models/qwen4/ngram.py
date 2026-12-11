@@ -47,3 +47,16 @@ def multipliers(vocab_size: int, ngram_size: int, seed: int) -> list[int]:
     """Odd multipliers, small enough that token * multiplier fits in int64."""
     half = max(1, ((1 << 63) - 1) // max(vocab_size, 1) // 2)
     return [2 * (splitmix64((seed + GAMMA * (i + 1)) & MASK64) % half) + 1 for i in range(ngram_size)]
+
+
+def table_offsets(rows: list[int]) -> list[int]:
+    """Start row of each table if the tables were stacked into one."""
+    out, total = [], 0
+    for r in rows:
+        out.append(total)
+        total += r
+    return out
+
+
+def layer_seed(seed: int, ple_index: int) -> int:
+    return seed + LAYER_SEED_STEP * ple_index
