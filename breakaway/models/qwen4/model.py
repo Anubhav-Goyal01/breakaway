@@ -317,9 +317,19 @@ class MoE(nn.Module):
         self.shared_expert_gate = QLinear(c.hidden_size, 1, c.group_size, c.bits)
         self.top_k = c.num_experts_per_tok
 
+    def _router_weight(self) -> mx.array:
+        """The router weight in float32, transposed, converted once (not per token).
+        Kept outside the parameter tree; weights never change after loading."""
+        w = self.__dict__.get("_router32")
+        if w is None:
+            w = self.gate.weight.astype(mx.float32).T
+            mx.eval(w)
+            object.__setattr__(self, "_router32", w)
+        return w
+
     def __call__(self, x: mx.array) -> mx.array:
         # Router in float32: score all experts, keep the top k, softmax over those k only.
-        logits = x.astype(mx.float32) @ self.gate.weight.astype(mx.float32).T
+        logits = x.astype(mx.float32) @ self._router_weight()
         idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
         weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
 
