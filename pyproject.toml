@@ -1,0 +1,9 @@
+[project]
+name = "breakaway"
+version = "0.0.1"
+description = "A small, fast inference engine for local LLMs on Apple Silicon"
+requires-python = ">=3.12"
+dependencies = ["mlx>=0.32"]
+
+[dependency-groups]
+dev = ["mlx-vlm==0.8.3"]
