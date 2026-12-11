@@ -1,0 +1,114 @@
+{
+  "deltanet": {
+    "about": "reference plain ops vs reference kernel on this part, recorded inputs",
+    "mlx": "0.32.5",
+    "mlx_lm_commit": "7b35ab57159442082a64f0a8282ea61b4940cd17",
+    "measured": {
+      "max_rel": 0.0031250000465661287,
+      "mean_rel": 1.9074090232606977e-05,
+      "cases": {
+        "short-300 layer 0 prefill": {
+          "max_rel": 0.0008741258643567562,
+          "mean_rel": 8.059565743678831e-07
+        },
+        "short-300 layer 0 decode0": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "short-300 layer 0 decode1": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "short-300 layer 0 decode2": {
+          "max_rel": 8.084126648100209e-07,
+          "mean_rel": 3.7211771442002828e-09
+        },
+        "short-300 layer 1 prefill": {
+          "max_rel": 0.0005274261347949505,
+          "mean_rel": 3.456474814811372e-06
+        },
+        "short-300 layer 1 decode0": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "short-300 layer 1 decode1": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "short-300 layer 1 decode2": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "short-300 layer 20 prefill": {
+          "max_rel": 0.0010869564721360803,
+          "mean_rel": 3.910150553565472e-06
+        },
+        "short-300 layer 20 decode0": {
+          "max_rel": 0.0013513513840734959,
+          "mean_rel": 1.9074090232606977e-05
+        },
+        "short-300 layer 20 decode1": {
+          "max_rel": 0.00020424836839083582,
+          "mean_rel": 9.898369626171188e-07
+        },
+        "short-300 layer 20 decode2": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "long-2600 layer 0 prefill": {
+          "max_rel": 0.0031250000465661287,
+          "mean_rel": 1.3449533753373544e-06
+        },
+        "long-2600 layer 0 decode0": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "long-2600 layer 0 decode1": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "long-2600 layer 0 decode2": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "long-2600 layer 1 prefill": {
+          "max_rel": 0.0004960317746736109,
+          "mean_rel": 1.2692534028246882e-06
+        },
+        "long-2600 layer 1 decode0": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "long-2600 layer 1 decode1": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "long-2600 layer 1 decode2": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "long-2600 layer 20 prefill": {
+          "max_rel": 0.0021929824724793434,
+          "mean_rel": 7.299921890080441e-06
+        },
+        "long-2600 layer 20 decode0": {
+          "max_rel": 0.0006127451197244227,
+          "mean_rel": 5.730822067562258e-06
+        },
+        "long-2600 layer 20 decode1": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        },
+        "long-2600 layer 20 decode2": {
+          "max_rel": 0.0,
+          "mean_rel": 0.0
+        }
+      }
+    },
+    "margin": 2.0,
+    "limit": {
+      "max_rel": 0.0062500000931322575,
+      "mean_rel": 3.8148180465213954e-05
+    }
+  }
+}

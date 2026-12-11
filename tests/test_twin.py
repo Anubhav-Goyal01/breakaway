@@ -1,7 +1,8 @@
 """Twin test: our engine against the reference with its fast kernels switched off.
 
-While our forward pass uses the same plain MLX ops in the same order as the
-reference's plain path, the two must agree exactly, bit for bit. Any difference
+With our kernels switched off, our forward pass uses the same plain MLX ops in
+the same order as the reference's plain path, so the two must agree exactly,
+bit for bit. Any difference
 means a changed computation, not rounding. This is a regression test for the
 plain engine only: retire a case once the code it covers reorders or fuses ops
 on purpose. The correctness bar is test_quality.py.
@@ -25,9 +26,14 @@ CALLS = {
 
 @pytest.fixture(scope="module")
 def plain_reference(pair):
+    """Both engines on plain ops: the reference with its kernels off, ours with ours off."""
+    from breakaway.models.qwen4 import model as Q
+
     ref = pair[0]
     set_reference_kernels(ref, False)
+    Q.USE_KERNELS = False
     yield ref
+    Q.USE_KERNELS = True
     set_reference_kernels(ref, True)
 
 

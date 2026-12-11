@@ -1,0 +1,84 @@
+"""Our Metal kernels, each against the reference on recorded real inputs.
+
+A kernel's limit comes from tests/data/part_limits.json: the difference between
+the reference's own plain ops and the reference's own kernel on that part,
+measured before our kernel was written (tools/measure_part_limit.py).
+"""
+
+import json
+
+import mlx.core as mx
+import pytest
+
+from .reference import DATA
+from .tolerance import errors
+
+PHASES = ["prefill", "decode0", "decode1", "decode2"]
+
+
+def limit(part):
+    return json.loads((DATA / "part_limits.json").read_text())[part]["limit"]
+
+
+def test_delta_rule_kernel_matches_plain_ops():
+    """Direct check on random inputs, several token counts: same math as delta_rule."""
+    from breakaway.kernels.delta_rule import delta_rule_kernel
+    from breakaway.models.qwen4.model import delta_rule
+
+    mx.random.seed(0)
+    for T in (1, 3, 64):
+        q = (mx.random.normal((1, T, 16, 128)) * 0.01).astype(mx.bfloat16)
+        k = (mx.random.normal((1, T, 16, 128)) / 128).astype(mx.bfloat16)
+        v = mx.random.normal((1, T, 32, 128)).astype(mx.bfloat16)
+        decay = mx.random.uniform(0.9, 1.0, (1, T, 32))
+        beta = mx.random.uniform(0, 1, (1, T, 32)).astype(mx.bfloat16)
+        state = mx.random.normal((1, 32, 128, 128)) * 0.1
+        y0, s0 = delta_rule(q, k, v, decay, beta, state)
+        y1, s1 = delta_rule_kernel(q, k, v, decay, beta, state)
+        lim = limit("deltanet")
+        for what, a, b in [("y", y1, y0), ("state", s1, s0)]:
+            mx_rel, mean_rel = errors(a, b)
+            assert mx_rel <= lim["max_rel"] and mean_rel <= lim["mean_rel"], (T, what, mx_rel, mean_rel)
+
+
+@pytest.mark.parametrize("layer", [0, 1, 20])
+def test_deltanet_kernel_vs_reference_kernel(pair, capture, layer):
+    from breakaway.models.qwen4.cache import DeltaNetState
+
+    ref, ours, _ = pair
+    lim = limit("deltanet")
+    ref_layer = ref.model.layers[layer].linear_attn
+    ref_layer._training = False  # reference kernel on
+    ref_cache, state = ref.make_cache()[layer], DeltaNetState()
+    for phase in PHASES:
+        x = capture[f"{phase}/layers.{layer}.mixer/call/in.x"]
+        a = ours.model.layers[layer].linear_attn(x, state)
+        b = ref_layer(x, cache=ref_cache)
+        mx.eval(a, b)
+        mx_rel, mean_rel = errors(a, b)
+        assert mx_rel <= lim["max_rel"] and mean_rel <= lim["mean_rel"], (
+            f"{phase} layer {layer}: max {mx_rel:.2e} (limit {lim['max_rel']:.2e}), "
+            f"mean {mean_rel:.2e} (limit {lim['mean_rel']:.2e})"
+        )
+
+
+def test_delta_rule_kernel_bf16_state_storage():
+    """state_dtype=bfloat16 only changes how the state is stored between calls: same
+    as the float32 path fed the bf16-rounded state, with the result rounded to bf16."""
+    from breakaway.kernels.delta_rule import delta_rule_kernel
+    from breakaway.models.qwen4.model import delta_rule
+
+    mx.random.seed(1)
+    q = (mx.random.normal((1, 1, 16, 128)) * 0.01).astype(mx.bfloat16)
+    k = (mx.random.normal((1, 1, 16, 128)) / 128).astype(mx.bfloat16)
+    v = mx.random.normal((1, 1, 32, 128)).astype(mx.bfloat16)
+    decay = mx.random.uniform(0.9, 1.0, (1, 1, 32))
+    beta = mx.random.uniform(0, 1, (1, 1, 32)).astype(mx.bfloat16)
+    state = (mx.random.normal((1, 32, 128, 128)) * 0.1).astype(mx.bfloat16)
+    y1, s1 = delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.bfloat16)
+    assert s1.dtype == mx.bfloat16
+    y0, s0 = delta_rule(q, k, v, decay, beta, state.astype(mx.float32))
+    lim = limit("deltanet")
+    for what, a, b in [("y", y1, y0), ("state", s1, s0.astype(mx.bfloat16))]:
+        mx_rel, mean_rel = errors(a, b)
+        assert mx_rel <= lim["max_rel"] and mean_rel <= lim["mean_rel"], (what, mx_rel, mean_rel)

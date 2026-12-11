@@ -1,0 +1,102 @@
+"""Gated delta rule as one Metal kernel: one read and one write of each state.
+
+Per value head the state S is a (Dv, Dk) float32 matrix. For each token t:
+    S   = decay_t * S
+    d   = beta_t * (v_t - S k_t)       one number per row of S
+    S   = S + d k_t^T
+    y_t = S q_t
+Row i of S needs only v_t[i] and the shared k_t, q_t, so rows are independent.
+One SIMD group (32 threads) owns one row; each thread keeps Dk / 32 of the
+row's values in registers for all T tokens, so S is read once and written once
+per call, however many tokens the call has.
+"""
+
+import mlx.core as mx
+
+_SOURCE = """
+    // Number of tokens in this call, read at run time so one compiled kernel
+    // serves every prompt length.
+    const int T = q_shape[1];
+
+    // Which row of which head this SIMD group owns.
+    uint lane = thread_position_in_threadgroup.x;          // 0..31 within the row
+    uint row  = thread_position_in_grid.y;                 // 0 .. B*Hv*Dv - 1
+    uint i    = row % Dv;                                  // row inside the head
+    uint bh   = row / Dv;
+    uint hv   = bh % Hv;                                   // value head
+    uint b    = bh / Hv;                                   // batch entry
+    uint hk   = hv / (Hv / Hk);                            // key head shared by this value head
+
+    // This thread's slice of the row: columns lane, lane+32, lane+64, lane+96.
+    constexpr int N = Dk / 32;
+    float s[N];
+    const device StateT* s_in = state_in + (size_t)row * Dk;
+    for (int j = 0; j < N; j++) {
+        s[j] = static_cast<float>(s_in[lane + 32 * j]);
+    }
+
+    for (int t = 0; t < T; t++) {
+        size_t bt   = (size_t)b * T + t;
+        size_t qk   = (bt * Hk + hk) * Dk;                 // start of q_t, k_t for this head
+        size_t vi   = (bt * Hv + hv) * Dv + i;             // v_t[i] and y_t[i]
+        size_t gb   = bt * Hv + hv;                        // decay_t, beta_t for this head
+
+        // S = decay * S, and this row's dot product with k.
+        float decay = static_cast<float>(g[gb]);
+        float kv = 0.0f;
+        for (int j = 0; j < N; j++) {
+            s[j] *= decay;
+            kv += s[j] * static_cast<float>(k[qk + lane + 32 * j]);
+        }
+        kv = simd_sum(kv);                                 // add up the 32 partial sums
+
+        // d = beta * (v - S k), then S += d k^T and y = S q, in one pass.
+        float d = (static_cast<float>(v[vi]) - kv) * static_cast<float>(beta[gb]);
+        float yv = 0.0f;
+        for (int j = 0; j < N; j++) {
+            s[j] += static_cast<float>(k[qk + lane + 32 * j]) * d;
+            yv += s[j] * static_cast<float>(q[qk + lane + 32 * j]);
+        }
+        yv = simd_sum(yv);
+        if (lane == 0) {
+            y[vi] = static_cast<OutT>(yv);
+        }
+    }
+
+    device StateT* s_out = state_out + (size_t)row * Dk;
+    for (int j = 0; j < N; j++) {
+        s_out[lane + 32 * j] = static_cast<StateT>(s[j]);
+    }
+"""
+
+_kernel = mx.fast.metal_kernel(
+    name="gated_delta_rule",
+    input_names=["q", "k", "v", "g", "beta", "state_in"],
+    output_names=["y", "state_out"],
+    source=_SOURCE,
+)
+
+ROWS_PER_THREADGROUP = 4
+
+
+def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
+    """Same contract as models.qwen4.model.delta_rule: q, k (B, T, Hk, Dk);
+    v (B, T, Hv, Dv); decay, beta (B, T, Hv); state (B, Hv, Dv, Dk) or None.
+    Returns y (B, T, Hv, Dv) in q's dtype and the new state in `state_dtype`.
+    The math always runs in float32; `state_dtype` is only how the state is
+    stored between calls."""
+    B, T, Hk, Dk = q.shape
+    Hv, Dv = v.shape[-2:]
+    assert Dk % 32 == 0 and Hv % Hk == 0
+    if state is None:
+        state = mx.zeros((B, Hv, Dv, Dk), dtype=state_dtype)
+    rows = B * Hv * Dv
+    y, new_state = _kernel(
+        inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
+        template=[("OutT", q.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
+        grid=(32, rows, 1),
+        threadgroup=(32, ROWS_PER_THREADGROUP, 1),
+        output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
+        output_dtypes=[q.dtype, state_dtype],
+    )
+    return y, new_state

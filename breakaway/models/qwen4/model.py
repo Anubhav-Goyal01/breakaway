@@ -19,10 +19,15 @@ import mlx.nn as nn
 
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
+from breakaway.kernels.delta_rule import delta_rule_kernel
 from . import ngram
 from .cache import AttentionState, DeltaNetState, LayerState, PLEState
 from .config import Qwen4Config
 
+
+# Use our Metal kernels where we have them. Off: plain MLX ops only, the same ops
+# as the reference's plain path (see tests/test_twin.py).
+USE_KERNELS = True
 
 class GatedDeltaNet(nn.Module):
     """Linear attention: a fixed-size state per head, updated once per token."""
@@ -79,7 +84,8 @@ class GatedDeltaNet(nn.Module):
         beta = mx.sigmoid(b)  # how much of each new value to write, per head
         decay = mx.exp(-mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(a + self.dt_bias))
 
-        out, state.state = delta_rule(q, k, v, decay, beta, state.state)
+        rule = delta_rule_kernel if USE_KERNELS else delta_rule
+        out, state.state = rule(q, k, v, decay, beta, state.state)
         out = mx.fast.rms_norm(out, self.norm.weight, self.norm.eps)
         out = (out * self.gate_act(z.astype(mx.float32))).astype(x.dtype)
         return self.out_proj(out.reshape(B, S, -1))
