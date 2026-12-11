@@ -56,22 +56,27 @@ def test_attention_decode_path_matches_uncompiled(qwen4, capture, layer):
         if above:
             assert_close(yb, ya, f"layer {layer} position {L}")
         else:
-            _check_dense_rounding(att, x[:, L : L + 1], a, L)
+            _check_dense_rounding(att, x[:, L : L + 1], a, L, yb)
         for name in ("keys", "values", "index_keys", "block_keys"):
             assert mx.array_equal(getattr(a, name), getattr(b, name)).item(), f"{name} at {L}"
         st = a
 
 
-def _check_dense_rounding(att, x, st, L):
+def _check_dense_rounding(att, x, st, L, got):
     """Below the budget the compiled step attends over a fixed number of rows with the
     rest masked; the plain path attends over exactly L + 1 rows. Same math, different
-    summation order. Against attention computed in float32, the compiled way must be
-    no further off than the plain way (with a little slack for ties in rounding)."""
-    q, _, _, _ = att._qkv(x, L)
+    summation order.
+    1. `got`, the decode path's real output, must equal the module output built here
+       from that masked attention, bit for bit (catches a wrong mask or row count).
+    2. Against attention computed in float32, the masked way must be no further off
+       than the plain way (with a little slack for ties in rounding)."""
+    q, _, _, gate = att._qkv(x, L)
     n = min(att.indexer.budget, st.max_len)
     k, v = st.keys[:, :, :n], st.values[:, :, :n]
     sdpa = mx.fast.scaled_dot_product_attention
     dense = sdpa(q, k, v, scale=att.scale, mask=(mx.arange(n) <= L)[None, None, None])
+    expected = att.o_proj(dense.transpose(0, 2, 1, 3).reshape(1, 1, -1) * mx.sigmoid(gate))
+    assert mx.array_equal(got, expected).item(), f"position {L}: decode output is not the masked attention"
     plain = sdpa(q, k[:, :, : L + 1], v[:, :, : L + 1], scale=att.scale)
     f32 = lambda t: t.astype(mx.float32)  # noqa: E731
     exact = sdpa(f32(q), f32(k[:, :, : L + 1]), f32(v[:, :, : L + 1]), scale=att.scale)
