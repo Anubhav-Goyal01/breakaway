@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import mlx.core as mx
+from mlx.utils import tree_flatten
 
 from breakaway.models import package_for
 from breakaway.tables import map_tensor, safetensors_index
@@ -39,5 +40,25 @@ def load(path: str | Path, weights: dict[str, mx.array] | None = None, options=N
     if hasattr(package, "check_layout"):
         package.check_layout(weights)
     model.load_weights(list(weights.items()), strict=True)
+    read_in(model)
     return model
 
+
+def read_in(model, piece_bytes: int = 1 << 30) -> None:
+    """Read every weight from disk now, about `piece_bytes` per evaluation.
+
+    mx.load is lazy: left alone, the first forward call would read the whole
+    checkpoint while the GPU waits inside one command buffer. From a cold page
+    cache (first run after a reboot) that wait can pass Metal's command-buffer
+    watchdog and the call fails with kIOGPUCommandBufferCallbackErrorTimeout.
+    Reading in pieces up front keeps every wait short. Host tables are memory
+    maps, already "evaluated": this does not touch their pages.
+    """
+    piece, size = [], 0
+    for _, a in tree_flatten(model.parameters()):
+        piece.append(a)
+        size += a.nbytes
+        if size >= piece_bytes:
+            mx.eval(piece)
+            piece, size = [], 0
+    mx.eval(piece)
