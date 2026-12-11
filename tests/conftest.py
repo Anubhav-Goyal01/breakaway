@@ -34,3 +34,24 @@ def pair(qwen4_path):
 @pytest.fixture(scope="session")
 def qwen4(pair):
     return pair[1]
+
+
+@pytest.fixture(scope="session")
+def qwen4_with(pair, qwen4_path):
+    """Another instance of our model with other options, on the same weights (no
+    second copy in memory). Usage: qwen4_with(use_kernels=False)."""
+    from mlx.utils import tree_flatten
+
+    from breakaway.load import load
+    from breakaway.models.qwen4.model import Qwen4Options
+
+    built = {}
+
+    def make(**options):
+        key = tuple(sorted(options.items()))
+        if key not in built:
+            weights = dict(tree_flatten(pair[1].parameters()))
+            built[key] = load(qwen4_path, weights=weights, options=Qwen4Options(**options))
+        return built[key]
+
+    return make

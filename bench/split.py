@@ -15,7 +15,6 @@ usage: python bench/split.py MODEL_DIR [--prompt N] [--rounds R]
 
 import argparse
 import contextlib
-import copy
 import json
 import statistics
 import sys
@@ -29,7 +28,6 @@ sys.path.insert(0, str(REPO))
 
 from breakaway.load import load  # noqa: E402
 from breakaway.models.qwen4 import model as Q  # noqa: E402
-from breakaway.models.qwen4.cache import make_cache  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -52,25 +50,13 @@ def hc_standin(self, h):
 STANDINS = {
     "delta rule": lambda: patch(Q, "delta_rule_kernel", lambda q, k, v, d, b, s: (v.astype(q.dtype), s)),
     "deltanet (whole)": lambda: patch(Q.GatedDeltaNet, "__call__", lambda self, x, st: x),
-    "attention (whole)": lambda: patch(Q.Attention, "__call__", lambda self, x, st: x),
+    "attention (whole)": lambda: patch(Q.Attention, "__call__", lambda self, x, st, pos: x),
     "moe (whole)": lambda: patch(Q.MoE, "__call__", lambda self, x: x),
     "moe routed experts": lambda: patch(Q.Experts, "__call__", lambda self, x, idx: mx.broadcast_to(
         x, (*idx.shape, 1, x.shape[-1]))),
     "hyper-connections": lambda: patch(Q.GatedResidual, "__call__", hc_standin),
     "ple": lambda: patch(Q.PLE, "__call__", lambda self, h, ids, st: mx.zeros_like(h)),
 }
-
-
-def fork(cache):
-    """A copy of the caches that the step can advance without touching the original."""
-    out = []
-    for st in cache:
-        st = copy.copy(st)
-        st.mixer = copy.copy(st.mixer)
-        if st.ple is not None:
-            st.ple = copy.copy(st.ple)
-        out.append(st)
-    return out
 
 
 def main():
@@ -82,10 +68,11 @@ def main():
     args = a.parse_args()
     model = load(Path(args.model_dir))
     ids = mx.array(json.loads((REPO / "tests/data/eval_ids.json").read_text())[: args.prompt])[None]
-    cache = make_cache(model)
-    y = mx.argmax(model(ids, cache)[:, -1], -1)[:, None]
+    cache = model.make_cache(args.prompt + 256)
+    y = mx.argmax(model.forward(ids, cache)[:, -1], -1)[:, None]
     mx.eval(y)
     mx.clear_cache()
+    start = model.snapshot(cache)
 
     variants = {"full step": contextlib.nullcontext, **STANDINS}
     build = {n: [] for n in variants}
@@ -93,10 +80,11 @@ def main():
     for r in range(args.rounds + 1):
         for name, ctx in variants.items():
             with ctx():
-                c, tok = fork(cache), y
+                model.restore(cache, start)
+                tok = y
                 for i in range(args.steps):
                     t0 = time.perf_counter()
-                    nxt = mx.argmax(model(tok, c)[:, -1], -1)[:, None]
+                    nxt = mx.argmax(model.forward(tok, cache)[:, -1], -1)[:, None]
                     t1 = time.perf_counter()
                     mx.eval(nxt)
                     t2 = time.perf_counter()

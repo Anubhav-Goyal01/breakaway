@@ -4,6 +4,23 @@ A small, fast inference engine for local LLMs on Apple Silicon, built on [MLX](h
 
 First supported model: Qwen4-35B-A3B. Early development: the forward pass is complete and checked against the reference, not yet fast or served.
 
+## Using a model
+
+Every model provides the interface in `breakaway/engine.py`:
+
+```python
+from breakaway.load import load
+
+model = load(model_dir)
+cache = model.make_cache(max_len=32768)  # every buffer allocated once
+logits = model.forward(prompt_ids, cache)  # runs at cache.position, advances it
+snap = model.snapshot(cache)
+logits = model.forward(next_ids, cache)
+model.restore(cache, snap)  # back to the snapshot
+```
+
+Qwen4's cache costs 25.6 KB per token plus 64.5 MB (0.90 GB at 32,768 tokens, 1.74 GB at 65,536).
+
 ## Setup
 
 ```sh
@@ -26,6 +43,7 @@ is [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pypro
   reference as it normally runs must be within the noise floor in `tests/data/noise_floor.json`
   (the reference's plain path against its own fast kernels).
 - `test_twin.py`: exact match against the reference's plain path, while our engine uses the same ops.
+- `test_engine.py`: the interface: snapshot and restore, memory per decode step, cache limits.
 - `test_ngram.py`: n-gram hash constants and row ids against Qwen's original checkpoint and code.
 
 ## Tools

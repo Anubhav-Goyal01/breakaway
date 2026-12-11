@@ -1,0 +1,39 @@
+"""The interface every model in breakaway provides.
+
+Generation, speculative decoding and serving depend only on this, never on a
+model's internals. A model owns its cache layout; callers treat caches and
+snapshots as opaque.
+
+    cache = model.make_cache(max_len=32768)
+    logits = model.forward(prompt_ids, cache)     # (1, S, vocab); cache.position += S
+    snap = model.snapshot(cache)                  # cheap: references, no copy
+    logits = model.forward(guess_ids, cache)      # try several tokens at once
+    model.restore(cache, snap)                    # back to the snapshot's position and state
+"""
+
+from typing import Any, Protocol
+
+import mlx.core as mx
+
+
+class Cache(Protocol):
+    position: int  # tokens processed so far; the next token goes here
+    max_len: int  # position can never exceed this
+
+
+class LanguageModel(Protocol):
+    vocab_size: int
+
+    def make_cache(self, max_len: int) -> Cache:
+        """A cache for one sequence, with every buffer allocated for max_len tokens."""
+
+    def forward(self, tokens: mx.array, cache: Cache) -> mx.array:
+        """Run tokens (1, S) at cache.position. Returns next-token logits (1, S, vocab)
+        and advances cache.position by S. Lazy: nothing runs until the logits are
+        evaluated, and evaluating them also brings the cache up to date."""
+
+    def snapshot(self, cache: Cache) -> Any:
+        """The cache's current state, unaffected by later forward calls."""
+
+    def restore(self, cache: Cache, snapshot: Any) -> None:
+        """Put the cache back to the snapshot's position and state."""

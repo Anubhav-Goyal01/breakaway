@@ -59,10 +59,11 @@ def test_attention_prefill_then_decode(qwen4, capture, layer):
     from breakaway.models.qwen4.cache import AttentionState
 
     module = qwen4.model.layers[layer].self_attn
-    state = AttentionState()
+    state, pos = AttentionState(), 0
     for phase in ["prefill", "decode0", "decode1", "decode2"]:
         r = recorded(capture, phase, f"layers.{layer}.mixer")
-        assert_close(module(r["in.x"], state), r["out"], f"{phase} layer {layer} attention")
+        assert_close(module(r["in.x"], state, pos), r["out"], f"{phase} layer {layer} attention")
+        pos += r["in.x"].shape[1]
 
 
 def test_ple_prefill_then_decode(qwen4, capture):

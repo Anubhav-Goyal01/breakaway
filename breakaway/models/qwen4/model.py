@@ -13,6 +13,7 @@ with no renaming. Layer by layer:
 """
 
 import math
+from dataclasses import dataclass
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -21,19 +22,26 @@ from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
 from breakaway.kernels.delta_rule import delta_rule_kernel
 from . import ngram
-from .cache import AttentionState, DeltaNetState, LayerState, PLEState
+from .cache import DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState, Qwen4Cache, Qwen4Snapshot
 from .config import Qwen4Config
 
 
-# Use our Metal kernels where we have them. Off: plain MLX ops only, the same ops
-# as the reference's plain path (see tests/test_twin.py).
-USE_KERNELS = True
+
+@dataclass(frozen=True)
+class Qwen4Options:
+    """How one model instance runs. Fixed at construction."""
+
+    # Our Metal kernels where we have them. Off: plain MLX ops only, the same ops as
+    # the reference's plain path (tests/test_twin.py).
+    use_kernels: bool = True
+
 
 class GatedDeltaNet(nn.Module):
     """Linear attention: a fixed-size state per head, updated once per token."""
 
-    def __init__(self, c: Qwen4Config):
+    def __init__(self, c: Qwen4Config, use_kernels: bool = True):
         super().__init__()
+        self.use_kernels = use_kernels
         q = (c.group_size, c.bits)
         key_dim = c.linear_num_key_heads * c.linear_key_head_dim
         value_dim = c.linear_num_value_heads * c.linear_value_head_dim
@@ -84,7 +92,7 @@ class GatedDeltaNet(nn.Module):
         beta = mx.sigmoid(b)  # how much of each new value to write, per head
         decay = mx.exp(-mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(a + self.dt_bias))
 
-        rule = delta_rule_kernel if USE_KERNELS else delta_rule
+        rule = delta_rule_kernel if self.use_kernels else delta_rule
         out, state.state = rule(q, k, v, decay, beta, state.state)
         out = mx.fast.rms_norm(out, self.norm.weight, self.norm.eps)
         out = (out * self.gate_act(z.astype(mx.float32))).astype(x.dtype)
@@ -139,35 +147,36 @@ class Indexer(nn.Module):
     def rope(self, x: mx.array, offset: int) -> mx.array:
         return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
 
-    def _add_keys(self, raw_k: mx.array, st: AttentionState) -> mx.array:
-        """Append this call's indexer keys; store, at every new row t, the pooled key of
-        the block of r rows ending at t. Only rows that end a complete block are read."""
+    def _add_keys(self, raw_k: mx.array, st: AttentionState, L: int) -> mx.array:
+        """Write this call's indexer keys at position L; store, at every new row t, the
+        pooled key of the block of r rows ending at t. Only rows that end a complete
+        block are read. Returns all keys so far."""
         S, r = raw_k.shape[1], self.r
-        keys = raw_k if st.index_keys is None else mx.concatenate([st.index_keys, raw_k], axis=1)
-        n = keys.shape[1]
-        start = n - S - (r - 1)
+        st.index_keys = _write(st.index_keys, raw_k, L, axis=1)
+        keys = st.index_keys[:, : L + S]
+        start = L - (r - 1)
         rows = keys[:, max(start, 0):]
         if start < 0:  # before the first token: zeros
             rows = mx.pad(rows, [(0, 0), (-start, 0), (0, 0)])
+        rows = mx.contiguous(rows)
         B, m, d = rows.shape
         windows = mx.as_strided(rows, (B, S, r, d), (m * d, d, d, 1))
         pooled = windows.astype(mx.float32).mean(axis=2).astype(keys.dtype)
         # A block's key gets the rotary position of the block's first token.
         new_blocks = self.rope(self.k_layernorm(pooled), offset=start)
-        st.index_keys = keys
-        st.block_keys = new_blocks if st.block_keys is None else mx.concatenate([st.block_keys, new_blocks], axis=1)
+        st.block_keys = _write(st.block_keys, new_blocks, L, axis=1)
         return keys
 
-    def __call__(self, x: mx.array, st: AttentionState):
-        """Returns (positions, valid) of shape (B, S, (k + 1) * r), or None when every
-        past token fits in the budget (plain causal attention)."""
+    def __call__(self, x: mx.array, st: AttentionState, offset: int):
+        """New tokens at positions offset.. . Returns (positions, valid) of shape
+        (B, S, (k + 1) * r), or None when every past token fits in the budget (plain
+        causal attention)."""
         B, S, _ = x.shape
         r = self.r
         qk = self.index_qk_proj(x)
         split = self.n_heads * self.dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
-        offset = 0 if st.index_keys is None else st.index_keys.shape[1]
-        keys = self._add_keys(qk[..., split:].reshape(B, S, self.dim), st)
+        keys = self._add_keys(qk[..., split:].reshape(B, S, self.dim), st, offset)
         kv_len = keys.shape[1]
         if kv_len <= self.budget:
             return None
@@ -184,17 +193,25 @@ class Indexer(nn.Module):
         cols = mx.arange(n_blocks)
         if not all_visible:
             scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
+        return self._select(scores, cols, n_complete, kv_len - S + mx.arange(S)[:, None], kv_len - 1)
+
+    def _select(self, scores, cols, n_complete, last_visible, last_row):
+        """Top budget / r blocks, then the query's own unfinished block, as token positions."""
+        B, S, n_blocks = scores.shape
+        r = self.r
         k = min(self.budget // r, n_blocks)
         top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
         best = mx.take_along_axis(scores, top, axis=-1)
         ids = mx.take_along_axis(mx.broadcast_to(cols, scores.shape), top, axis=-1)
-
-        # Picked blocks, then the query's own unfinished block.
         ids = mx.concatenate([ids, n_complete[..., None]], axis=-1)
         tok = (ids[..., None] * r + mx.arange(r)).reshape(B, S, -1)
         picked = mx.concatenate([best > -mx.inf, mx.ones((B, S, 1), mx.bool_)], axis=-1)
-        valid = mx.repeat(picked, r, axis=-1) & (tok <= mx.arange(kv_len - S, kv_len)[:, None])
-        return mx.minimum(tok, kv_len - 1), valid
+        valid = mx.repeat(picked, r, axis=-1) & (tok <= last_visible)
+        return mx.minimum(tok, last_row), valid
+
+def _write(buf: mx.array, x: mx.array, start: int, axis: int) -> mx.array:
+    """buf with x written at `start` along `axis` (in place when buf has no other user)."""
+    return mx.slice_update(buf, x, mx.array([start], dtype=mx.int32), axes=(axis,))
 
 
 class Attention(nn.Module):
@@ -218,23 +235,38 @@ class Attention(nn.Module):
     def rope(self, x: mx.array, offset: int) -> mx.array:
         return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
 
-    def __call__(self, x: mx.array, st: AttentionState) -> mx.array:
+    def allocate(self, st: AttentionState, max_len: int, batch: int, dtype) -> None:
+        """Every buffer at max_len, once."""
+        T = max_len
+        st.keys = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
+        st.values = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
+        st.index_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
+        st.block_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
+
+    def _qkv(self, x, offset):
         B, S, _ = x.shape
-        offset = st.offset
         # Each head's q_proj output is [query (head_dim), output gate (head_dim)].
         q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
         q = self.q_norm(q).transpose(0, 2, 1, 3)
         k = self.k_norm(self.k_proj(x).reshape(B, S, self.n_kv, -1)).transpose(0, 2, 1, 3)
         v = self.v_proj(x).reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
-        q, k = self.rope(q, offset), self.rope(k, offset)
+        return self.rope(q, offset), self.rope(k, offset), v, gate
 
-        if st.keys is not None:
-            k = mx.concatenate([st.keys, k], axis=2)
-            v = mx.concatenate([st.values, v], axis=2)
-        st.keys, st.values = k, v
+    def __call__(self, x: mx.array, st: AttentionState, pos: int) -> mx.array:
+        """New tokens x at positions pos.. pos + S - 1."""
+        B, S, _ = x.shape
+        L = pos
+        if st.keys is None:
+            self.allocate(st, max(DEFAULT_PART_MAX_LEN, L + S), B, x.dtype)
+        if L + S > st.max_len:
+            raise ValueError(f"cache full: {L} + {S} tokens > max_len {st.max_len}")
+        q, k, v, gate = self._qkv(x, L)
+        st.keys = _write(st.keys, k, L, axis=2)
+        st.values = _write(st.values, v, L, axis=2)
+        k, v = st.keys[:, :, : L + S], st.values[:, :, : L + S]
 
-        selection = self.indexer(x, st)
+        selection = self.indexer(x, st, L)
         if selection is None:
             out = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask="causal" if S > 1 else None
@@ -463,11 +495,11 @@ class GatedResidual(nn.Module):
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, c: Qwen4Config, index: int, table_rows: list[int] | None):
+    def __init__(self, c: Qwen4Config, index: int, table_rows: list[int] | None, options: Qwen4Options):
         super().__init__()
         self.kind = c.layer_types[index]
         if self.kind == "linear_attention":
-            self.linear_attn = GatedDeltaNet(c)
+            self.linear_attn = GatedDeltaNet(c, options.use_kernels)
         else:
             self.self_attn = Attention(c)
         self.mlp = MoE(c)
@@ -476,12 +508,16 @@ class DecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(c)
         self.mlp_hyper_connection = GatedResidual(c)
 
-    def __call__(self, h: mx.array, ids: mx.array, st: LayerState) -> mx.array:
+    def __call__(self, h: mx.array, ids: mx.array, st: LayerState, pos: int) -> mx.array:
+        """pos: position of the first new token."""
         if st.ple is not None:
             h = h + self.ple(h, ids, st.ple)
         x, inject = self.attn_hyper_connection(h)
-        mixer = self.linear_attn if self.kind == "linear_attention" else self.self_attn
-        h = _add_to_streams(h, mixer(x, st.mixer), inject)
+        if self.kind == "linear_attention":
+            out = self.linear_attn(x, st.mixer)
+        else:
+            out = self.self_attn(x, st.mixer, pos)
+        h = _add_to_streams(h, out, inject)
         x, inject = self.mlp_hyper_connection(h)
         return _add_to_streams(h, self.mlp(x), inject)
 
@@ -492,30 +528,92 @@ def _add_to_streams(h: mx.array, x: mx.array, inject: mx.array) -> mx.array:
 
 
 class Body(nn.Module):
-    def __init__(self, c: Qwen4Config, ple_table_rows: dict[int, list[int]]):
+    def __init__(self, c: Qwen4Config, ple_table_rows: dict[int, list[int]], options: Qwen4Options):
         super().__init__()
         self.embed_tokens = QEmbedding(c.vocab_size, c.hidden_size, c.group_size, c.bits)
         self.layers = [
-            DecoderLayer(c, i, ple_table_rows.get(i)) for i in range(c.num_hidden_layers)
+            DecoderLayer(c, i, ple_table_rows.get(i), options) for i in range(c.num_hidden_layers)
         ]
         self.hyper_connection_mixer = GatedResidual(c, inject=False)
         self.hc = c.hc_count
 
-    def __call__(self, ids: mx.array, cache: list[LayerState]) -> mx.array:
+    def __call__(self, ids: mx.array, cache: list[LayerState], pos: int) -> mx.array:
         h = self.embed_tokens(ids)
         h = mx.tile(h, (1, 1, self.hc))  # every stream starts as the token embedding
         for layer, st in zip(self.layers, cache, strict=True):
-            h = layer(h, ids, st)
+            h = layer(h, ids, st, pos)
         return self.hyper_connection_mixer(h)
 
 
 class Qwen4(nn.Module):
-    def __init__(self, c: Qwen4Config, ple_table_rows: dict[int, list[int]]):
+    def __init__(self, c: Qwen4Config, ple_table_rows: dict[int, list[int]], options: Qwen4Options | None = None):
         super().__init__()
         self.config = c
-        self.model = Body(c, ple_table_rows)
+        self.options = options or Qwen4Options()
+        self.model = Body(c, ple_table_rows, self.options)
         self.lm_head = QLinear(c.hidden_size, c.vocab_size, c.group_size, c.bits)
 
-    def __call__(self, ids: mx.array, cache: list[LayerState]) -> mx.array:
-        """ids: (B, S) new tokens. Returns next-token scores (B, S, vocab)."""
-        return self.lm_head(self.model(ids, cache))
+    def __call__(self, ids: mx.array, cache: list[LayerState], pos: int) -> mx.array:
+        """ids: (B, S) new tokens at positions pos.. pos + S - 1. Returns next-token
+        scores (B, S, vocab). Callers outside this class use forward(), which owns
+        the position."""
+        return self.lm_head(self.model(ids, cache, pos))
+
+    # The engine interface (breakaway.engine.LanguageModel).
+
+    @property
+    def vocab_size(self) -> int:
+        return self.config.vocab_size
+
+    def make_cache(self, max_len: int) -> Qwen4Cache:
+        layers = []
+        for layer in self.model.layers:
+            if layer.kind == "linear_attention":
+                la = layer.linear_attn
+                mixer = DeltaNetState(
+                    conv=mx.zeros((1, la.kernel - 1, la.conv_dim), dtype=mx.bfloat16),
+                    state=mx.zeros((1, la.n_v, la.dv, la.dk), dtype=mx.float32),
+                )
+            else:
+                mixer = AttentionState()
+                layer.self_attn.allocate(mixer, max_len, 1, mx.bfloat16)
+            ple = None
+            if hasattr(layer, "ple"):
+                p, e = layer.ple, layer.ple.ple_embedding
+                ple = PLEState(
+                    history=mx.full((1, e.n - 1), e.eos, dtype=mx.int32),
+                    conv=mx.zeros((1, p.conv_state_len, p.hc * p.d), dtype=mx.bfloat16),
+                )
+            layers.append(LayerState(mixer, ple))
+        cache = Qwen4Cache(max_len, layers)
+        mx.eval(cache.arrays())
+        return cache
+
+    def forward(self, tokens: mx.array, cache: Qwen4Cache) -> mx.array:
+        tokens = tokens.astype(mx.int32)
+        S = tokens.shape[1]
+        if cache.position + S > cache.max_len:
+            raise ValueError(f"cache full: {cache.position} + {S} tokens > max_len {cache.max_len}")
+        logits = self(tokens, cache.layers, cache.position)
+        cache.position += S
+        # Make the logits depend on the whole new state, so whatever evaluates the
+        # logits also computes the state. Some of it is not read by the logits
+        # (below the indexer budget nothing reads the block keys): left lazy, each
+        # step would keep its own version of those buffers queued until something
+        # finally read them.
+        return mx.depends(logits, cache.arrays())
+
+    def snapshot(self, cache: Qwen4Cache) -> Qwen4Snapshot:
+        return Qwen4Snapshot(cache.position, tuple(cache.recurrent_arrays()), len(cache.restores))
+
+    def restore(self, cache: Qwen4Cache, snapshot: Qwen4Snapshot) -> None:
+        # Attention entries before the snapshot's position must be the ones it saw:
+        # the cache must not have gone back further than it since it was taken.
+        lowest = min([cache.position, *cache.restores[snapshot.restores_seen:]])
+        if snapshot.position > lowest:
+            raise ValueError(
+                f"snapshot at {snapshot.position} is stale: the cache has since been at {lowest} and rewritten"
+            )
+        cache.set_recurrent_arrays(snapshot.arrays)
+        cache.position = snapshot.position
+        cache.restores.append(snapshot.position)

@@ -41,11 +41,10 @@ def reference_step(ref):
     return lambda ids: ref(ids, cache=cache)
 
 
-def our_step(ours):
-    from breakaway.models.qwen4.cache import make_cache
-
-    cache = make_cache(ours)
-    return lambda ids: ours(ids, cache)
+def our_step(ours, max_len: int = 4096):
+    """Our engine through its public interface (breakaway.engine.LanguageModel)."""
+    cache = ours.make_cache(max_len)
+    return lambda ids: ours.forward(ids, cache)
 
 
 def teacher_forced_logprobs(step, ids: mx.array, prefill: int) -> mx.array:

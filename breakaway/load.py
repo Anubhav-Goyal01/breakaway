@@ -6,7 +6,7 @@ import mlx.core as mx
 
 from breakaway.models.qwen4 import ngram
 from breakaway.models.qwen4.config import Qwen4Config
-from breakaway.models.qwen4.model import Qwen4
+from breakaway.models.qwen4.model import Qwen4, Qwen4Options
 
 
 def read_weights(path: Path) -> dict[str, mx.array]:
@@ -32,23 +32,26 @@ def check_layout(names) -> None:
             )
 
 
-def build(config: Qwen4Config) -> Qwen4:
+def build(config: Qwen4Config, options: Qwen4Options | None = None) -> Qwen4:
     n_tables = (config.ngram_size - 1) * config.heads_per_ngram
     ple_rows = {
         layer_id - 1: ngram.table_rows(config.ngram_vocab_size_base, n_tables, i)
         for i, layer_id in enumerate(config.ple_layer_ids)
     }
-    return Qwen4(config, ple_rows)
+    return Qwen4(config, ple_rows, options)
 
 
-def load(path: str | Path, weights: dict[str, mx.array] | None = None) -> Qwen4:
+def load(
+    path: str | Path, weights: dict[str, mx.array] | None = None, options: Qwen4Options | None = None
+) -> Qwen4:
     """Build the model and load every checkpoint tensor by name.
 
     Strict: a missing tensor, an extra tensor or a shape mismatch is an error.
     `weights` lets a caller share already-loaded arrays (no second copy in memory).
+    `options` sets how this instance runs (kernels, compiled decode).
     """
     path = Path(path)
-    model = build(Qwen4Config.from_file(path / "config.json"))
+    model = build(Qwen4Config.from_file(path / "config.json"), options)
     if weights is None:
         weights = read_weights(path)
     check_layout(weights)

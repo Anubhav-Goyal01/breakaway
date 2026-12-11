@@ -26,21 +26,23 @@ CALLS = {
 
 @pytest.fixture(scope="module")
 def plain_reference(pair):
-    """Both engines on plain ops: the reference with its kernels off, ours with ours off."""
-    from breakaway.models.qwen4 import model as Q
-
+    """The reference with its kernels off."""
     ref = pair[0]
     set_reference_kernels(ref, False)
-    Q.USE_KERNELS = False
     yield ref
-    Q.USE_KERNELS = True
     set_reference_kernels(ref, True)
 
 
+@pytest.fixture(scope="module")
+def plain_ours(qwen4_with):
+    """Ours with our kernels off."""
+    return qwen4_with(use_kernels=False)
+
+
 @pytest.mark.parametrize("name", CALLS)
-def test_twin_exact(plain_reference, qwen4, name):
+def test_twin_exact(plain_reference, plain_ours, name):
     ids = mx.array(json.loads((DATA / "eval_ids.json").read_text()))[None]
-    ref_step, step = reference_step(plain_reference), our_step(qwen4)
+    ref_step, step = reference_step(plain_reference), our_step(plain_ours)
     pos = 0
     for n in CALLS[name]:
         x = ids[:, pos : pos + n]

@@ -18,7 +18,6 @@ sys.path.insert(0, str(REPO))
 from tests.reference import DATA, load_pair, set_reference_kernels  # noqa: E402
 from tests.tolerance import errors  # noqa: E402
 
-from breakaway.models.qwen4.cache import make_cache  # noqa: E402
 
 
 def reference_layers(ref, ids):
@@ -38,8 +37,8 @@ def reference_layers(ref, ids):
 
 def our_layers(ours, ids):
     h = mx.tile(ours.model.embed_tokens(ids), (1, 1, ours.model.hc))
-    for layer, st in zip(ours.model.layers, make_cache(ours)):
-        h = layer(h, ids, st)
+    for layer, st in zip(ours.model.layers, ours.make_cache(ids.shape[1]).layers):
+        h = layer(h, ids, st, 0)
         mx.eval(h)
         yield h
 
