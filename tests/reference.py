@@ -41,11 +41,23 @@ def reference_step(ref):
     return lambda ids: ref(ids, cache=cache)
 
 
-def our_step(ours, max_len: int = 4096):
-    """Our engine through its public interface (breakaway.engine.LanguageModel)."""
+def our_step(ours, max_len: int = 4096, chunk: int = 0):
+    """Our engine through its public interface (breakaway.engine.LanguageModel).
+    chunk > 0: multi-token calls go through forward in chunks of that many tokens,
+    each evaluated before the next (as breakaway.engine.prefill does)."""
     ours.clear_compiled()  # trace again: callers may have swapped code in (calibration variants)
     cache = ours.make_cache(max_len)
-    return lambda ids: ours.forward(ids, cache)
+
+    def step(ids):
+        if not chunk or ids.shape[1] <= chunk:
+            return ours.forward(ids, cache)
+        parts = []
+        for start in range(0, ids.shape[1], chunk):
+            parts.append(ours.forward(ids[:, start : start + chunk], cache))
+            mx.eval(parts[-1])
+        return mx.concatenate(parts, axis=1)
+
+    return step
 
 
 def teacher_forced_logprobs(step, ids: mx.array, prefill: int) -> mx.array:

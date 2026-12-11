@@ -144,6 +144,30 @@ def test_decode_memory_stays_bounded(qwen4, ids):
     assert worst[0] < 64, worst
 
 
+def test_prompt_memory_does_not_grow_with_length(qwen4, ids):
+    """Through engine.prefill (chunks of 512), the prompt pass's memory high-water mark
+    must not grow with prompt length: 4,096 tokens may use at most 25% more than
+    1,024. (In one call it grows ~1 MB per token: 2,048 tokens took 2.2 GB.)"""
+    from breakaway.engine import prefill
+
+    text = ids[0].tolist()
+    mx.eval(qwen4.forward(ids[:, :64], qwen4.make_cache(64)))  # weights resident first
+    growth = {}
+    for n in (1024, 4096):
+        tokens = mx.array((text * (n // len(text) + 1))[:n])[None]
+        cache = qwen4.make_cache(8192)
+        mx.synchronize()
+        mx.clear_cache()
+        base = mx.get_active_memory()
+        mx.reset_peak_memory()
+        prefill(qwen4, tokens, cache, chunk=512)
+        mx.synchronize()
+        growth[n] = (mx.get_peak_memory() - base) / 1e6
+        del cache
+    print(f"\nprompt peak growth: {growth[1024]:.0f} MB at 1,024 tokens, {growth[4096]:.0f} MB at 4,096")
+    assert growth[4096] <= 1.25 * growth[1024], growth
+
+
 @pytest.mark.parametrize("compiled", [True, False])
 def test_guess_restore_then_decode(qwen4, plain, ids, compiled):
     """Phase 4's pattern above the budget: run several guessed tokens in one call,

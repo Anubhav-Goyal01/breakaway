@@ -37,3 +37,22 @@ class LanguageModel(Protocol):
 
     def restore(self, cache: Cache, snapshot: Any) -> None:
         """Put the cache back to the snapshot's position and state."""
+
+
+def prefill(model: LanguageModel, tokens: mx.array, cache: Cache, chunk: int = 512) -> mx.array:
+    """Run a prompt (1, S) through `forward` in chunks of `chunk` tokens and return the
+    logits for its last position (1, 1, vocab).
+
+    One call over the whole prompt keeps every token's activations alive at once
+    (about 1 MB per token for Qwen4), so peak memory grows with prompt length.
+    Chunks bound it. Each chunk is evaluated before the next is built; left lazy,
+    the whole prompt's graph would be held at once and nothing would be saved.
+    """
+    if chunk < 1:
+        raise ValueError("chunk must be at least 1")
+    S = tokens.shape[1]
+    last = None
+    for start in range(0, S, chunk):
+        last = model.forward(tokens[:, start : start + chunk], cache)[:, -1:]
+        mx.eval(last)
+    return last

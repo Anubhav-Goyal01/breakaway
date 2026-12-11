@@ -14,11 +14,13 @@ import hashlib
 import json
 
 import mlx.core as mx
+import pytest
 
 from .reference import DATA, our_step, quality, reference_step, set_reference_kernels, teacher_forced_logprobs
 
 
-def test_within_noise_floor(pair):
+@pytest.mark.parametrize("chunk", [0, 512], ids=["prompt_in_one_call", "prompt_in_chunks_of_512"])
+def test_within_noise_floor(pair, chunk):
     ref, ours, _ = pair
     floor = json.loads((DATA / "noise_floor.json").read_text())
     raw = (DATA / "eval_ids.json").read_text()
@@ -27,7 +29,7 @@ def test_within_noise_floor(pair):
 
     set_reference_kernels(ref, True)
     base = teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"])
-    got = quality(base, teacher_forced_logprobs(our_step(ours), ids, floor["prefill"]), ids)
+    got = quality(base, teacher_forced_logprobs(our_step(ours, chunk=chunk), ids, floor["prefill"]), ids)
     f, bar = floor["floor"], floor["bar"]
     print("\n%-20s %12s %12s %12s" % ("", "ours", "floor", "bar"))
     limits = {

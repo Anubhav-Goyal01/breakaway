@@ -21,6 +21,10 @@ model.restore(cache, snap)  # back to the snapshot
 
 Qwen4's cache costs 25.6 KB per token plus 64.5 MB (0.90 GB at 32,768 tokens, 1.74 GB at 65,536).
 
+Long prompts go through `breakaway.engine.prefill`,
+which feeds `forward` in chunks (512 tokens by default) so prompt memory stays flat
+with length.
+
 ## Setup
 
 ```sh
@@ -55,6 +59,8 @@ is [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pypro
 ## Benchmarks
 
 - `bench/bandwidth.py`: GPU memory read bandwidth.
+- `bench/decode.py`: decode tok/s (pipelined and synchronous), per-step build and GPU time.
+- `bench/prefill.py`: prompt pass peak memory, tok/s and swap at long lengths.
 - `bench/dispatch.py`: fixed cost of one GPU job, host build time vs GPU time.
 - `bench/expert_matmul.py`: 4-bit expert matmuls at MoE sizes, one job per expert vs one grouped job.
 
