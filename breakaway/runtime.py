@@ -5,12 +5,17 @@ A model subclasses `Runtime` (with nn.Module) and provides only its own parts:
 
 - `new_states(max_len)`: its per-layer state objects with every buffer allocated.
   States are dataclasses (nesting and lists allowed) whose array fields are marked
-  `positional()` or `recurrent()`:
-    positional: one row per position (attention keys and values). Rolling back is
-      just moving the position: rows past it are always written again before they
-      are read. Snapshots do not keep them.
+  `positional()`, `recurrent()` or `ring()`:
+    positional: row p holds position p, for every position (full attention keys
+      and values). Rolling back is just moving the position: rows past it are
+      always written again before they are read. Snapshots do not keep them.
     recurrent: a summary of all past tokens (a linear-attention state, a
       convolution's last inputs). Snapshots keep them.
+    ring: slots reused as positions advance (sliding-window attention with a ring
+      buffer: position p in slot p % window). A guessed token overwrites a slot that
+      still holds an older in-window token, which moving the position back cannot
+      restore, so snapshots keep the whole buffer. Marking such a buffer
+      positional would make restore silently wrong (tests/test_runtime.py).
 - `__call__(tokens, states, pos, variant=None)`: the forward pass. `pos` is the
   position of the first token: a Python int on the prompt path, a (1,) int32
   array inside the compiled one-token step.
@@ -24,7 +29,8 @@ from dataclasses import dataclass, field, fields, is_dataclass
 
 import mlx.core as mx
 
-POSITIONAL, RECURRENT = "positional", "recurrent"
+POSITIONAL, RECURRENT, RING = "positional", "recurrent", "ring"
+KEPT_BY_SNAPSHOTS = (RECURRENT, RING)
 
 
 def positional():
@@ -37,27 +43,33 @@ def recurrent():
     return field(default=None, metadata={"kind": RECURRENT})
 
 
-def _slots(states, kind=None):
+def ring():
+    """A state field whose slots are reused as positions advance (a ring buffer);
+    snapshots keep the whole buffer."""
+    return field(default=None, metadata={"kind": RING})
+
+
+def _slots(states, kinds=None):
     """(object, field name) of every marked array field, in a fixed order."""
     if isinstance(states, (list, tuple)):
         for s in states:
-            yield from _slots(s, kind)
+            yield from _slots(s, kinds)
     elif is_dataclass(states):
         for f in fields(states):
             k = f.metadata.get("kind")
             if k is not None:
-                if kind is None or k == kind:
+                if kinds is None or k in kinds:
                     yield states, f.name
             else:
-                yield from _slots(getattr(states, f.name), kind)
+                yield from _slots(getattr(states, f.name), kinds)
 
 
-def state_arrays(states, kind=None) -> list[mx.array]:
-    return [getattr(obj, name) for obj, name in _slots(states, kind)]
+def state_arrays(states, kinds=None) -> list[mx.array]:
+    return [getattr(obj, name) for obj, name in _slots(states, kinds)]
 
 
-def set_state_arrays(states, arrays, kind=None) -> None:
-    slots = list(_slots(states, kind))
+def set_state_arrays(states, arrays, kinds=None) -> None:
+    slots = list(_slots(states, kinds))
     if len(slots) != len(arrays):
         raise ValueError(f"{len(arrays)} arrays for {len(slots)} state fields")
     for (obj, name), a in zip(slots, arrays):
@@ -92,7 +104,7 @@ class Cache:
         # The state layout is fixed for the cache's life: find the fields once, not
         # on every token (walking the dataclasses cost ~0.5 ms of Python per step).
         self._all = list(_slots(self.states))
-        self._recurrent = list(_slots(self.states, RECURRENT))
+        self._kept = list(_slots(self.states, KEPT_BY_SNAPSHOTS))
 
     def arrays(self) -> list[mx.array]:
         return [getattr(obj, name) for obj, name in self._all]
@@ -101,11 +113,12 @@ class Cache:
         for (obj, name), a in zip(self._all, arrays, strict=True):
             setattr(obj, name, a)
 
-    def recurrent_arrays(self) -> list[mx.array]:
-        return [getattr(obj, name) for obj, name in self._recurrent]
+    def kept_arrays(self) -> list[mx.array]:
+        """What a snapshot keeps: recurrent and ring fields."""
+        return [getattr(obj, name) for obj, name in self._kept]
 
-    def set_recurrent_arrays(self, arrays) -> None:
-        for (obj, name), a in zip(self._recurrent, arrays, strict=True):
+    def set_kept_arrays(self, arrays) -> None:
+        for (obj, name), a in zip(self._kept, arrays, strict=True):
             setattr(obj, name, a)
 
     @property
@@ -115,9 +128,10 @@ class Cache:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """A position and the recurrent state at it. Positional buffers are not kept:
-    keeping a reference would also stop the next step from writing them in place,
-    forcing a copy of every buffer."""
+    """A position and the recurrent and ring state at it. Positional buffers are not
+    kept: keeping a reference would also stop the next step from writing them in
+    place, forcing a copy of every buffer. Ring buffers are kept, so the next write
+    copies them once; they are window-sized."""
 
     position: int
     arrays: tuple = field(repr=False)
@@ -159,7 +173,7 @@ class Runtime:
         return mx.depends(logits, cache.arrays())
 
     def snapshot(self, cache: Cache) -> Snapshot:
-        return Snapshot(cache.position, tuple(cache.recurrent_arrays()), len(cache.restores))
+        return Snapshot(cache.position, tuple(cache.kept_arrays()), len(cache.restores))
 
     def restore(self, cache: Cache, snapshot: Snapshot) -> None:
         # Positional rows before the snapshot's position must be the ones it saw:
@@ -169,7 +183,7 @@ class Runtime:
             raise ValueError(
                 f"snapshot at {snapshot.position} is stale: the cache has since been at {lowest} and rewritten"
             )
-        cache.set_recurrent_arrays(snapshot.arrays)
+        cache.set_kept_arrays(snapshot.arrays)
         cache.position = snapshot.position
         cache.restores.append(snapshot.position)
 

@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from breakaway.runtime import Runtime, positional, recurrent
+from breakaway.runtime import Runtime, positional, recurrent, ring
 
 
 @dataclass
@@ -120,3 +120,77 @@ def test_cache_full_and_unallocated_state_are_errors():
     model.new_states = lambda max_len: [ToyState(rows=mx.zeros((1, max_len, 8)))]
     with pytest.raises(ValueError, match="unallocated"):
         model.make_cache(4)
+
+
+# Sliding-window attention with a ring buffer: position p lives in slot p % WINDOW.
+
+
+WINDOW = 4
+
+
+@dataclass
+class RingState:
+    slots: mx.array | None = ring()
+
+
+@dataclass
+class MismarkedRingState:
+    slots: mx.array | None = positional()  # wrong on purpose: slots are reused
+
+
+class RingToy(Runtime, nn.Module):
+    """Logits = W (mean of the last WINDOW inputs), kept in a ring buffer."""
+
+    def __init__(self, state_cls, options=None):
+        super().__init__()
+        mx.random.seed(0)
+        self.embed = nn.Embedding(11, 8)
+        self.out = nn.Linear(8, 11, bias=False)
+        self.options = options or ToyOptions()
+        self.vocab_size, self.state_cls = 11, state_cls
+
+    def new_states(self, max_len):
+        return [self.state_cls(slots=mx.zeros((1, WINDOW, 8)))]
+
+    def __call__(self, tokens, states, pos, variant=None):
+        st = states[0]
+        x = self.embed(tokens)
+        start = pos if isinstance(pos, mx.array) else mx.array([pos], dtype=mx.int32)
+        for i in range(x.shape[1]):
+            st.slots = mx.slice_update(st.slots, x[:, i : i + 1], (start + i) % WINDOW, axes=(1,))
+        last = start + x.shape[1] - 1
+        filled = (mx.arange(WINDOW) <= last)[None, :, None]
+        mean = (st.slots * filled).sum(axis=1) / mx.minimum(last + 1, WINDOW).astype(mx.float32)
+        return self.out(mean[:, None])
+
+
+def _guess_then_replay(model):
+    """Logits for positions 6..9: once directly, once after guessing 3 wrong tokens
+    at 6..8 and restoring to 6."""
+    def run(guess):
+        cache = model.make_cache(32)
+        model.forward(TOKENS[:, :6], cache)
+        if guess:
+            snap = model.snapshot(cache)
+            model.forward(mx.array([[10, 10, 10]]), cache)  # overwrites slots of positions 2..4
+            model.restore(cache, snap)
+        out = [model.forward(TOKENS[:, t : t + 1], cache) for t in range(6, 10)]
+        mx.eval(out)
+        return out
+
+    return run(False), run(True)
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_ring_buffer_restore_replays_exactly(compiled):
+    model = RingToy(RingState, ToyOptions(compile_decode=compiled))
+    plain, replayed = _guess_then_replay(model)
+    for x, y in zip(plain, replayed):
+        assert mx.array_equal(x, y).item()
+
+
+def test_ring_buffer_marked_positional_restores_wrong():
+    """Why ring() exists: rolled back by position only, the guesses' writes stay in
+    slots that still hold in-window tokens."""
+    plain, replayed = _guess_then_replay(RingToy(MismarkedRingState))
+    assert not all(mx.array_equal(x, y).item() for x, y in zip(plain, replayed))
