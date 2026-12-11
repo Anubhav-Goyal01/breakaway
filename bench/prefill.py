@@ -7,7 +7,14 @@ the high-water mark above the memory in use before the prompt (weights, already
 made resident by a short warm-up, and the empty cache). Stops after the first length that swaps: past that point it
 measures the disk.
 
-usage: python bench/prefill.py MODEL_DIR [--lengths 8192 16384] [--chunk 512]
+Warm-up runs 2,048 tokens first. A cold first run is slow in both engines (ours
+1,024 tokens: 155-206 tok/s vs ~1,270 warm; the reference 634 vs ~1,290), and one
+512-token warm-up chunk was not enough, so it looks like the GPU clocking up rather
+than compilation. Track 8K and 16K as the headline numbers.
+--engine reference runs mlx-lm on the same prompts, in chunks of --chunk tokens
+(mlx-lm's own generate uses 2,048).
+
+usage: python bench/prefill.py MODEL_DIR [--engine ours|reference] [--lengths 8192 16384] [--chunk 512]
 """
 
 import argparse
@@ -40,26 +47,44 @@ def main():
     p.add_argument("--lengths", type=int, nargs="+", default=[8192, 16384])
     p.add_argument("--chunk", type=int, default=512, help="tokens per forward call; 0 = whole prompt")
     p.add_argument("--max-len", type=int, default=32768)
+    p.add_argument("--engine", default="ours", choices=["ours", "reference"])
     args = p.parse_args()
-    model = load(Path(args.model_dir))
     text = json.loads((DATA / "eval_ids.json").read_text())
-    # Weights load lazily: run a short prompt first so they are resident before measuring.
-    mx.eval(model.forward(mx.array(text[:64])[None], model.make_cache(64)))
+    if args.engine == "ours":
+        model = load(Path(args.model_dir))
+        make_cache = lambda n: model.make_cache(max(args.max_len, n))  # noqa: E731
+        run = lambda ids, cache, chunk: prefill(model, ids, cache, chunk)  # noqa: E731
+    else:
+        from mlx_lm import load as load_reference
+
+        from tests.reference import set_reference_kernels
+
+        model = load_reference(args.model_dir)[0]
+        set_reference_kernels(model, True)
+        make_cache = lambda n: model.make_cache()  # noqa: E731
+
+        def run(ids, cache, chunk):
+            for start in range(0, ids.shape[1], chunk):
+                mx.eval(model(ids[:, start : start + chunk], cache=cache)[:, -1:])
+
+    # Weights load lazily, and a cold GPU runs slow at first: 2,048 tokens before measuring.
+    warm = 2048
+    run(mx.array((text * (warm // len(text) + 1))[:warm])[None], make_cache(warm), args.chunk or warm)
     mx.clear_cache()
     for n in args.lengths:
         ids = mx.array((text * (n // len(text) + 1))[:n])[None]
-        cache = model.make_cache(max(args.max_len, n))
+        cache = make_cache(n)
         mx.synchronize()
         mx.clear_cache()
         base = mx.get_active_memory()
         mx.reset_peak_memory()
         swap0 = swapped_out_bytes()
         t = time.perf_counter()
-        prefill(model, ids, cache, args.chunk or n)
+        run(ids, cache, args.chunk or n)
         mx.synchronize()
         seconds = time.perf_counter() - t
         swap = (swapped_out_bytes() - swap0) / 1e6
-        print(json.dumps({"prompt": n, "chunk": args.chunk or n, "tok_s": round(n / seconds),
+        print(json.dumps({"engine": args.engine, "prompt": n, "chunk": args.chunk or n, "tok_s": round(n / seconds),
                           "peak_growth_gb": round((mx.get_peak_memory() - base) / 1e9, 2),
                           "peak_gb": round(mx.get_peak_memory() / 1e9, 1),
                           "swapped_out_mb_during_run": round(swap, 1)}), flush=True)
