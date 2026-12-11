@@ -78,6 +78,99 @@ _kernel = mx.fast.metal_kernel(
 
 ROWS_PER_THREADGROUP = 4
 
+# Prompt passes (T > 1) use a packed layout, ported from the pinned mlx-lm
+# (kernels/gated_delta.py, the packed "btree" kernel). With one SIMD group per
+# row, each thread holds only Dk / 32 = 4 values and every token pays two full
+# 32-lane reductions. Packed: 4 threads own a row, 8 rows per SIMD group, each
+# thread keeps 32 contiguous values; a token's dot products reduce inside the
+# thread first, then across only 4 lanes. The reduction order is written out
+# (four 4-element chains, a pairwise tree, then shuffles xor 1 and 2), so the
+# result is the reference's, bit for bit.
+_PACKED_SOURCE = """
+    const int T = q_shape[1];
+    constexpr int LANES = 4;                               // threads per row
+    constexpr int ROWS = 32 / LANES;                       // rows per SIMD group
+    constexpr int N = Dk / LANES;                          // values per thread (32)
+    constexpr int P = N / 4;                               // 4-element partial sums
+
+    uint n    = thread_position_in_grid.z;                 // batch entry * Hv + value head
+    uint b    = n / Hv;
+    uint hv   = n % Hv;
+    uint hk   = hv / (Hv / Hk);
+    uint lane = thread_index_in_simdgroup;
+    uint sub  = lane & (LANES - 1);                        // which quarter of the row
+    uint i    = thread_position_in_grid.y * ROWS + lane / LANES;   // row inside the head
+
+    const device InT* q_ = q + ((size_t)b * T * Hk + hk) * Dk + sub * N;
+    const device InT* k_ = k + ((size_t)b * T * Hk + hk) * Dk + sub * N;
+    const device InT* v_ = v + ((size_t)b * T * Hv + hv) * Dv;
+    device OutT* y_ = y + ((size_t)b * T * Hv + hv) * Dv;
+    const device float* g_ = g + (size_t)b * T * Hv;
+    const device BetaT* beta_ = beta + (size_t)b * T * Hv;
+
+    float s[N];
+    const device StateT* s_in = state_in + ((size_t)n * Dv + i) * Dk + sub * N;
+    for (int j = 0; j < N; j++) {
+        s[j] = static_cast<float>(s_in[j]);
+    }
+
+    for (int t = 0; t < T; t++) {
+        float decay = g_[hv];
+        float part[P];
+        for (int pb = 0; pb < P; pb++) {
+            float acc = 0.0f;
+            for (int e = pb * 4; e < pb * 4 + 4; e++) {
+                s[e] = s[e] * decay;
+                acc += s[e] * static_cast<float>(k_[e]);
+            }
+            part[pb] = acc;
+        }
+        float kv = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
+        kv += simd_shuffle_xor(kv, 1);
+        kv += simd_shuffle_xor(kv, 2);
+
+        float d = (static_cast<float>(v_[i]) - kv) * static_cast<float>(beta_[hv]);
+        for (int pb = 0; pb < P; pb++) {
+            float acc = 0.0f;
+            for (int e = pb * 4; e < pb * 4 + 4; e++) {
+                s[e] = s[e] + static_cast<float>(k_[e]) * d;
+                acc += s[e] * static_cast<float>(q_[e]);
+            }
+            part[pb] = acc;
+        }
+        float yv = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
+        yv += simd_shuffle_xor(yv, 1);
+        yv += simd_shuffle_xor(yv, 2);
+        if (sub == 0) {
+            y_[i] = static_cast<OutT>(yv);
+        }
+
+        q_ += Hk * Dk;
+        k_ += Hk * Dk;
+        v_ += Hv * Dv;
+        y_ += Hv * Dv;
+        g_ += Hv;
+        beta_ += Hv;
+    }
+
+    device StateT* s_out = state_out + ((size_t)n * Dv + i) * Dk + sub * N;
+    for (int j = 0; j < N; j++) {
+        s_out[j] = static_cast<StateT>(s[j]);
+    }
+"""
+
+_packed_kernel = mx.fast.metal_kernel(
+    name="gated_delta_rule_packed",
+    input_names=["q", "k", "v", "g", "beta", "state_in"],
+    output_names=["y", "state_out"],
+    source=_PACKED_SOURCE,
+)
+
+
+def _packed_fits(q, v, decay, state_dtype) -> bool:
+    Dk, Dv = q.shape[-1], v.shape[-1]
+    return q.shape[1] > 1 and Dk == 128 and Dv % 8 == 0 and decay.dtype == mx.float32 and state_dtype == mx.float32
+
 
 def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
     """Same contract as models.qwen4.model.delta_rule: q, k (B, T, Hk, Dk);
@@ -90,6 +183,16 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
     assert Dk % 32 == 0 and Hv % Hk == 0
     if state is None:
         state = mx.zeros((B, Hv, Dv, Dk), dtype=state_dtype)
+    if _packed_fits(q, v, decay, state_dtype):
+        return tuple(_packed_kernel(
+            inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
+            template=[("InT", q.dtype), ("OutT", q.dtype), ("BetaT", beta.dtype), ("StateT", state_dtype),
+                      ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
+            grid=(32, Dv // 8, B * Hv),
+            threadgroup=(32, 2, 1),
+            output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
+            output_dtypes=[q.dtype, state_dtype],
+        ))
     rows = B * Hv * Dv
     y, new_state = _kernel(
         inputs=[q, k, v, decay, beta, state.astype(state_dtype)],

@@ -92,7 +92,8 @@ def test_short_context_within_noise_floor(pair):
 
 @pytest.mark.xfail(
     strict=True,
-    reason="fails the frozen long bar on perplexity_abs_diff only (0.00416 vs 0.00311, 2026-12-11); "
+    reason="fails the frozen long bar on perplexity_abs_diff only (bar 0.00311; 0.00416 on 2026-12-11, "
+    "0.00574 with the packed prompt kernel); "
     "top-1 and KL pass, KL below the floor itself. Until it passes, the default context stays unset.",
 )
 def test_long_context_within_noise_floor(pair):

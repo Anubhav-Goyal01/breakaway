@@ -82,3 +82,23 @@ def test_delta_rule_kernel_bf16_state_storage():
     for what, a, b in [("y", y1, y0), ("state", s1, s0.astype(mx.bfloat16))]:
         mx_rel, mean_rel = errors(a, b)
         assert mx_rel <= lim["max_rel"] and mean_rel <= lim["mean_rel"], (what, mx_rel, mean_rel)
+
+
+def test_packed_prompt_kernel_is_the_references():
+    """Prompt passes (T > 1) use the packed layout ported from the pinned mlx-lm:
+    bit-identical to its packed kernel, y and state, at several lengths."""
+    from mlx_lm.kernels.gated_delta import gated_delta_kernel
+
+    from breakaway.kernels.delta_rule import delta_rule_kernel
+
+    mx.random.seed(2)
+    for T in (2, 3, 64, 513):
+        q = (mx.random.normal((1, T, 16, 128)) * 0.01).astype(mx.bfloat16)
+        k = (mx.random.normal((1, T, 16, 128)) / 128).astype(mx.bfloat16)
+        v = mx.random.normal((1, T, 32, 128)).astype(mx.bfloat16)
+        decay = mx.random.uniform(0.9, 1.0, (1, T, 32))
+        beta = mx.random.uniform(0, 1, (1, T, 32)).astype(mx.bfloat16)
+        state = mx.random.normal((1, 32, 128, 128)) * 0.1
+        y1, s1 = delta_rule_kernel(q, k, v, decay, beta, state)
+        y2, s2 = gated_delta_kernel(q, k, v, decay, beta, state)
+        assert mx.array_equal(y1, y2).item() and mx.array_equal(s1, s2).item(), T
