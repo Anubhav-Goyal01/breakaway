@@ -2,7 +2,9 @@
 
 One cache (capped at the model's max context, buffers growing per band) is filled
 with the evaluation text repeated, in 512-token chunks, up to each of --lengths;
-at each length it greedy-decodes --tokens tokens with the pipelined loop. Per
+at each length it greedy-decodes --warmup tokens untimed (the first step at a new
+buffer size grows the cache and traces the compiled step; reported separately as
+warmup_s), then --tokens tokens with the pipelined loop, timed. Per
 length it reports decode tok/s, prompt tok/s for the stretch since the previous
 length, the cache's capacity and size, MLX's active and cache memory, the OS's
 available memory, how much of the host tables is in RAM (mincore), and what the
@@ -13,7 +15,7 @@ for the whole run, to see how the engine behaves when another program needs the
 memory: whether file-backed host tables get evicted instead of the system
 swapping.
 
-usage: python bench/long_context.py MODEL_DIR [--lengths 32768 65536 131072] [--tokens 200] [--pressure-gb 0]
+usage: python bench/long_context.py MODEL_DIR [--lengths 32768 65536 131072] [--tokens 200] [--warmup 4] [--pressure-gb 0]
 """
 
 import argparse
@@ -80,6 +82,7 @@ def main():
     p.add_argument("model_dir")
     p.add_argument("--lengths", type=int, nargs="+", default=[32768, 65536, 131072])
     p.add_argument("--tokens", type=int, default=200)
+    p.add_argument("--warmup", type=int, default=4, help="untimed decode steps before the timed ones")
     p.add_argument("--pressure-gb", type=float, default=0)
     args = p.parse_args()
 
@@ -105,9 +108,15 @@ def main():
             prompt_tps = todo / (time.perf_counter() - t)
             done += todo
             mx.clear_cache()
-            tps, _ = decode(model, cache, mx.argmax(logits, -1), args.tokens)
+            y = mx.argmax(logits, -1)
+            t = time.perf_counter()
+            if args.warmup:
+                _, y = decode(model, cache, y, args.warmup)
+            warmup_s = time.perf_counter() - t
+            tps, _ = decode(model, cache, y, args.tokens)
             print(json.dumps({
                 "context": length, "decode_tok_s": round(tps, 1), "prompt_tok_s": round(prompt_tps),
+                "warmup_s": round(warmup_s, 3),
                 "capacity": cache.capacity, "cache_gb": round(cache.nbytes / 1e9, 2),
                 "mlx_active_gb": round(mx.get_active_memory() / 1e9, 1),
                 "mlx_cache_gb": round(mx.get_cache_memory() / 1e9, 2),
