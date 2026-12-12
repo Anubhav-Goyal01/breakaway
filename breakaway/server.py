@@ -14,9 +14,10 @@ Prompts end in "<think>" unless thinking is off, so output starts as a thinking
 block; "</think>" ends it and the rest is a text block; "<|im_end|>" ends the
 turn. Tools are not supported yet (400).
 
-Prefix cache: after feeding all of a prompt but its last token, the worker keeps a
-snapshot of both caches (and the head's pending row). A later prompt that starts
-with a kept prompt restores it and feeds only the rest. A follow-up turn hits at
+Prefix cache: while feeding a prompt (all but its last token), the worker keeps a
+snapshot of both caches (and the head's pending row) at every multiple of 2,048
+tokens and at the end. A later prompt that starts with a kept one restores the
+longest and feeds only the rest. A follow-up turn hits at
 the previous prompt, not after the reply: the template re-renders assistant turns
 (trimmed), so the reply's tokens need not match what was generated. There is one
 cache, so a snapshot is lost once its tokens are rewritten (a request that hits
@@ -71,6 +72,8 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
     if body.get("system"):
         chat.append({"role": "system", "content": _text(body["system"], "system")})
     for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            raise RequestError(f"messages.{i}: expected an object")
         role, content = m.get("role"), m.get("content")
         if role not in ("user", "assistant"):
             raise RequestError(f"messages.{i}.role: expected user or assistant")
@@ -78,8 +81,10 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
             chat.append({"role": role, "content": _text(content, f"messages.{i}.content")})
             continue
         text, reasoning = [], []
-        for j, b in enumerate(content or []):
-            kind = b.get("type")
+        if not isinstance(content, list):
+            raise RequestError(f"messages.{i}.content: expected a string or a list of content blocks")
+        for j, b in enumerate(content):
+            kind = b.get("type") if isinstance(b, dict) else None
             if kind == "text":
                 text.append(b.get("text", ""))
             elif kind == "thinking":
@@ -94,10 +99,13 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
         raise RequestError("the last message must be a user message (prefilling the assistant is not supported)")
     options = {}
     thinking = body.get("thinking") or {}
+    if not isinstance(thinking, dict):
+        raise RequestError("thinking: expected an object")
     if thinking.get("type") == "disabled":
         options["enable_thinking"] = False
     else:
-        effort = (body.get("output_config") or {}).get("effort")
+        config = body.get("output_config") or {}
+        effort = config.get("effort") if isinstance(config, dict) else None
         if effort is not None:
             if effort not in EFFORTS:
                 raise RequestError(f"output_config.effort: expected one of {', '.join(EFFORTS)}")
@@ -227,11 +235,13 @@ class _Entry:
 class Engine:
     """The model, its caches and the prefix cache. Used only from the worker thread."""
 
-    def __init__(self, model, head=None, max_len=32768, snapshots=8):
+    def __init__(self, model, head=None, max_len=32768, snapshots=16, chunk=None):
         import mlx.core as mx
 
+        from breakaway.engine import PREFILL_CHUNK
+
         self.mx, self.model, self.head = mx, model, head
-        self.max_len, self.keep = max_len, snapshots
+        self.max_len, self.keep, self.chunk = max_len, snapshots, chunk or PREFILL_CHUNK
         self.cache = self.model.make_cache(max_len)
         self.head_cache = self.head.make_cache(max_len) if self.head else None
         self.empty = _Entry((), self.model.snapshot(self.cache), self._head_snapshot(), None)
@@ -268,13 +278,26 @@ class Engine:
         if start is self.empty:
             self._restore(self.empty)
         hit, pending = len(start.ids), start.pending
-        if hit < P - 1:
+        # Rows from `hit` on are about to be rewritten, and rows before it hold this
+        # prompt: only snapshots of a start of it stay valid.
+        path = tuple(ids[:hit])
+        self.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
+        if start in self.entries:  # most recently used last
+            self.entries.remove(start)
+            self.entries.append(start)
+        # Feed up to the last token in pieces ending at multiples of the chunk, and
+        # keep a snapshot after each: prompts sharing a long start (a system prompt,
+        # a document) reuse it even when they differ before the end.
+        ends = list(range((hit // self.chunk + 1) * self.chunk, P - 1, self.chunk)) + [P - 1]
+        a = hit
+        for b in ends if hit < P - 1 else []:
             if self.head:
-                _, pending = sp.feed(self.model, self.head, x[:, hit : P - 1], self.cache, self.head_cache, pending)
+                _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
             else:
-                prefill(self.model, x[:, hit : P - 1], self.cache)
-            self.entries.append(_Entry(tuple(ids[: P - 1]), self.model.snapshot(self.cache), self._head_snapshot(), pending))
-            del self.entries[: -self.keep]
+                prefill(self.model, x[:, a:b], self.cache, self.chunk)
+            self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending))
+            a = b
+        del self.entries[: -self.keep]
         last = x[:, P - 1 :]
         sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
 
@@ -357,8 +380,13 @@ class Engine:
 
 
 def load_engine(args) -> Engine:
+    import mlx.core as mx
+
     from breakaway.load import load
 
+    # Freed buffers MLX keeps for reuse; unlimited, one 16K-token prompt leaves 5.4 GB
+    # of them (cache-mem.log), memory the rest of the machine cannot use.
+    mx.set_cache_limit(int(args.cache_limit_gb * (1 << 30)))
     model = load(Path(args.model_dir))
     head = None
     if args.mtp:
@@ -415,6 +443,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, status: int, obj: dict) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode()
+        self.wrote_headers = True
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data)))
@@ -426,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status, {"type": "error", "error": {"type": kind, "message": message}, "request_id": self.request_id})
 
     def do_POST(self):
-        self.request_id = "req_" + secrets.token_hex(12)
+        self.request_id, self.wrote_headers = "req_" + secrets.token_hex(12), False
         path = self.path.split("?")[0].rstrip("/")
         try:
             length = int(self.headers.get("content-length") or 0)
@@ -438,13 +467,27 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError("expected a JSON object")
             if path == "/v1/messages/count_tokens":
                 chat, options = to_chat(body)
-                self._json(200, {"input_tokens": len(self.server.chat.encode(chat, **options))})
+                self._json(200, {"input_tokens": len(self._encode(chat, options))})
             elif path == "/v1/messages":
                 self._messages(body)
             else:
                 raise RequestError(f"no route for POST {path}", 404, "not_found_error")
         except RequestError as e:
             self._error(e.status, e.kind, str(e))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:  # noqa: BLE001 - a bug of ours: still answer in the API's error shape
+            if self.wrote_headers:
+                return
+            self._error(500, "api_error", f"{type(e).__name__}: {e}")
+
+    def _encode(self, chat, options) -> list:
+        import jinja2
+
+        try:
+            return self.server.chat.encode(chat, **options)
+        except jinja2.TemplateError as e:  # the template's raise_exception: a request it cannot render
+            raise RequestError(f"chat template: {e}") from None
 
     def _messages(self, body: dict) -> None:
         chat_format = self.server.chat
@@ -456,10 +499,15 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
             raise RequestError("stop_sequences: expected a list of strings")
         d = chat_format.defaults
-        temperature = float(body.get("temperature", d.get("temperature", 1.0)))
-        top_k = int(body.get("top_k", d.get("top_k", 0)))
-        top_p = float(body.get("top_p", d.get("top_p", 1.0)))
-        ids = chat_format.encode(chat, **options)
+        try:
+            temperature = float(body.get("temperature", d.get("temperature", 1.0)))
+            top_k = int(body.get("top_k", d.get("top_k", 0)))
+            top_p = float(body.get("top_p", d.get("top_p", 1.0)))
+        except (TypeError, ValueError):
+            raise RequestError("temperature, top_k and top_p must be numbers") from None
+        if temperature < 0 or top_k < 0 or not 0 < top_p <= 1:
+            raise RequestError("expected temperature >= 0, top_k >= 0 and 0 < top_p <= 1")
+        ids = self._encode(chat, options)
         room = self.server.max_len - len(ids) - 2  # a speculative round may feed two tokens past the last
         if room < 1:
             raise RequestError(f"prompt is too long: {len(ids)} tokens, the context holds {self.server.max_len}")
@@ -515,8 +563,8 @@ class Handler(BaseHTTPRequestHandler):
                 send("message_stop", {"type": "message_stop"})
             else:
                 self._json(200, message)
-        except (BrokenPipeError, ConnectionResetError):
-            job.cancel.set()  # the client went away: stop generating
+        finally:
+            job.cancel.set()  # done, failed or the client went away: stop generating
 
     def _stream_start(self):
         """send(name, data) for an SSE response; the headers go out with the first
@@ -526,6 +574,7 @@ class Handler(BaseHTTPRequestHandler):
         def send(name, data):
             nonlocal opened
             if not opened:
+                self.wrote_headers = True
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.send_header("cache-control", "no-cache")
@@ -565,7 +614,8 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--max-len", type=int, default=32768, help="context length, in tokens")
-    p.add_argument("--snapshots", type=int, default=8, help="prompt snapshots kept for the prefix cache")
+    p.add_argument("--snapshots", type=int, default=16, help="prompt snapshots kept for the prefix cache (Qwen4: 64.6 MB each)")
+    p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
     t0 = time.perf_counter()

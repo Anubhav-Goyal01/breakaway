@@ -41,6 +41,9 @@ def test_requests_map_to_template_messages():
     {"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "huge"}},
     {"messages": []},
     {"messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}]},
+    {"messages": ["hi"]},
+    {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": 3}, {"role": "user", "content": "y"}]},
+    {"messages": [{"role": "user", "content": "x"}], "thinking": "on"},
 ])
 def test_unsupported_requests_are_refused(body):
     with pytest.raises(RequestError):
@@ -242,3 +245,54 @@ def test_messages_stop_reasons(server):
     with pytest.raises(urllib.error.HTTPError) as e:
         _post(server + "/v1/messages", {**base, "max_tokens": 0})
     assert e.value.code == 400 and json.loads(e.value.read())["error"]["type"] == "invalid_request_error"
+
+
+def test_bad_parameters_get_json_errors(server):
+    base = {"model": "qwen4", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}
+    for bad in ({"temperature": "warm"}, {"top_p": 0}, {"messages": ["hi"]}, {"stop_sequences": "x"}):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _post(server + "/v1/messages", {**base, **bad})
+        assert e.value.code == 400 and json.loads(e.value.read())["error"]["type"] == "invalid_request_error"
+
+
+def test_concurrent_requests_get_their_solo_replies(server):
+    """Requests queue on the one worker; each reply is what it is alone."""
+    bodies = [{"model": "qwen4", "max_tokens": 24, "temperature": 0, "thinking": {"type": "disabled"},
+               "messages": [{"role": "user", "content": q}]} for q in ("Name a color.", "Name three fruits.", "What is 7 times 6?")]
+    solo = [json.loads(_post(server + "/v1/messages", b).read())["content"] for b in bodies]
+    got = [None] * len(bodies)
+
+    def run(i):
+        got[i] = json.loads(_post(server + "/v1/messages", bodies[i]).read())["content"]
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(bodies))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert got == solo
+
+
+def test_prefix_cache_reuses_a_shared_start(qwen4, head, chat):
+    """Snapshots at chunk multiples: a prompt that shares only the start of an
+    earlier one (not all of it) restores the last multiple inside the shared part,
+    and gives the tokens of the same pieces fed directly."""
+    from breakaway.server import Engine
+    from breakaway import speculative as sp
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    a, b = ids[:100], ids[:70] + ids[200:230]
+    engine = Engine(qwen4, head, max_len=4096, chunk=32)
+    s, hit = engine.start(a, 8, 0.0, 0, 1.0, 0)
+    list(s)
+    assert hit == 0 and [len(e.ids) for e in engine.entries] == [32, 64, 96, 99]
+    s, hit = engine.start(b, 24, 0.0, 0, 1.0, 0)
+    got = list(s)
+    assert hit == 64  # the first 70 tokens are shared; 96 and 99 were the other prompt's
+    assert [e.ids for e in engine.entries] == [tuple(b[:n]) for n in (32, 64, 96, 99)]
+    x = mx.array(b)[None]
+    cache, head_cache, pending = qwen4.make_cache(4096), head.make_cache(4096), None
+    for lo, hi in ((0, 32), (32, 64), (64, 96), (96, 99)):
+        _, pending = sp.feed(qwen4, head, x[:, lo:hi], cache, head_cache, pending, 32)
+    want = list(sp.speculative_greedy_stream(qwen4, head, x[:, 99:], cache, head_cache, n=24, pending=pending))
+    assert got == want
