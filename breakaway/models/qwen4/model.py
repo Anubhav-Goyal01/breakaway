@@ -549,9 +549,11 @@ class MoE(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         # Router in float32: score all experts, keep the top k, softmax over those k only.
-        if self.use_kernels and router.logits_fit(x, self.gate.weight):
-            # Up to router.LOGITS_ROWS tokens: one launch from the stored weight,
-            # each token's scores as its one-token call computes them.
+        if self.use_kernels and router.logits_fit(x, self.gate.weight) and (x.size == x.shape[-1] or keeping_steps()):
+            # One token, or a checking call (keep_steps) of up to router.LOGITS_ROWS:
+            # one launch from the stored weight, each token's scores as its
+            # one-token call computes them. Other short calls (a prompt's last
+            # chunk) keep MLX's matmul, as the reference computes them.
             logits = router.logits(x, self.gate.weight)
         else:
             logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
