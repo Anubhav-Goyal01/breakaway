@@ -83,3 +83,32 @@ def test_accept_or_resample_on_candidates_is_distributed_as_p():
     freq = np.bincount(emitted, minlength=V) / N
     assert np.abs(freq - dense_p).max() < 4 * np.sqrt(dense_p.max() / N) + 1e-3, (freq, dense_p)
     assert abs(float(np.array(accepted).mean()) - np.minimum(dense_p, dense_q).sum()) < 0.01
+
+
+def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
+    """top_k=0: candidates are the whole vocabulary, so the round must not match ids
+    pairwise (vocab x vocab). A stub model and head with a small vocabulary."""
+    import breakaway.speculative as sp
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("pairwise candidate step used without top_k")
+
+    monkeypatch.setattr(sp, "accept_or_resample_candidates", refuse)
+
+    class Cache:
+        max_len = 64
+
+    class Stub:
+        def make_cache(self, max_len=None):
+            return Cache()
+
+        def forward(self, ids, cache, keep_steps=False, with_hidden=False, inputs=()):
+            logits = mx.broadcast_to(mx.arange(7, dtype=mx.float32), (1, ids.shape[1], 7))
+            return (logits, mx.zeros((1, ids.shape[1], 4))) if with_hidden else logits
+
+        def keep(self, cache, n):
+            pass
+
+    m, h = Stub(), Stub()
+    tokens, stats = sp.speculative_sample(m, h, mx.array([[1, 2, 3]]), 6, Sampling(1.0, 0, 1.0), m.make_cache(), h.make_cache())
+    assert len(tokens) == 6

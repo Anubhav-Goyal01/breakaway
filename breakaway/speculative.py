@@ -101,7 +101,8 @@ def accept_or_resample(p: mx.array, q: mx.array, d: mx.array, key=None):
 def accept_or_resample_candidates(p_idx, p, q_idx, q, d, key=None):
     """accept_or_resample on candidates (token ids and probabilities, (..., n) and
     (..., m)), never touching the vocabulary: p(d) and q(d) by id match, and the
-    residual max(0, p - q) lives on p's candidates (outside them p is 0)."""
+    residual max(0, p - q) lives on p's candidates (outside them p is 0). Builds
+    an n x m comparison: for small candidate sets (top-k), not whole vocabularies."""
     k1, k2 = mx.random.split(key) if key is not None else (None, None)
     pd = mx.where(p_idx == d[..., None], p, 0).sum(axis=-1)
     qd = mx.where(q_idx == d[..., None], q, 0).sum(axis=-1)
@@ -231,7 +232,10 @@ def speculative_sample(
         d = draw_candidate(q_idx, q, k_draft)[:, None]
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         p_idx, p = candidates(logits, sampling)  # (1, 2, n): after t, after d
-        accepted, replacement = accept_or_resample_candidates(p_idx[:, 0], p[:, 0], q_idx, q, d[:, 0], k_check)
+        if sampling.top_k and sampling.top_k < logits.shape[-1]:
+            accepted, replacement = accept_or_resample_candidates(p_idx[:, 0], p[:, 0], q_idx, q, d[:, 0], k_check)
+        else:  # candidates span the vocabulary: matching ids pairwise would be vocab x vocab
+            accepted, replacement = accept_or_resample(p[:, 0], q, d[:, 0], k_check)
         bonus = draw_candidate(p_idx[:, 1], p[:, 1], k_bonus)
         mx.eval(accepted, d, replacement, bonus)  # the one wait per round (each .item() alone evaluates its own graph)
         ok, d_val, r_val, b_val = accepted.item(), d.item(), replacement.item(), bonus.item()
