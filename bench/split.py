@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 import mlx.core as mx
+import mlx.nn as nn
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -47,8 +48,28 @@ def hc_standin(self, h):
     return mixed, mx.ones((*h.shape[:-1], self.hc), dtype=h.dtype)
 
 
+def moe_fixed_routing(self, x):
+    """MoE with the router, top-k and shared-expert gate replaced by constants:
+    the experts and the shared expert still run."""
+    idx = mx.broadcast_to(mx.arange(self.top_k), (*x.shape[:-1], self.top_k))
+    routed = self.switch_mlp(mx.expand_dims(x, (-2, -3)), idx).squeeze(-2).mean(axis=-2).astype(x.dtype)
+    s = self.shared_expert
+    return routed + s.down_proj(nn.silu(s.gate_proj(x)) * s.up_proj(x))
+
+
+def moe_no_shared(self, x):
+    """MoE without the shared expert and its gate."""
+    logits = Q._rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
+    idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
+    weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
+    routed = self.switch_mlp(mx.expand_dims(x, (-2, -3)), idx).squeeze(-2)
+    return (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
+
+
 STANDINS = {
-    "delta rule": lambda: patch(Q, "delta_rule_kernel", lambda q, k, v, d, b, s: (v.astype(q.dtype), s)),
+    "delta rule": lambda: patch(Q, "delta_rule_kernel", lambda q, k, v, d, b, s, **kw: (v.astype(q.dtype), s)),
+    "moe router+topk+shared gate": lambda: patch(Q.MoE, "__call__", moe_fixed_routing),
+    "moe shared expert+gate": lambda: patch(Q.MoE, "__call__", moe_no_shared),
     "deltanet (whole)": lambda: patch(Q.GatedDeltaNet, "__call__", lambda self, x, st: x),
     "attention (whole)": lambda: patch(Q.Attention, "__call__", lambda self, x, st, pos, n_blocks=0: x),
     "moe (whole)": lambda: patch(Q.MoE, "__call__", lambda self, x: x),
