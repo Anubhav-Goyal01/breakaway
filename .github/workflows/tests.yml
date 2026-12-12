@@ -15,8 +15,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - run: uv sync --no-dev
+      - run: uv sync --no-dev --extra server
       - name: model-free tests
         env:
           BREAKAWAY_DEVICE: cpu
-        run: uv run --no-dev --with pytest pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_load.py
+        run: uv run --no-dev --extra server --with pytest pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_load.py tests/test_server.py

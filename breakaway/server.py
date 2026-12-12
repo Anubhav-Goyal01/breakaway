@@ -1,0 +1,511 @@
+"""An HTTP server for one model, speaking the Anthropic Messages API:
+
+    POST /v1/messages                  text and thinking blocks, streamed (SSE) or not
+    POST /v1/messages/count_tokens
+
+    python -m breakaway.server MODEL_DIR [--mtp MTP_FILE] [--port 8080] [--max-len 32768]
+
+Requests queue and run one at a time on a single worker thread that owns the
+model: MLX evaluates an array only on the thread whose stream built it (0.32.5:
+"There is no Stream(gpu, 0) in current thread"), so loading and every forward
+call happen there. The HTTP threads turn tokens into content blocks.
+
+Prompts end in "<think>" unless thinking is off, so output starts as a thinking
+block; "</think>" ends it and the rest is a text block; "<|im_end|>" ends the
+turn. Tools are not supported yet (400).
+
+Prefix cache: after feeding all of a prompt but its last token, the worker keeps a
+snapshot of both caches (and the head's pending row). A later prompt that starts
+with a kept prompt restores it and feeds only the rest. A follow-up turn hits at
+the previous prompt, not after the reply: the template re-renders assistant turns
+(trimmed), so the reply's tokens need not match what was generated. There is one
+cache, so a snapshot is lost once its tokens are rewritten (a request that hits
+an earlier one, or none).
+"""
+
+import argparse
+import json
+import queue
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from breakaway.chat import ChatFormat
+
+EFFORTS = {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}  # API -> template
+
+
+class RequestError(Exception):
+    def __init__(self, message, status=400, kind="invalid_request_error"):
+        super().__init__(message)
+        self.status, self.kind = status, kind
+
+
+# ---- requests -> chat messages ---------------------------------------------------------
+
+
+def _text(content, where) -> str:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise RequestError(f"{where}: expected a string or a list of content blocks")
+    out = []
+    for i, b in enumerate(content):
+        if not isinstance(b, dict) or b.get("type") != "text":
+            raise RequestError(f"{where}.{i}: only text blocks are supported here")
+        out.append(b.get("text", ""))
+    return "".join(out)
+
+
+def to_chat(body: dict) -> tuple[list[dict], dict]:
+    """The request's conversation as chat-template messages, and template options."""
+    if body.get("tools"):
+        raise RequestError("tools are not supported yet")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise RequestError("messages: expected a non-empty list")
+    chat = []
+    if body.get("system"):
+        chat.append({"role": "system", "content": _text(body["system"], "system")})
+    for i, m in enumerate(messages):
+        role, content = m.get("role"), m.get("content")
+        if role not in ("user", "assistant"):
+            raise RequestError(f"messages.{i}.role: expected user or assistant")
+        if role == "user" or isinstance(content, str):
+            chat.append({"role": role, "content": _text(content, f"messages.{i}.content")})
+            continue
+        text, reasoning = [], []
+        for j, b in enumerate(content or []):
+            kind = b.get("type")
+            if kind == "text":
+                text.append(b.get("text", ""))
+            elif kind == "thinking":
+                reasoning.append(b.get("thinking", ""))
+            elif kind != "redacted_thinking":
+                raise RequestError(f"messages.{i}.content.{j}: block type {kind} is not supported")
+        msg = {"role": "assistant", "content": "".join(text)}
+        if reasoning:
+            msg["reasoning_content"] = "".join(reasoning)
+        chat.append(msg)
+    if chat[-1]["role"] != "user":
+        raise RequestError("the last message must be a user message (prefilling the assistant is not supported)")
+    options = {}
+    thinking = body.get("thinking") or {}
+    if thinking.get("type") == "disabled":
+        options["enable_thinking"] = False
+    else:
+        effort = (body.get("output_config") or {}).get("effort")
+        if effort is not None:
+            if effort not in EFFORTS:
+                raise RequestError(f"output_config.effort: expected one of {', '.join(EFFORTS)}")
+            options["reasoning_effort"] = EFFORTS[effort]
+    return chat, options
+
+
+# ---- tokens -> content blocks ------------------------------------------------------------
+
+
+class Detokenizer:
+    """Text for a growing list of ids, a piece at a time. A piece that would end in
+    an incomplete UTF-8 character is held until the character is complete."""
+
+    def __init__(self, tokenizer):
+        self.tok, self.ids, self.prefix, self.read = tokenizer, [], 0, 0
+
+    def add(self, token: int) -> str:
+        self.ids.append(token)
+        before = self.tok.decode(self.ids[self.prefix : self.read], skip_special_tokens=False)
+        now = self.tok.decode(self.ids[self.prefix :], skip_special_tokens=False)
+        if now.endswith("�"):
+            return ""
+        self.prefix, self.read = self.read, len(self.ids)
+        return now[len(before) :]
+
+
+class Assembler:
+    """Tokens in, Messages API stream events out: (event name, data). Leading and
+    trailing whitespace of each block is dropped (the template trims both when it
+    renders the turn back). Stop sequences end the text block before them; text
+    that could be the start of one is held until it cannot."""
+
+    def __init__(self, chat: ChatFormat, thinking: bool, stop_sequences=()):
+        self.chat, self.stops = chat, [s for s in stop_sequences if s]
+        self.think_end = chat.special.get("</think>")
+        self.kind = "thinking" if thinking else "text"
+        self.content, self.index = [], None  # finished blocks; index of the open one
+        self.stop_sequence = None
+        self._new_block_text()
+
+    def _new_block_text(self):
+        self.detok, self.pending, self.started = Detokenizer(self.chat.tokenizer), "", False
+
+    def token(self, t: int) -> list:
+        if self.kind == "thinking" and t == self.think_end:
+            ev = self._close()
+            self.kind = "text"
+            self._new_block_text()
+            return ev
+        return self._add(self.detok.add(t))
+
+    def _add(self, text: str) -> list:
+        buf = self.pending + text
+        if not self.started:
+            buf = buf.lstrip()
+        hold = 0
+        if self.kind == "text" and self.stops:
+            hits = [(buf.find(s), s) for s in self.stops if s in buf]
+            if hits:
+                i, s = min(hits)
+                self.stop_sequence, self.pending = s, ""
+                return self._emit(buf[:i])
+            hold = max((k for s in self.stops for k in range(1, len(s)) if buf.endswith(s[:k])), default=0)
+        body = buf[: len(buf) - hold]
+        out = body.rstrip()
+        self.pending = buf[len(out) :]
+        return self._emit(out)
+
+    def _emit(self, text: str) -> list:
+        if not text:
+            return []
+        ev = []
+        if self.index is None:
+            self.index = len(self.content)
+            block = {"type": "thinking", "thinking": "", "signature": ""} if self.kind == "thinking" else {"type": "text", "text": ""}
+            self.content.append(block)
+            ev.append(("content_block_start", {"type": "content_block_start", "index": self.index, "content_block": dict(block)}))
+        self.started = True
+        block = self.content[self.index]
+        if self.kind == "thinking":
+            block["thinking"] += text
+            delta = {"type": "thinking_delta", "thinking": text}
+        else:
+            block["text"] += text
+            delta = {"type": "text_delta", "text": text}
+        ev.append(("content_block_delta", {"type": "content_block_delta", "index": self.index, "delta": delta}))
+        return ev
+
+    def _close(self) -> list:
+        if self.index is None:
+            return []
+        i, self.index = self.index, None
+        return [("content_block_stop", {"type": "content_block_stop", "index": i})]
+
+    def finish(self) -> list:
+        """Close the open block; held text that turned out not to start a stop
+        sequence is emitted (its trailing whitespace dropped)."""
+        ev = [] if self.stop_sequence else self._emit(self.pending.rstrip())
+        self.pending = ""
+        return ev + self._close()
+
+
+# ---- the worker ---------------------------------------------------------------------------
+
+
+@dataclass
+class Job:
+    ids: list
+    n: int
+    temperature: float
+    top_k: int
+    top_p: float
+    seed: int
+    events: queue.Queue = field(default_factory=queue.Queue)
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class _Entry:
+    ids: tuple
+    main: object
+    head: object
+    pending: object
+
+
+class Engine:
+    """The model, its caches and the prefix cache. Used only from the worker thread."""
+
+    def __init__(self, model, head=None, max_len=32768, snapshots=8):
+        import mlx.core as mx
+
+        self.mx, self.model, self.head = mx, model, head
+        self.max_len, self.keep = max_len, snapshots
+        self.cache = self.model.make_cache(max_len)
+        self.head_cache = self.head.make_cache(max_len) if self.head else None
+        self.empty = _Entry((), self.model.snapshot(self.cache), self._head_snapshot(), None)
+        self.entries: list[_Entry] = []
+
+    def _head_snapshot(self):
+        return self.head.snapshot(self.head_cache) if self.head else None
+
+    def _restore(self, e: _Entry) -> None:
+        self.model.restore(self.cache, e.main)
+        if self.head:
+            self.head.restore(self.head_cache, e.head)
+
+    def start(self, ids: list, n: int, temperature: float, top_k: int, top_p: float, seed: int):
+        """A token stream for the reply to ids, and how many prompt tokens came from
+        the prefix cache."""
+        from breakaway import speculative as sp
+        from breakaway.engine import prefill
+
+        mx, P = self.mx, len(ids)
+        x = mx.array(ids)[None]
+        start = self.empty
+        for e in sorted(self.entries, key=lambda e: -len(e.ids)):
+            if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids:
+                try:
+                    self._restore(e)
+                except ValueError:  # its tokens were rewritten since
+                    self.entries.remove(e)
+                    continue
+                start = e
+                break
+        if start is self.empty:
+            self._restore(self.empty)
+        hit, pending = len(start.ids), start.pending
+        if hit < P - 1:
+            if self.head:
+                _, pending = sp.feed(self.model, self.head, x[:, hit : P - 1], self.cache, self.head_cache, pending)
+            else:
+                prefill(self.model, x[:, hit : P - 1], self.cache)
+            self.entries.append(_Entry(tuple(ids[: P - 1]), self.model.snapshot(self.cache), self._head_snapshot(), pending))
+            del self.entries[: -self.keep]
+        last = x[:, P - 1 :]
+        sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
+        if self.head:
+            if sampling:
+                stream = sp.speculative_sample_stream(
+                    self.model, self.head, last, sampling, self.cache, self.head_cache, seed=seed, n=n, pending=pending
+                )
+            else:
+                stream = sp.speculative_greedy_stream(self.model, self.head, last, self.cache, self.head_cache, n=n, pending=pending)
+        elif sampling:
+            stream = sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n)
+        else:
+            stream = sp.greedy_stream(self.model, last, self.cache, n=n)
+        return stream, hit
+
+
+def load_engine(args) -> Engine:
+    from breakaway.load import load
+
+    model = load(Path(args.model_dir))
+    head = None
+    if args.mtp:
+        from breakaway.models.qwen4.mtp import load_mtp
+
+        head = load_mtp(model, Path(args.mtp), bits=4)
+    return Engine(model, head, args.max_len, args.snapshots)
+
+
+def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
+    """Runs jobs one at a time; make_engine() is called here, on this thread."""
+    try:
+        engine = make_engine()
+    except Exception as e:  # noqa: BLE001 - reported to the main thread
+        ready["error"] = e
+        ready["event"].set()
+        return
+    ready["event"].set()
+    while True:
+        job = jobs.get()
+        stream = None
+        try:
+            stream, hit = engine.start(job.ids, job.n, job.temperature, job.top_k, job.top_p, job.seed)
+            job.events.put(("start", hit))
+            for t in stream:
+                job.events.put(("token", t))
+                if t in eos or job.cancel.is_set():
+                    break
+        except Exception as e:  # noqa: BLE001 - reported to the request
+            job.events.put(("error", e))
+        finally:
+            if stream is not None:
+                stream.close()  # rolls back rounds queued past the last token
+            job.events.put(("end", None))
+
+
+# ---- HTTP ---------------------------------------------------------------------------------
+
+
+def _sse(name: str, data: dict) -> bytes:
+    return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "breakaway"
+
+    def log_message(self, fmt, *args):
+        if self.server.verbose:
+            super().log_message(fmt, *args)
+
+    def _json(self, status: int, obj: dict) -> None:
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.send_header("request-id", self.request_id)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _error(self, status: int, kind: str, message: str) -> None:
+        self._json(status, {"type": "error", "error": {"type": kind, "message": message}, "request_id": self.request_id})
+
+    def do_POST(self):
+        self.request_id = "req_" + secrets.token_hex(12)
+        path = self.path.split("?")[0].rstrip("/")
+        try:
+            length = int(self.headers.get("content-length") or 0)
+            try:
+                body = json.loads(self.rfile.read(length) or b"null")
+            except json.JSONDecodeError as e:
+                raise RequestError(f"invalid JSON: {e}") from None
+            if not isinstance(body, dict):
+                raise RequestError("expected a JSON object")
+            if path == "/v1/messages/count_tokens":
+                chat, options = to_chat(body)
+                self._json(200, {"input_tokens": len(self.server.chat.encode(chat, **options))})
+            elif path == "/v1/messages":
+                self._messages(body)
+            else:
+                raise RequestError(f"no route for POST {path}", 404, "not_found_error")
+        except RequestError as e:
+            self._error(e.status, e.kind, str(e))
+
+    def _messages(self, body: dict) -> None:
+        chat_format = self.server.chat
+        chat, options = to_chat(body)
+        max_tokens = body.get("max_tokens")
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
+            raise RequestError("max_tokens: expected a positive integer")
+        stops = body.get("stop_sequences") or []
+        if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
+            raise RequestError("stop_sequences: expected a list of strings")
+        d = chat_format.defaults
+        temperature = float(body.get("temperature", d.get("temperature", 1.0)))
+        top_k = int(body.get("top_k", d.get("top_k", 0)))
+        top_p = float(body.get("top_p", d.get("top_p", 1.0)))
+        ids = chat_format.encode(chat, **options)
+        room = self.server.max_len - len(ids) - 2  # a speculative round may feed two tokens past the last
+        if room < 1:
+            raise RequestError(f"prompt is too long: {len(ids)} tokens, the context holds {self.server.max_len}")
+        n = min(max_tokens, room)
+        job = Job(ids, n, temperature, top_k, top_p, secrets.randbits(31))
+        self.server.jobs.put(job)
+        thinking = ids[-1] == chat_format.special.get("<think>")
+        asm = Assembler(chat_format, thinking, stops)
+        message = {
+            "id": "msg_" + secrets.token_hex(12), "type": "message", "role": "assistant", "content": [],
+            "model": body.get("model", self.server.model_name), "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": len(ids), "cache_read_input_tokens": 0, "output_tokens": 0},
+        }
+        stream = bool(body.get("stream"))
+        send = self._stream_start() if stream else (lambda name, data: None)
+        try:
+            stop_reason, out, started = None, 0, False
+            while True:
+                kind, value = job.events.get()
+                if kind == "start":
+                    message["usage"]["input_tokens"] = len(ids) - value
+                    message["usage"]["cache_read_input_tokens"] = value
+                    send("message_start", {"type": "message_start", "message": message})
+                    started = True
+                elif kind == "token":
+                    if stop_reason:
+                        continue
+                    out += 1
+                    if value in chat_format.eos:
+                        stop_reason = "end_turn"
+                        job.cancel.set()
+                        continue
+                    for ev in asm.token(value):
+                        send(*ev)
+                    if asm.stop_sequence:
+                        stop_reason = "stop_sequence"
+                        job.cancel.set()
+                elif kind == "error":
+                    if not (stream and started):
+                        raise RequestError(f"{type(value).__name__}: {value}", 500, "api_error")
+                    send("error", {"type": "error", "error": {"type": "api_error", "message": str(value)}})
+                    return
+                else:  # end
+                    break
+            stop_reason = stop_reason or ("max_tokens" if n == max_tokens else "model_context_window_exceeded")
+            for ev in asm.finish():
+                send(*ev)
+            message.update(content=asm.content, stop_reason=stop_reason, stop_sequence=asm.stop_sequence)
+            message["usage"]["output_tokens"] = out
+            if stream:
+                send("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": asm.stop_sequence},
+                                       "usage": {"output_tokens": out}})
+                send("message_stop", {"type": "message_stop"})
+            else:
+                self._json(200, message)
+        except (BrokenPipeError, ConnectionResetError):
+            job.cancel.set()  # the client went away: stop generating
+
+    def _stream_start(self):
+        """send(name, data) for an SSE response; the headers go out with the first
+        event, so an error before it can still get its own status."""
+        opened = False
+
+        def send(name, data):
+            nonlocal opened
+            if not opened:
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("cache-control", "no-cache")
+                self.send_header("connection", "close")
+                self.send_header("request-id", self.request_id)
+                self.end_headers()
+                self.close_connection = True
+                opened = True
+            self.wfile.write(_sse(name, data))
+            self.wfile.flush()
+
+        return send
+
+
+def serve(args, make_engine=None) -> ThreadingHTTPServer:
+    """The server, its worker started (make_engine defaults to loading args.model_dir);
+    call serve_forever() on it."""
+    chat = ChatFormat(Path(args.model_dir))
+    jobs: queue.Queue = queue.Queue()
+    ready = {"event": threading.Event()}
+    make_engine = make_engine or (lambda: load_engine(args))
+    threading.Thread(target=worker, args=(make_engine, jobs, ready, chat.eos), daemon=True, name="mlx-worker").start()
+    ready["event"].wait()
+    if "error" in ready:
+        raise ready["error"]
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.daemon_threads = True
+    server.chat, server.jobs, server.max_len = chat, jobs, args.max_len
+    server.model_name, server.verbose = Path(args.model_dir).name, args.verbose
+    return server
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("model_dir")
+    p.add_argument("--mtp", help="the model's draft head (Qwen4: mtp.* tensors), for speculative decoding")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--max-len", type=int, default=32768, help="context length, in tokens")
+    p.add_argument("--snapshots", type=int, default=8, help="prompt snapshots kept for the prefix cache")
+    p.add_argument("--verbose", action="store_true")
+    args = p.parse_args(argv)
+    t0 = time.perf_counter()
+    server = serve(args)
+    print(f"breakaway: serving {args.model_dir} on http://{args.host}:{args.port} (ready in {time.perf_counter() - t0:.1f}s)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

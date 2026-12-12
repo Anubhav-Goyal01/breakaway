@@ -29,6 +29,19 @@ Qwen4's cache costs 25.6 KB per token plus 64.5 MB (0.90 GB at 32,768 tokens, 1.
 which feeds `forward` in chunks (2,048 tokens by default) so prompt memory stays flat
 with length.
 
+## Serving
+
+`breakaway.server` speaks the Anthropic Messages API (`POST /v1/messages`, streamed
+or not, and `POST /v1/messages/count_tokens`) for one model, with text and
+thinking blocks; tools are not supported yet. With the model's draft head it
+decodes speculatively. Prompts that extend an earlier one reuse its cache (a
+snapshot holds 64.6 MB for Qwen4).
+
+```sh
+uv sync --extra server
+uv run python -m breakaway.server MODEL_DIR --mtp MTP_FILE --port 8080
+```
+
 ## Setup
 
 ```sh
