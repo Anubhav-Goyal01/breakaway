@@ -22,7 +22,7 @@ import mlx.nn as nn
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
-from breakaway.kernels import streams
+from breakaway.kernels import router, streams
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.runtime import (
     Runtime,
@@ -491,8 +491,9 @@ class Experts(nn.Module):
 class MoE(nn.Module):
     """Router picks experts_per_tok of num_experts; a gated shared expert always runs."""
 
-    def __init__(self, c: Qwen4Config):
+    def __init__(self, c: Qwen4Config, use_kernels: bool = True):
         super().__init__()
+        self.use_kernels = use_kernels
         self.gate = nn.Module()  # the router; kept in bf16, not quantized
         self.gate.weight = mx.zeros((c.num_experts, c.hidden_size), dtype=mx.bfloat16)
         self.switch_mlp = Experts(c)
@@ -513,8 +514,11 @@ class MoE(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         # Router in float32: score all experts, keep the top k, softmax over those k only.
         logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
-        idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
-        weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
+        if self.use_kernels and router.fits(logits, self.top_k):
+            idx, weights = router.route(logits, self.top_k)  # the same, one launch (kernels.router)
+        else:
+            idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
+            weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
 
         # Each token visits its k experts: (B, S, 1, 1, d) against k expert matrices.
         xe = mx.expand_dims(x, (-2, -3))
@@ -674,7 +678,7 @@ class DecoderLayer(nn.Module):
             self.linear_attn = GatedDeltaNet(c, options.use_kernels)
         else:
             self.self_attn = Attention(c, options.use_kernels)
-        self.mlp = MoE(c)
+        self.mlp = MoE(c, options.use_kernels)
         if table_rows is not None:
             self.ple = PLE(c, table_rows, c.ple_layer_ids.index(index + 1))
         self.attn_hyper_connection = GatedResidual(c, use_kernels=options.use_kernels)

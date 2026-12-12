@@ -208,3 +208,30 @@ def test_streams_mix_is_the_separate_ops(rows, compiled):
     a, b = separate(gate, normed), fused(gate, normed)
     assert a.dtype == b.dtype and a.shape == b.shape
     assert mx.array_equal(a, b).item(), mx.abs(a.astype(mx.float32) - b.astype(mx.float32)).max()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 7])
+@pytest.mark.parametrize("ties", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_route_is_the_separate_ops(rows, ties, compiled):
+    """Top 8 of 256 expert scores and their softmax weights, bit for bit as
+    argpartition + take_along_axis + softmax (MoE.__call__), order included."""
+    from breakaway.kernels.router import route
+
+    mx.random.seed(30 + rows)
+    scores = mx.random.normal((1, rows, 256)) * 3
+    if ties:  # coarse values: equal scores among the top
+        scores = mx.round(scores)
+
+    def separate(scores):
+        idx = mx.argpartition(-scores, 7, axis=-1)[..., :8]
+        return idx, mx.softmax(mx.take_along_axis(scores, idx, axis=-1), axis=-1)
+
+    def fused(scores):
+        return route(scores, 8)
+
+    if compiled:
+        separate, fused = mx.compile(separate), mx.compile(fused)
+    for a, b in zip(separate(scores), fused(scores)):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        assert mx.array_equal(a, b).item(), (a, b)
