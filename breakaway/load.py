@@ -6,7 +6,8 @@ import mlx.core as mx
 from mlx.utils import tree_flatten
 
 from breakaway.models import package_for
-from breakaway.tables import _DTYPES, drop_cached, map_tensor, safetensors_index
+from breakaway.runtime import MEMORY_RESERVE, available_memory
+from breakaway.tables import _DTYPES, drop_cached, map_tensor, read_ahead, safetensors_index
 
 
 def read_weights(path: Path, is_host_tensor=lambda name: False) -> dict[str, mx.array]:
@@ -29,7 +30,12 @@ def map_host_tables(path: Path, weights: dict[str, mx.array], is_host_tensor) ->
 
 
 def load(
-    path: str | Path, weights: dict[str, mx.array] | None = None, options=None, map_host: bool = True, lazy: bool = False
+    path: str | Path,
+    weights: dict[str, mx.array] | None = None,
+    options=None,
+    map_host: bool = True,
+    lazy: bool = False,
+    read_tables_ahead: bool = True,
 ):
     """Build the model named by config.json's model_type and load every checkpoint
     tensor by name.
@@ -39,6 +45,8 @@ def load(
     host tables among them are still mapped from the file unless map_host=False.
     `options` is the model package's Options: how this instance runs.
     lazy=True skips reading the weights in (see read_in); they load on first use.
+    read_tables_ahead: start reading the mapped host tables into the OS cache on a
+    background thread (breakaway.tables.read_ahead), while the other weights load.
     """
     path = Path(path)
     package = package_for(path)
@@ -51,6 +59,10 @@ def load(
     if hasattr(package, "check_layout"):
         package.check_layout(weights)
     _load_strict(model, weights, {n for n in weights if is_host(n)})
+    host = [n for n in weights if is_host(n)]
+    if host and read_tables_ahead and not lazy:
+        index = safetensors_index(path)
+        read_ahead([index[n] for n in host], lambda nbytes: available_memory() - MEMORY_RESERVE > nbytes)
     if not lazy:
         read_in(model, path, mapped={n for n in weights if is_host(n)})
     return model

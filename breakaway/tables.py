@@ -29,7 +29,9 @@ A model package marks its host tables (`is_host_tensor(name)`) and reads them wi
 import ctypes
 import json
 import mmap
+import os
 import struct
+import threading
 from pathlib import Path
 
 import mlx.core as mx
@@ -111,3 +113,41 @@ def drop_cached(entry: dict) -> None:
     nbytes = int(np.prod(entry["shape"], dtype=np.int64)) * mx.zeros((), _DTYPES[entry["dtype"]][1]).itemsize
     if nbytes:
         _drop_cached_pages(np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=(nbytes,)))
+
+
+def read_ahead(entries: list[dict], enough_memory=lambda nbytes: True, block: int = 16 << 20) -> threading.Thread:
+    """Read these tensors' bytes from their files on a background thread, so their
+    pages are in the OS cache before rows are gathered from them. After a reboot or
+    an eviction the cache is cold, and a prompt pass that gathers rows from a cold
+    table reads them from disk one page at a time, at about half speed. pread holds
+    no Python lock, so loading and the first forward calls go on meanwhile.
+    Best effort: a table is skipped unless enough_memory(its bytes), so reading
+    ahead never pushes the machine toward swap (the pages are clean file cache,
+    dropped first under pressure). Returns the started thread (daemon)."""
+
+    def run():
+        buf = bytearray(block)
+        view = memoryview(buf)
+        for e in entries:
+            nbytes = int(np.prod(e["shape"], dtype=np.int64)) * mx.zeros((), _DTYPES[e["dtype"]][1]).itemsize
+            if not enough_memory(nbytes):
+                continue
+            try:
+                fd = os.open(e["file"], os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                done = 0
+                while done < nbytes:
+                    n = os.preadv(fd, [view[: min(block, nbytes - done)]], e["offset"] + done)
+                    if n <= 0:
+                        break
+                    done += n
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
+    t = threading.Thread(target=run, name="read_ahead", daemon=True)
+    t.start()
+    return t
