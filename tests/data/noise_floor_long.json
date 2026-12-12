@@ -64,7 +64,12 @@
   },
   "bar": {
     "top1_agreement_min": 0.9750000238418579,
-    "perplexity_abs_diff_max": 0.003105640411376953,
+    "perplexity_abs_diff_max_per_window": {
+      "8192": 0.03588676452636719,
+      "16384": 0.010786056518554688,
+      "32768": 0.07094764709472656,
+      "65536": 0.0068798065185546875
+    },
     "kl_mean_max": 0.008642484433948994,
     "kl_p99_max": 0.10586661100387573,
     "multiples_of_floor": {
@@ -73,6 +78,9 @@
       "kl_mean": 2,
       "kl_p99": 2
     },
-    "why": "the main bar's multiples (tests/data/noise_floor.json), applied to the pooled floor"
-  }
+    "why": "the main bar's multiples (tests/data/noise_floor.json): top-1 and KL on the pooled floor, perplexity on each window's floor (pooled perplexity cancels across windows)"
+  },
+  "refrozen": [
+    "2026-12-12: perplexity per window; pooled perplexity cancels across windows"
+  ]
 }

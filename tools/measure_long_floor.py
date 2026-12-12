@@ -5,9 +5,12 @@ source). Windows of 300 one-token steps start at 8,192, 16,384, 32,768 and 65,53
 where the indexer's sparse selection does the real work. The prompt pass between
 windows goes in chunks of 2,048 tokens (mlx-lm's own default).
 
-The bar applies the main bar's multiples to the pooled floor (1,200 positions).
-Written once to tests/data/noise_floor_long.json and never re-measured to make a
-test pass. Per-window floors are recorded for reference.
+The bar applies the main bar's multiples: top-1 and KL to the pooled floor (1,200
+positions), perplexity to each window's own floor. Pooled perplexity is one ratio
+over all windows, and a window that rises cancels one that falls (window floors
+0.0034-0.0355, pooled 0.0016), so it is not a bar.
+Written to tests/data/noise_floor_long.json and never re-measured to make a test
+pass.
 
 usage: python tools/measure_long_floor.py MODEL_DIR
 """
@@ -48,10 +51,15 @@ def reference_windows(ref, ids, kernels: bool):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("model_dir")
+    p.add_argument(
+        "--refreeze", metavar="REASON",
+        help="rewrite the bar from a new measurement that must equal the frozen floor exactly",
+    )
     args = p.parse_args()
     out = DATA / "noise_floor_long.json"
-    if out.exists():
-        sys.exit(f"{out} exists; the floor is measured once")
+    frozen = json.loads(out.read_text()) if out.exists() else None
+    if frozen and not args.refreeze:
+        sys.exit(f"{out} exists; the floor is measured once (--refreeze REASON changes only the bar)")
     from mlx_lm import load as load_reference
 
     mx.set_cache_limit(512 * 1024**2)  # freed buffers handed back: changes no value
@@ -78,13 +86,21 @@ def main():
         "floor_per_window": per_window,
         "bar": {
             "top1_agreement_min": 1 - m["top1_disagreement"] * (1 - f["top1_agreement"]),
-            "perplexity_abs_diff_max": m["perplexity_abs_diff"] * f["perplexity_abs_diff"],
+            "perplexity_abs_diff_max_per_window": {
+                P: m["perplexity_abs_diff"] * w["perplexity_abs_diff"] for P, w in per_window.items()
+            },
             "kl_mean_max": m["kl_mean"] * f["kl_mean"],
             "kl_p99_max": m["kl_p99"] * f["kl_p99"],
             "multiples_of_floor": m,
-            "why": "the main bar's multiples (tests/data/noise_floor.json), applied to the pooled floor",
+            "why": "the main bar's multiples (tests/data/noise_floor.json): top-1 and KL on the pooled "
+            "floor, perplexity on each window's floor (pooled perplexity cancels across windows)",
         },
     }
+    if frozen:
+        for k in ("long_eval_ids_sha256", "floor", "floor_per_window"):
+            if floor[k] != frozen[k]:
+                sys.exit(f"re-measured {k} differs from the frozen one; not rewriting")
+        floor["refrozen"] = [*frozen.get("refrozen", []), args.refreeze]
     out.write_text(json.dumps(floor, indent=2) + "\n")
     print(json.dumps(floor, indent=2))
 

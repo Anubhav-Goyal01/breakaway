@@ -648,6 +648,10 @@ class Qwen4(Runtime, nn.Module):
     def max_context(self) -> int:
         return self.config.max_position_embeddings
 
+    # make_cache's cap when none is given: the longest length the quality bar checks
+    # (tests/test_quality.py::test_long_context_within_noise_floor, windows to 64K).
+    default_context = 65_536
+
     def new_states(self, capacity: int) -> list[LayerState]:
         layers = []
         for layer in self.model.layers:
