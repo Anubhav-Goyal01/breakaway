@@ -68,3 +68,41 @@ def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
         del mapped, a, b
         drop_cached(index[name])  # the rows read in are file cache the kernel would keep over the pair
         gc.collect()
+
+
+def test_reading_in_keeps_the_mapped_tables_cached(tmp_path):
+    """read_in drops each copied weight's file pages (a second copy nobody reads),
+    but not a mapped table's: those pages are what the table's rows are read from.
+    Dropping them started every load with the tables cold (prompt passes read rows
+    from disk, about half speed). Tensors of a few MB; residency by mincore."""
+    import ctypes
+    import mmap
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    import numpy as np
+
+    from breakaway.load import read_in
+    from breakaway.tables import map_tensor, safetensors_index
+
+    path = tmp_path / "model.safetensors"
+    mx.save_safetensors(str(path), {"copied": mx.ones((1024, 1024)), "table": mx.ones((1024, 1024))})
+    index = safetensors_index(tmp_path)
+
+    def resident(name):
+        e, page = index[name], mmap.PAGESIZE
+        mm = np.memmap(e["file"], dtype=np.uint8, mode="r", offset=e["offset"], shape=(4 << 20,))
+        start = mm.ctypes.data - mm.ctypes.data % page
+        n = (mm.ctypes.data + mm.nbytes - start + page - 1) // page
+        vec = (ctypes.c_char * n)()
+        ctypes.CDLL(None).mincore(ctypes.c_void_p(start), ctypes.c_size_t(n * page), vec)
+        return sum(b[0] & 1 for b in vec) / n
+
+    model = nn.Module()
+    model.copied = mx.load(str(path))["copied"]
+    model.table = map_tensor(index["table"])
+    path.read_bytes()  # the file's pages in the OS cache, as an earlier run leaves them
+    assert resident("table") == 1.0 and resident("copied") == 1.0
+    read_in(model, tmp_path, mapped={"table"})
+    assert resident("table") > 0.99  # the page it shares with "copied" goes with that
+    assert resident("copied") < 0.1

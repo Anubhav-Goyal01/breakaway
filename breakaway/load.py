@@ -52,7 +52,7 @@ def load(
         package.check_layout(weights)
     _load_strict(model, weights, {n for n in weights if is_host(n)})
     if not lazy:
-        read_in(model, path)
+        read_in(model, path, mapped={n for n in weights if is_host(n)})
     return model
 
 
@@ -72,7 +72,7 @@ def _load_strict(model, weights: dict[str, mx.array], mapped: set[str]) -> None:
     model.load_weights(list(weights.items()), strict=False)
 
 
-def read_in(model, path: Path | None = None, piece_bytes: int = 1 << 30) -> None:
+def read_in(model, path: Path | None = None, piece_bytes: int = 1 << 30, mapped=frozenset()) -> None:
     """Read every weight from disk now, about `piece_bytes` per evaluation.
 
     mx.load is lazy: left alone, the first forward call would read the whole
@@ -86,12 +86,15 @@ def read_in(model, path: Path | None = None, piece_bytes: int = 1 << 30) -> None
     otherwise loading holds the checkpoint twice (our copy plus the file cache),
     and the kernel compressed and then swapped the freshly read weights rather
     than drop the clean file pages (measured: +8.5 GB swap in 12 s on a 48 GB Mac).
+    Tensors in `mapped` (host tables) are read through those pages, so theirs are
+    kept: dropping them made every load start with the tables cold, and a prompt
+    pass reading rows from disk ran at about half speed (3.0 vs 1.4 s per 2,048 tokens).
     """
     index = safetensors_index(path) if path is not None else {}
 
     def done(names):
         for name in names:
-            if name in index and index[name]["dtype"] in _DTYPES:
+            if name in index and name not in mapped and index[name]["dtype"] in _DTYPES:
                 drop_cached(index[name])
 
     piece, names, size = [], [], 0
