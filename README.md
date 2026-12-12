@@ -33,7 +33,7 @@ with length.
 
 `breakaway.server` speaks the Anthropic Messages API (`POST /v1/messages`, streamed
 or not, and `POST /v1/messages/count_tokens`) for one model, with text and
-thinking blocks; tools are not supported yet. With the model's draft head it
+thinking blocks and custom tools (`tool_choice` auto or none). With the model's draft head it
 decodes speculatively. Prompts that extend an earlier one reuse its cache (a
 snapshot holds 64.6 MB for Qwen4).
 

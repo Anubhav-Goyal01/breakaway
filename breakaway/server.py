@@ -12,7 +12,9 @@ call happen there. The HTTP threads turn tokens into content blocks.
 
 Prompts end in "<think>" unless thinking is off, so output starts as a thinking
 block; "</think>" ends it and the rest is a text block; "<|im_end|>" ends the
-turn. Tools are not supported yet (400).
+turn. Custom tools (tool_choice auto or none): each <tool_call>...</tool_call>
+the model writes becomes a tool_use block, and the turn stops with "tool_use";
+tool_result blocks go back to the template as tool messages.
 
 Prefix cache: while feeding a prompt (all but its last token), the worker keeps a
 snapshot of both caches (and the head's pending row) at every multiple of 2,048
@@ -27,6 +29,7 @@ an earlier one, or none).
 import argparse
 import json
 import queue
+import re
 import secrets
 import threading
 import time
@@ -61,10 +64,39 @@ def _text(content, where) -> str:
     return "".join(out)
 
 
+def _tools(body: dict) -> list | None:
+    """The request's tools as the template's function specs (None: no tools)."""
+    tools = body.get("tools")
+    if not tools:
+        return None
+    if not isinstance(tools, list):
+        raise RequestError("tools: expected a list")
+    choice = body.get("tool_choice") or {"type": "auto"}
+    kind = choice.get("type") if isinstance(choice, dict) else None
+    if kind == "none":
+        return None
+    if kind != "auto":
+        raise RequestError(f"tool_choice: only auto and none are supported, not {kind}")
+    out = []
+    for i, t in enumerate(tools):
+        if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not isinstance(t.get("input_schema"), dict):
+            raise RequestError(f"tools.{i}: expected a custom tool with name and input_schema")
+        spec = {"name": t["name"], "parameters": t["input_schema"]}
+        if t.get("description"):
+            spec = {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}
+        out.append({"type": "function", "function": spec})
+    return out
+
+
+def _tool_result_text(b: dict, where: str) -> str:
+    content = b.get("content", "")
+    text = _text(content, where + ".content") if content else ""
+    return ("Error: " + text) if b.get("is_error") else text
+
+
 def to_chat(body: dict) -> tuple[list[dict], dict]:
-    """The request's conversation as chat-template messages, and template options."""
-    if body.get("tools"):
-        raise RequestError("tools are not supported yet")
+    """The request's conversation as chat-template messages, and template options
+    (the tools among them)."""
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise RequestError("messages: expected a non-empty list")
@@ -77,26 +109,42 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
         role, content = m.get("role"), m.get("content")
         if role not in ("user", "assistant"):
             raise RequestError(f"messages.{i}.role: expected user or assistant")
-        if role == "user" or isinstance(content, str):
-            chat.append({"role": role, "content": _text(content, f"messages.{i}.content")})
+        if isinstance(content, str):
+            chat.append({"role": role, "content": content})
             continue
-        text, reasoning = [], []
         if not isinstance(content, list):
             raise RequestError(f"messages.{i}.content: expected a string or a list of content blocks")
+        text, reasoning, calls, results = [], [], [], []
         for j, b in enumerate(content):
-            kind = b.get("type") if isinstance(b, dict) else None
+            kind, where = b.get("type") if isinstance(b, dict) else None, f"messages.{i}.content.{j}"
             if kind == "text":
                 text.append(b.get("text", ""))
-            elif kind == "thinking":
+            elif kind == "thinking" and role == "assistant":
                 reasoning.append(b.get("thinking", ""))
-            elif kind != "redacted_thinking":
-                raise RequestError(f"messages.{i}.content.{j}: block type {kind} is not supported")
+            elif kind == "redacted_thinking" and role == "assistant":
+                pass
+            elif kind == "tool_use" and role == "assistant":
+                if not isinstance(b.get("input"), dict):
+                    raise RequestError(f"{where}.input: expected an object")
+                calls.append({"id": b.get("id"), "type": "function", "function": {"name": b.get("name", ""), "arguments": b["input"]}})
+            elif kind == "tool_result" and role == "user":
+                results.append({"role": "tool", "tool_call_id": b.get("tool_use_id"), "content": _tool_result_text(b, where)})
+            else:
+                raise RequestError(f"{where}: block type {kind} is not supported in a {role} message")
+        if role == "user":
+            chat += results  # results answer the calls just before; text the user adds comes after
+            if text or not results:
+                chat.append({"role": "user", "content": "".join(text)})
+            continue
         msg = {"role": "assistant", "content": "".join(text)}
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
+        if calls:
+            msg["tool_calls"] = calls
         chat.append(msg)
-    if chat[-1]["role"] != "user":
+    if chat[-1]["role"] not in ("user", "tool"):
         raise RequestError("the last message must be a user message (prefilling the assistant is not supported)")
+    tools = _tools(body)
     options = {}
     thinking = body.get("thinking") or {}
     if not isinstance(thinking, dict):
@@ -110,6 +158,8 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
             if effort not in EFFORTS:
                 raise RequestError(f"output_config.effort: expected one of {', '.join(EFFORTS)}")
             options["reasoning_effort"] = EFFORTS[effort]
+    if tools:
+        options["tools"] = tools
     return chat, options
 
 
@@ -139,9 +189,17 @@ class Assembler:
     renders the turn back). Stop sequences end the text block before them; text
     that could be the start of one is held until it cannot."""
 
-    def __init__(self, chat: ChatFormat, thinking: bool, stop_sequences=()):
+    def __init__(self, chat: ChatFormat, thinking: bool, stop_sequences=(), tools=None):
         self.chat, self.stops = chat, [s for s in stop_sequences if s]
         self.think_end = chat.special.get("</think>")
+        self.call_open, self.call_close = chat.special.get("<tool_call>"), chat.special.get("</tool_call>")
+        # name -> {parameter: JSON schema type}; None: the request has no tools
+        self.tools = None if not tools else {
+            t["function"]["name"]: {k: v.get("type") for k, v in (t["function"]["parameters"].get("properties") or {}).items() if isinstance(v, dict)}
+            for t in tools
+        }
+        self.call = None  # ids of a tool call being read
+        self.tool_uses = 0
         self.kind = "thinking" if thinking else "text"
         self.content, self.index = [], None  # finished blocks; index of the open one
         self.stop_sequence = None
@@ -151,6 +209,17 @@ class Assembler:
         self.detok, self.pending, self.started = Detokenizer(self.chat.tokenizer), "", False
 
     def token(self, t: int) -> list:
+        if self.call is not None:  # inside <tool_call> ... </tool_call>
+            if t != self.call_close:
+                self.call.append(t)
+                return []
+            ids, self.call = self.call, None
+            self._new_block_text()
+            return self._tool_use(self.chat.decode(ids))
+        if self.tools is not None and self.kind == "text" and t == self.call_open and not self.stop_sequence:
+            ev = self._emit(self.pending.rstrip()) + self._close()
+            self.call = []
+            return ev
         if self.kind == "thinking" and t == self.think_end:
             ev = self._close()
             self.kind = "text"
@@ -195,6 +264,24 @@ class Assembler:
         ev.append(("content_block_delta", {"type": "content_block_delta", "index": self.index, "delta": delta}))
         return ev
 
+    def _tool_use(self, text: str) -> list:
+        """A tool_use block from the text between <tool_call> and </tool_call>; text
+        that does not parse as a call to one of the request's tools stays text."""
+        call = parse_tool_call(text, self.tools)
+        if call is None:
+            return self._emit("<tool_call>" + text + "</tool_call>") + self._close()
+        name, args = call
+        i = len(self.content)
+        block = {"type": "tool_use", "id": "toolu_" + secrets.token_hex(12), "name": name, "input": args}
+        self.content.append(block)
+        self.tool_uses += 1
+        return [
+            ("content_block_start", {"type": "content_block_start", "index": i, "content_block": {**block, "input": {}}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": i,
+                                     "delta": {"type": "input_json_delta", "partial_json": json.dumps(args, ensure_ascii=False)}}),
+            ("content_block_stop", {"type": "content_block_stop", "index": i}),
+        ]
+
     def _close(self) -> list:
         if self.index is None:
             return []
@@ -203,10 +290,42 @@ class Assembler:
 
     def finish(self) -> list:
         """Close the open block; held text that turned out not to start a stop
-        sequence is emitted (its trailing whitespace dropped)."""
+        sequence is emitted (its trailing whitespace dropped). A tool call cut off
+        before </tool_call> is dropped."""
+        self.call = None
         ev = [] if self.stop_sequence else self._emit(self.pending.rstrip())
         self.pending = ""
         return ev + self._close()
+
+
+_FUNCTION = re.compile(r"\s*<function=(.*?)>\r?\n(.*?)</function>\s*", re.DOTALL)
+_PARAMETER = re.compile(r"<parameter=(.*?)>\r?\n(.*?)\r?\n</parameter>", re.DOTALL)
+
+
+def parse_tool_call(text: str, tools: dict):
+    """(name, input) from a call as the template asks for it:
+
+        <function=NAME>
+        <parameter=KEY>
+        VALUE
+        </parameter>
+        </function>
+
+    (tokenizer_config.json's response_template, xml-inline). Values are text; one
+    whose schema type is not string is read as JSON when it parses. None if the
+    text is not a call to one of `tools`."""
+    m = _FUNCTION.fullmatch(text)
+    if m is None or m.group(1) not in tools:
+        return None
+    types, args = tools[m.group(1)], {}
+    for key, value in _PARAMETER.findall(m.group(2)):
+        if types.get(key) not in (None, "string"):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass
+        args[key] = value
+    return m.group(1), args
 
 
 # ---- the worker ---------------------------------------------------------------------------
@@ -515,7 +634,7 @@ class Handler(BaseHTTPRequestHandler):
         job = Job(ids, n, temperature, top_k, top_p, secrets.randbits(31))
         self.server.jobs.put(job)
         thinking = ids[-1] == chat_format.special.get("<think>")
-        asm = Assembler(chat_format, thinking, stops)
+        asm = Assembler(chat_format, thinking, stops, options.get("tools"))
         message = {
             "id": "msg_" + secrets.token_hex(12), "type": "message", "role": "assistant", "content": [],
             "model": body.get("model", self.server.model_name), "stop_reason": None, "stop_sequence": None,
@@ -537,7 +656,7 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     out += 1
                     if value in chat_format.eos:
-                        stop_reason = "end_turn"
+                        stop_reason = "tool_use" if asm.tool_uses else "end_turn"
                         job.cancel.set()
                         continue
                     for ev in asm.token(value):

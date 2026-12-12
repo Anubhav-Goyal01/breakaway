@@ -36,7 +36,8 @@ def test_requests_map_to_template_messages():
 
 
 @pytest.mark.parametrize("body", [
-    {"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": {}}]},
+    {"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": {}}], "tool_choice": {"type": "any"}},
+    {"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "web_search_20260318", "name": "web_search"}]},
     {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "prefill"}]},
     {"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "huge"}},
     {"messages": []},
@@ -296,3 +297,97 @@ def test_prefix_cache_reuses_a_shared_start(qwen4, head, chat):
         _, pending = sp.feed(qwen4, head, x[:, lo:hi], cache, head_cache, pending, 32)
     want = list(sp.speculative_greedy_stream(qwen4, head, x[:, 99:], cache, head_cache, n=24, pending=pending))
     assert got == want
+
+
+# ---- tools ---------------------------------------------------------------------------------
+
+WEATHER = {"name": "get_weather", "description": "Current weather for a city.",
+           "input_schema": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                            "required": ["city"]}}
+
+
+def _tool_turns():
+    return [
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Checking."},
+                                          {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris", "days": 2}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C, clear"},
+                                     {"type": "text", "text": "Thanks. And London?"}]},
+    ]
+
+
+def test_tool_turns_map_to_template_messages():
+    chat, options = to_chat({"tools": [WEATHER], "messages": _tool_turns()})
+    assert options["tools"] == [{"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city.",
+                                                                  "parameters": WEATHER["input_schema"]}}]
+    assert chat == [
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "content": "Checking.",
+         "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris", "days": 2}}}]},
+        {"role": "tool", "tool_call_id": "toolu_1", "content": "18C, clear"},
+        {"role": "user", "content": "Thanks. And London?"},
+    ]
+    _, options = to_chat({"tools": [WEATHER], "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "x"}]})
+    assert "tools" not in options
+
+
+def test_tool_conversation_ids_are_the_reference_template_ids(chat, qwen4_path):
+    transformers = pytest.importorskip("transformers")
+    ref = transformers.AutoTokenizer.from_pretrained(qwen4_path)
+    conversation, options = to_chat({"tools": [WEATHER], "messages": _tool_turns()})
+    tools = options.pop("tools")
+    want = ref.apply_chat_template(conversation, tools=tools, tokenize=True, add_generation_prompt=True)
+    want = list(want["input_ids"] if hasattr(want, "keys") else want)
+    assert chat.encode(conversation, tools=tools) == want
+
+
+def test_tool_calls_parse_by_the_schema():
+    from breakaway.server import parse_tool_call
+
+    tools = {"get_weather": {"city": "string", "days": "integer"}}
+    text = "\n<function=get_weather>\n<parameter=city>\nSan Jose,\nCA\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"
+    assert parse_tool_call(text, tools) == ("get_weather", {"city": "San Jose,\nCA", "days": 3})
+    assert parse_tool_call(text.replace(">\n3\n<", ">\nthree\n<"), tools) == ("get_weather", {"city": "San Jose,\nCA", "days": "three"})
+    assert parse_tool_call(text.replace("get_weather", "get_time"), tools) is None
+    assert parse_tool_call("not a call", tools) is None
+
+
+def test_assembler_turns_tool_calls_into_tool_use_blocks(chat):
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    ids = enc("Let me check.\n\n") + [chat.special["<tool_call>"]]
+    ids += enc("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n")
+    ids += [chat.special["</tool_call>"]] + enc("\n")
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    events = _run(asm, ids)
+    assert asm.tool_uses == 1
+    assert asm.content[0] == {"type": "text", "text": "Let me check."}
+    use = asm.content[1]
+    assert use["type"] == "tool_use" and use["name"] == "get_weather" and use["input"] == {"city": "Paris", "days": 2}
+    deltas = [e[1]["delta"] for e in events if e[0] == "content_block_delta" and e[1]["index"] == 1]
+    assert [json.loads(d["partial_json"]) for d in deltas] == [{"city": "Paris", "days": 2}]
+    assert len(asm.content) == 2  # the newline after the call makes no block
+
+
+def test_a_tool_round_trip(server):
+    """The model calls the tool (stop_reason tool_use, the arguments as an object),
+    then answers from the tool's result."""
+    body = {"model": "qwen4", "max_tokens": 256, "temperature": 0, "thinking": {"type": "disabled"}, "tools": [WEATHER],
+            "messages": [{"role": "user", "content": "What is the weather in Paris right now? Use the tool."}]}
+    events = _events(_post(server + "/v1/messages", {**body, "stream": True}))
+    assert events[-2]["delta"]["stop_reason"] == "tool_use"
+    starts = [e["content_block"] for e in events if e["type"] == "content_block_start"]
+    use = starts[-1]
+    assert use["type"] == "tool_use" and use["name"] == "get_weather" and use["input"] == {}
+    args = json.loads("".join(e["delta"]["partial_json"] for e in events
+                              if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta"))
+    assert "paris" in args["city"].lower()
+
+    reply = json.loads(_post(server + "/v1/messages", body).read())  # the same, not streamed
+    assert reply["stop_reason"] == "tool_use" and reply["content"][-1]["input"] == args
+    messages = body["messages"] + [{"role": "assistant", "content": reply["content"]},
+                                   {"role": "user", "content": [{"type": "tool_result", "tool_use_id": reply["content"][-1]["id"],
+                                                                 "content": "23 C, light rain"}]}]
+    answer = json.loads(_post(server + "/v1/messages", {**body, "messages": messages}).read())
+    assert answer["stop_reason"] == "end_turn"
+    assert "23" in answer["content"][-1]["text"] and "rain" in answer["content"][-1]["text"].lower()
