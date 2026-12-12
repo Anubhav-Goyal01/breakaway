@@ -122,3 +122,32 @@ def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, 
     margin = (top2.max() - top2.min()).item()
     print(f"\n{text}: first difference at token {i}, plain margin {margin:.4f} (allowed {allowed})")
     assert margin <= allowed
+
+
+def test_checking_calls_flip_only_within_margin(qwen4):
+    """Without exact_short_calls, a two-token checking call (keep_steps, as
+    speculative decoding runs it) rounds differently from one-token calls. Teacher-
+    forced on the frozen positions (data/guess_check_margin.json: 1,000 from 2,116,
+    1,000 from 9,000, 600 from 33,000 of the long text), wherever the checking call's
+    top token differs from the one-token call's, the one-token call's top-1 minus
+    top-2 logit must be within the allowed margin (2x the largest such margin of the
+    reference against itself, kernels on vs off)."""
+    spec = json.loads((DATA / "guess_check_margin.json").read_text())
+    ids = json.loads((DATA / "long_eval_ids.json").read_text())
+    flipped = []
+    for start, n in spec["windows"]:
+        a, b = qwen4.make_cache(), qwen4.make_cache()
+        for c in (a, b):
+            mx.eval(prefill(qwen4, mx.array(ids[:start])[None], c))
+        for p in range(start, start + n, 2):
+            va = qwen4.forward(mx.array([ids[p : p + 2]]), a, keep_steps=True)[0].astype(mx.float32)
+            vb = mx.concatenate([qwen4.forward(mx.array([[t]]), b) for t in ids[p : p + 2]], axis=1)[0].astype(mx.float32)
+            top2 = mx.topk(vb, 2, axis=-1)
+            flip = mx.argmax(va, -1) != mx.argmax(vb, -1)
+            margins = (top2.max(-1) - top2.min(-1)).tolist()
+            flipped += [(p + i, margins[i]) for i, f in enumerate(flip.tolist()) if f]
+        del a, b
+        mx.clear_cache()
+    worst = max(flipped, key=lambda f: f[1], default=(None, 0.0))
+    print(f"\n{len(flipped)} flips; largest margin {worst[1]:.4f} at {worst[0]} (allowed {spec['allowed_margin']})")
+    assert worst[1] <= spec["allowed_margin"], worst
