@@ -76,6 +76,39 @@ _kernel = mx.fast.metal_kernel(
     source=_SOURCE,
 )
 
+# The per-row kernel that also writes the state after each token but the last:
+# steps[t] (t < T - 1) is the state after token t + 1. A short call checking
+# guessed tokens keeps only the tokens that match and takes the state after the
+# last of them (Runtime.keep), instead of running them again. Per row the state
+# stays in float32 registers between tokens, so steps[t] equals what t + 1
+# one-token calls give, bit for bit.
+_STEPS_SOURCE = _SOURCE.replace(
+    """        if (lane == 0) {
+            y[vi] = static_cast<OutT>(yv);
+        }
+    }
+""",
+    """        if (lane == 0) {
+            y[vi] = static_cast<OutT>(yv);
+        }
+        if (t < T - 1) {
+            size_t n_rows = (size_t)state_in_shape[0] * Hv * Dv;
+            device StateT* s_step = steps + ((size_t)t * n_rows + row) * Dk;
+            for (int j = 0; j < N; j++) {
+                s_step[lane + 32 * j] = static_cast<StateT>(s[j]);
+            }
+        }
+    }
+""",
+)
+
+_steps_kernel = mx.fast.metal_kernel(
+    name="gated_delta_rule_steps",
+    input_names=["q", "k", "v", "g", "beta", "state_in"],
+    output_names=["y", "state_out", "steps"],
+    source=_STEPS_SOURCE,
+)
+
 ROWS_PER_THREADGROUP = 4
 
 # Prompt passes (T > 1) use a packed layout, ported from the pinned mlx-lm
@@ -173,7 +206,7 @@ def _packed_fits(q, v, decay, state_dtype) -> bool:
     return q.shape[1] > 1 and Dk == 128 and Dv % 8 == 0 and decay.dtype == mx.float32 and state_dtype == mx.float32
 
 
-def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
+def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, packed: bool = True):
     """Same contract as models.qwen4.model.delta_rule: q, k (B, T, Hk, Dk);
     v (B, T, Hv, Dv); decay, beta (B, T, Hv); state (B, Hv, Dv, Dk) or None.
     Returns y (B, T, Hv, Dv) in q's dtype and the new state in `state_dtype`.
@@ -184,7 +217,7 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
     assert Dk % 32 == 0 and Hv % Hk == 0
     if state is None:
         state = mx.zeros((B, Hv, Dv, Dk), dtype=state_dtype)
-    if _packed_fits(q, v, decay, state_dtype):
+    if packed and _packed_fits(q, v, decay, state_dtype):
         return tuple(_packed_kernel(
             inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
             template=[("InT", q.dtype), ("OutT", q.dtype), ("BetaT", beta.dtype), ("StateT", state_dtype),
@@ -204,3 +237,22 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
         output_dtypes=[q.dtype, state_dtype],
     )
     return y, new_state
+
+
+def delta_rule_steps_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
+    """delta_rule_kernel on the per-row kernel, for short calls (T >= 2) that may
+    keep only their first tokens. Returns y, the new state, and steps
+    (T - 1, B, Hv, Dv, Dk): the state after each token but the last."""
+    B, T, Hk, Dk = q.shape
+    Hv, Dv = v.shape[-2:]
+    assert T >= 2 and Dk % 32 == 0 and Hv % Hk == 0
+    if state is None:
+        state = mx.zeros((B, Hv, Dv, Dk), dtype=state_dtype)
+    return tuple(_steps_kernel(
+        inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
+        template=[("OutT", q.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
+        grid=(32, B * Hv * Dv, 1),
+        threadgroup=(32, ROWS_PER_THREADGROUP, 1),
+        output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk), (T - 1, B, Hv, Dv, Dk)],
+        output_dtypes=[q.dtype, state_dtype, state_dtype],
+    ))

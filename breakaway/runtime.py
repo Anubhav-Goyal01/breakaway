@@ -37,6 +37,7 @@ MemoryError instead of growing into swap. So the practical limit is the machine'
 free memory, not a number fixed when the cache is made.
 """
 
+import contextvars
 import os
 import re
 import subprocess
@@ -67,6 +68,51 @@ def ring():
     """A state field whose slots are reused as positions advance (a ring buffer);
     snapshots keep the whole buffer."""
     return field(default=None, metadata={"kind": RING})
+
+
+# Set while a call keeps per-token values of its kept fields (Runtime.forward(...,
+# keep_steps=True)); models read it with keeping_steps().
+_KEEPING = contextvars.ContextVar("keeping_steps", default=False)
+
+
+# Set while a short call (2 to max(compiled_lengths) tokens) must compute each row as
+# a one-token call would, bit for bit (options.exact_short_calls).
+_ROWWISE = contextvars.ContextVar("one_row_at_a_time", default=False)
+
+
+def one_row_at_a_time() -> bool:
+    """Whether the call being built must give each token's row exactly what a
+    one-token call gives. Ops whose rounding depends on the row count (quantized and
+    float32 matmuls, top-k over several rows, packed kernels) then run per row.
+    Checking guessed tokens this way accepts exactly what one-token greedy decoding
+    would emit, at the cost of reading those weights once per row."""
+    return _ROWWISE.get()
+
+
+def keeping_steps() -> bool:
+    """Whether the call being built must record, for every recurrent and ring field
+    it writes, the field's value after each of its tokens but the last
+    (record_steps)."""
+    return _KEEPING.get()
+
+
+def record_steps(state, name: str, steps: mx.array) -> None:
+    """For a call of S tokens: steps (S - 1, ...) is field `name` of `state` after
+    each of its first S - 1 tokens (the field itself holds the value after all S)."""
+    state.__dict__.setdefault("_steps", {})[name] = steps
+
+
+def window_steps(full: mx.array, length: int, axis: int = 1) -> mx.array:
+    """Steps of a field that keeps the last `length` inputs along `axis`: `full` is
+    the past window followed by the call's S new inputs, so after token t the field
+    is full[t : t + length]. Returns (S - 1, ...)."""
+    S = full.shape[axis] - length
+    idx = [slice(None)] * full.ndim
+    out = []
+    for t in range(1, S):
+        idx[axis] = slice(t, t + length)
+        out.append(full[tuple(idx)])
+    return mx.stack(out)
 
 
 def _fields(states):
@@ -101,6 +147,17 @@ def set_state_arrays(states, arrays, kinds=None) -> None:
         setattr(obj, name, a)
 
 
+def _collect_steps(states) -> list[mx.array]:
+    """The per-token values recorded for every kept field, in snapshot order."""
+    out = []
+    for obj, name in _slots(states, KEPT_BY_SNAPSHOTS):
+        recorded = obj.__dict__.get("_steps", {})
+        if name not in recorded:
+            raise NotImplementedError(f"{type(obj).__name__}.{name} recorded no per-token values (record_steps)")
+        out.append(recorded.pop(name))
+    return out
+
+
 def _empty_like(states):
     """The same structure with every marked array field set to None."""
     if isinstance(states, (list, tuple)):
@@ -124,6 +181,8 @@ class Cache:
     states: list
     position: int = 0
     restores: list[int] = field(default_factory=list, repr=False)  # positions restored to, in order
+    # After forward(..., keep_steps=True): (first position, tokens, per-token kept arrays).
+    pending: tuple | None = field(default=None, repr=False)
 
     def __post_init__(self):
         # The state layout is fixed for the cache's life: find the fields once, not
@@ -252,27 +311,57 @@ class Runtime:
         for key in [k for k in steps if k[0] != new]:
             del steps[key]
 
-    def forward(self, tokens: mx.array, cache: Cache) -> mx.array:
+    def forward(self, tokens: mx.array, cache: Cache, keep_steps: bool = False) -> mx.array:
+        """Run `tokens` (1, S) at the cache's position and advance it. keep_steps (S > 1):
+        also keep every recurrent and ring field's value after each token, so
+        keep(cache, n) can then accept only the first n tokens (checking guesses)."""
         tokens = tokens.astype(mx.int32)
         S = tokens.shape[1]
+        keep_steps = keep_steps and S > 1
+        cache.pending = None
         if cache.position + S > cache.max_len:
             raise ValueError(f"cache full: {cache.position} + {S} tokens > max_len {cache.max_len}")
         if cache.position + S > cache.capacity:
             self.grow(cache, cache.position + S)
-        if (
-            S in self.compiled_lengths
-            and getattr(self.options, "compile_decode", True)
-            and self.compiles(cache.position, S, cache.capacity)
-        ):
-            logits = self._decode_step(tokens, cache)
-        else:
-            logits = self(tokens, cache.states, cache.position)
+        rowwise = getattr(self.options, "exact_short_calls", False) and 1 < S <= max(self.compiled_lengths)
+        mark, row_mark = _KEEPING.set(keep_steps), _ROWWISE.set(rowwise)
+        try:
+            if (
+                S in self.compiled_lengths
+                and getattr(self.options, "compile_decode", True)
+                and self.compiles(cache.position, S, cache.capacity)
+            ):
+                logits, steps = self._decode_step(tokens, cache, keep_steps)
+            else:
+                logits = self(tokens, cache.states, cache.position)
+                steps = _collect_steps(cache.states) if keep_steps else None
+        finally:
+            _KEEPING.reset(mark)
+            _ROWWISE.reset(row_mark)
+        if keep_steps:
+            cache.pending = (cache.position, S, steps)
         cache.position += S
         # Make the logits depend on the whole new state, so whatever evaluates the
         # logits also computes the state. Left lazy, state the logits don't read
         # would keep each step's version of its buffers queued until something
         # finally read it.
-        return mx.depends(logits, cache.arrays())
+        return mx.depends(logits, cache.arrays() + (steps or []))
+
+    def keep(self, cache: Cache, n: int) -> None:
+        """After forward(..., keep_steps=True) of S tokens: keep only the first n of
+        them. Recurrent and ring fields take their value after token n; the position
+        moves back (positional rows past it are rewritten by later calls)."""
+        if cache.pending is None:
+            raise ValueError("keep() needs a forward(..., keep_steps=True) just before it")
+        start, S, steps = cache.pending
+        cache.pending = None
+        if not 1 <= n <= S:
+            raise ValueError(f"can keep 1 to {S} tokens, not {n}")
+        if n == S:
+            return
+        cache.set_kept_arrays([s[n - 1] for s in steps])
+        cache.position = start + n
+        cache.restores.append(cache.position)
 
     def snapshot(self, cache: Cache) -> Snapshot:
         return Snapshot(cache.position, tuple(cache.kept_arrays()), len(cache.restores))
@@ -293,14 +382,14 @@ class Runtime:
         """Drop compiled one-token steps, e.g. after swapping a part's code."""
         self.__dict__.pop("_compiled_steps", None)
 
-    def _decode_step(self, tokens: mx.array, cache: Cache) -> mx.array:
+    def _decode_step(self, tokens: mx.array, cache: Cache, keep_steps: bool = False):
         """A few tokens through a compiled step. The position is an input array, so
         one compiled function serves every position with the same variant and length;
         the state arrays go in and come out, written in place."""
         capacity, S = cache.capacity, tokens.shape[1]
         variant = self.decode_variant(cache.position + S - 1, capacity)
         steps = self.__dict__.setdefault("_compiled_steps", {})
-        key = (capacity, variant, S)
+        key = (capacity, variant, S) if not keep_steps else (capacity, variant, S, "steps")
         if key not in steps:
             template = _empty_like(cache.states)
 
@@ -308,10 +397,12 @@ class Runtime:
                 states = _empty_like(template)
                 set_state_arrays(states, arrays)
                 logits = self(tokens, states, pos, variant)
-                return (logits, *state_arrays(states))
+                kept = _collect_steps(states) if keep_steps else []
+                return (logits, *state_arrays(states), *kept)
 
             steps[key] = mx.compile(step)
         pos = mx.array([cache.position], dtype=mx.int32)
-        logits, *arrays = steps[key](tokens, pos, *cache.arrays())
-        cache.set_arrays(arrays)
-        return logits
+        n = len(cache._all)
+        logits, *out = steps[key](tokens, pos, *cache.arrays())
+        cache.set_arrays(out[:n])
+        return logits, (out[n:] if keep_steps else None)

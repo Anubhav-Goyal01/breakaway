@@ -13,6 +13,7 @@ with no renaming. Layer by layer:
 """
 
 import math
+from functools import partial
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -20,9 +21,9 @@ import mlx.nn as nn
 
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
-from breakaway.kernels.delta_rule import delta_rule_kernel
+from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels.indexed_attention import indexed_attention
-from breakaway.runtime import Runtime
+from breakaway.runtime import Runtime, keeping_steps, one_row_at_a_time, record_steps, window_steps
 
 from . import ngram
 from .cache import DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState
@@ -42,6 +43,11 @@ class Qwen4Options:
     compile_decode: bool = True
     # Positions per compiled variant of the decode step above the indexer budget.
     decode_band: int = 8192
+    # Calls of 2 to 16 tokens (checking guesses) give each token exactly what a
+    # one-token call gives (breakaway.runtime.one_row_at_a_time): guesses checked
+    # with them accept exactly the plain greedy output. Slower: several weights are
+    # read once per row.
+    exact_short_calls: bool = False
 
 
 class GatedDeltaNet(nn.Module):
@@ -84,6 +90,8 @@ class GatedDeltaNet(nn.Module):
             past = mx.zeros((B, self.kernel - 1, self.conv_dim), dtype=x.dtype)
         conv_in = mx.concatenate([past, mixed], axis=1)
         state.conv = mx.contiguous(conv_in[:, -(self.kernel - 1):])
+        if keeping_steps():
+            record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
         conv_out = nn.silu(mx.conv1d(conv_in, self.conv1d.weight, groups=self.conv_dim))
 
         q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
@@ -100,15 +108,22 @@ class GatedDeltaNet(nn.Module):
         beta = mx.sigmoid(b)  # how much of each new value to write, per head
         decay = mx.exp(-mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(a + self.dt_bias))
 
-        rule = delta_rule_kernel if self.use_kernels else delta_rule
-        out, state.state = rule(q, k, v, decay, beta, state.state)
+        if keeping_steps():
+            # Per row, the same arithmetic as one-token steps; also the state after each token.
+            rule = delta_rule_steps_kernel if self.use_kernels else partial(delta_rule, steps=True)
+            out, state.state, steps = rule(q, k, v, decay, beta, state.state)
+            record_steps(state, "state", steps)
+        else:
+            rule = partial(delta_rule_kernel, packed=not one_row_at_a_time()) if self.use_kernels else delta_rule
+            out, state.state = rule(q, k, v, decay, beta, state.state)
         out = mx.fast.rms_norm(out, self.norm.weight, self.norm.eps)
         out = (out * self.gate_act(z.astype(mx.float32))).astype(x.dtype)
         return self.out_proj(out.reshape(B, S, -1))
 
 
-def delta_rule(q, k, v, decay, beta, state):
-    """Gated delta rule, one token at a time.
+def delta_rule(q, k, v, decay, beta, state, steps: bool = False):
+    """Gated delta rule, one token at a time. steps: also return the state after
+    each token but the last, (T - 1, B, n_v, dv, dk).
 
     Per value head, the state S is a (dv, dk) matrix. For each token:
         S = decay * S                       forget a little
@@ -123,7 +138,7 @@ def delta_rule(q, k, v, decay, beta, state):
     if n_v > n_k:
         q = mx.repeat(q, n_v // n_k, axis=-2)
         k = mx.repeat(k, n_v // n_k, axis=-2)
-    ys = []
+    ys, kept = [], []
     for t in range(T):
         state = state * decay[:, t, :, None, None]
         kt = k[:, t, :, None, :]
@@ -135,6 +150,10 @@ def delta_rule(q, k, v, decay, beta, state):
             # (2,304 tokens: 5.2 GB). Evaluating in pieces changes no value. Never
             # reached inside a compiled step (at most 16 tokens).
             mx.eval(state, ys)
+        if steps and t + 1 < T:
+            kept.append(state)
+    if steps:
+        return mx.stack(ys, axis=1), state, mx.stack(kept)
     return mx.stack(ys, axis=1), state
 
 
@@ -201,7 +220,7 @@ class Indexer(nn.Module):
         # A query at position p sees only blocks that are complete at p.
         n_complete = mx.broadcast_to((offset + 1 + mx.arange(S)) // r, (B, S))
         all_visible = offset + 1 >= n_blocks * r
-        scores = q @ block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+        scores = _rowwise_matmul(q, block_keys[:, None].astype(mx.float32).swapaxes(-1, -2), axis=2)
         scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.dim)  # (B, S, n_blocks)
         cols = mx.arange(n_blocks)
         if not all_visible:
@@ -249,11 +268,32 @@ class Indexer(nn.Module):
         block_keys = st.block_keys[:, r - 1 : nb * r : r]
         q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
         n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
-        scores = q @ block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+        scores = _rowwise_matmul(q, block_keys[:, None].astype(mx.float32).swapaxes(-1, -2), axis=2)
         scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.dim)  # (B, S, nb)
         cols = mx.arange(nb)
         scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
-        return self._select(scores, cols, n_complete, at[:, None], st.max_len - 1)
+        if S == 1 or not one_row_at_a_time():
+            return self._select(scores, cols, n_complete, at[:, None], st.max_len - 1)
+        # Top-k over several rows can list the same picks in another order, and
+        # attention then sums them in that order: select per row.
+        picks = [
+            self._select(scores[:, i : i + 1], cols, n_complete[:, i : i + 1], at[i : i + 1, None], st.max_len - 1)
+            for i in range(S)
+        ]
+        return mx.concatenate([t for t, _ in picks], axis=1), mx.concatenate([v for _, v in picks], axis=1)
+
+
+def _rowwise_matmul(a: mx.array, b: mx.array, axis: int) -> mx.array:
+    """a @ b; per row of `axis` in a short call that must match one-token calls
+    (a float32 product's rounding depends on the row count)."""
+    if not one_row_at_a_time() or a.shape[axis] == 1:
+        return a @ b
+    idx = [slice(None)] * a.ndim
+    rows = []
+    for i in range(a.shape[axis]):
+        idx[axis] = slice(i, i + 1)
+        rows.append(a[tuple(idx)] @ b)
+    return mx.concatenate(rows, axis=axis)
 
 
 def _write(buf: mx.array, x: mx.array, start: int, axis: int) -> mx.array:
@@ -452,7 +492,7 @@ class MoE(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         # Router in float32: score all experts, keep the top k, softmax over those k only.
-        logits = x.astype(mx.float32) @ self._router_weight()
+        logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
         idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
         weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
 
@@ -492,6 +532,8 @@ class NGramEmbedding(nn.Module):
         past = st.history if st.history is not None else mx.full((B, self.n - 1), self.eos, ids.dtype)
         history = mx.concatenate([past, ids], axis=1)
         st.history = mx.contiguous(history[:, -(self.n - 1):])
+        if keeping_steps():
+            record_steps(st, "history", window_steps(history, self.n - 1))
         h = history.astype(mx.int64)
 
         # tokens[s][t] = token s places back, or EOS if an EOS lies strictly between.
@@ -553,6 +595,8 @@ class PLE(nn.Module):
         past = st.conv if st.conv is not None else mx.zeros((x.shape[0], self.conv_state_len, x.shape[-1]), x.dtype)
         full = mx.concatenate([past, x], axis=1)
         st.conv = mx.contiguous(full[:, -self.conv_state_len:])
+        if keeping_steps():
+            record_steps(st, "conv", window_steps(full, self.conv_state_len))
         conv = nn.silu(mx.conv1d(full, self.conv1d.weight, dilation=self.dilation, groups=x.shape[-1]))
         return gated + conv
 
@@ -692,7 +736,7 @@ class Qwen4(Runtime, nn.Module):
         """Several tokens within the indexer budget stay on the prompt path: the
         compiled form attends over a fixed, masked row count, and with 8 tokens its
         rounding measured 1.32x the prompt path's against float32 (bar 1.25x)."""
-        return S == 1 or position + S > self.config.indexer_budget
+        return S == 1 or position + S > self.config.indexer_budget or self.options.exact_short_calls
 
     def decode_variant(self, position: int, capacity: int) -> int:
         """How many key blocks the indexer scores in the one-token step at `position`.

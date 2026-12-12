@@ -124,3 +124,28 @@ def test_indexed_attention_is_the_references(variant, L, N, topk):
     b = ref_kernels.indexed_attention(q, k, v, idx, 0.0625, variant=variant)
     assert a is not None and b is not None
     assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("T", [2, 3, 4, 16])
+def test_steps_kernel_equals_chained_one_token_calls(T):
+    """The stepped kernel's output, final state and state after each token equal
+    T one-token calls of the same kernel chained, bit for bit."""
+    from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
+
+    mx.random.seed(T)
+    q = (mx.random.normal((1, T, 16, 128)) * 0.1).astype(mx.bfloat16)
+    k = (mx.random.normal((1, T, 16, 128)) / 128).astype(mx.bfloat16)
+    v = mx.random.normal((1, T, 32, 128)).astype(mx.bfloat16)
+    g = mx.random.uniform(0.9, 1.0, (1, T, 32))
+    b = mx.random.uniform(0, 1, (1, T, 32)).astype(mx.bfloat16)
+    s0 = mx.random.normal((1, 32, 128, 128)) * 0.1
+    y, final, steps = delta_rule_steps_kernel(q, k, v, g, b, s0)
+    s, ys, states = s0, [], []
+    for t in range(T):
+        yt, s = delta_rule_kernel(q[:, t : t + 1], k[:, t : t + 1], v[:, t : t + 1], g[:, t : t + 1], b[:, t : t + 1], s)
+        ys.append(yt)
+        states.append(s)
+    assert mx.array_equal(y, mx.concatenate(ys, axis=1)).item()
+    assert mx.array_equal(final, states[-1]).item()
+    for t in range(T - 1):
+        assert mx.array_equal(steps[t], states[t]).item(), t

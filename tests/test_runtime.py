@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from breakaway.runtime import Runtime, positional, recurrent, ring
+from breakaway.runtime import Runtime, keeping_steps, positional, record_steps, recurrent, ring, window_steps
 
 
 @dataclass
@@ -45,6 +45,8 @@ class Toy(Runtime, nn.Module):
         S, T = x.shape[1], st.rows.shape[1]
         start = pos if isinstance(pos, mx.array) else mx.array([pos], dtype=mx.int32)
         st.rows = mx.slice_update(st.rows, x, start, axes=(1,))
+        if keeping_steps():  # the running sum after each token but the last
+            record_steps(st, "total", (st.total[:, None] + mx.cumsum(x, axis=1))[:, : S - 1].swapaxes(0, 1))
         st.total = st.total + x.sum(axis=1)
         last = start + S - 1
         seen = (mx.arange(T) <= last)[None, :, None]
@@ -256,3 +258,54 @@ def test_ring_buffer_marked_positional_restores_wrong():
     slots that still hold in-window tokens."""
     plain, replayed = _guess_then_replay(RingToy(MismarkedRingState))
     assert not all(mx.array_equal(x, y).item() for x, y in zip(plain, replayed))
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_keep_first_tokens_of_a_call(compiled, n):
+    """forward(..., keep_steps=True) of 3 tokens, then keep(n): the cache is where
+    a call of only the first n tokens leaves it, and decoding goes on from there."""
+    model = Toy(options=ToyOptions(compile_decode=compiled))
+    ref = model.make_cache(32)
+    model.forward(TOKENS[:, :4], ref)
+    cache = model.make_cache(32)
+    model.forward(TOKENS[:, :4], cache)
+    model.forward(TOKENS[:, 4:7], cache, keep_steps=True)
+    model.keep(cache, n)
+    model.forward(TOKENS[:, 4 : 4 + n], ref)
+    assert cache.position == ref.position == 4 + n
+    assert mx.allclose(cache.states[0].total, ref.states[0].total, atol=1e-5).item()
+    a = model.forward(TOKENS[:, 9:10], cache)
+    b = model.forward(TOKENS[:, 9:10], ref)
+    assert mx.allclose(a, b, atol=1e-5).item()
+
+
+def test_keep_needs_a_kept_call_and_a_valid_count():
+    model = Toy()
+    cache = model.make_cache(32)
+    model.forward(TOKENS[:, :3], cache)
+    with pytest.raises(ValueError, match="keep_steps=True"):
+        model.keep(cache, 1)
+    model.forward(TOKENS[:, 3:5], cache, keep_steps=True)
+    with pytest.raises(ValueError, match="1 to 2"):
+        model.keep(cache, 3)
+
+
+def test_a_field_without_recorded_steps_is_an_error():
+    class Silent(Toy):
+        def __call__(self, tokens, states, pos, variant=None):
+            states[0].__dict__.pop("_steps", None)
+            with_steps = Toy.__call__(self, tokens, states, pos, variant)
+            states[0].__dict__.pop("_steps", None)
+            return with_steps
+
+    model = Silent(options=ToyOptions(compile_decode=False))
+    cache = model.make_cache(32)
+    with pytest.raises(NotImplementedError, match="ToyState.total"):
+        model.forward(TOKENS[:, :3], cache, keep_steps=True)
+
+
+def test_window_steps_are_the_window_after_each_token():
+    full = mx.arange(2 + 4)[None]  # a window of 2, then 4 new inputs
+    steps = window_steps(full, 2)
+    assert steps.tolist() == [[[1, 2]], [[2, 3]], [[3, 4]]]
