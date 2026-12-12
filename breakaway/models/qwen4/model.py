@@ -23,6 +23,7 @@ from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, stack_in
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels import router, streams
+from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.runtime import (
     Runtime,
@@ -563,7 +564,6 @@ class MoE(nn.Module):
         # Each token visits its k experts: (B, S, 1, 1, d) against k expert matrices.
         xe = mx.expand_dims(x, (-2, -3))
         routed = self.switch_mlp(xe, idx, both).squeeze(-2)  # (B, S, k, d)
-        routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
 
         s = self.shared_expert
         stacked = self.__dict__.get("_shared_in")
@@ -571,11 +571,16 @@ class MoE(nn.Module):
             # gate, up and the shared expert's gate row in one product (stack).
             # Up to _STACKED_ROWS rows, where it is bit for bit the separate products.
             w = s.gate_proj.weight.shape[0]
-            both = mx.quantized_matmul(x, *stacked, transpose=True, group_size=s.gate_proj.group_size, bits=s.gate_proj.bits)
-            g, u, gate = both[..., :w], both[..., w : 2 * w], both[..., 2 * w :]
+            sin = mx.quantized_matmul(x, *stacked, transpose=True, group_size=s.gate_proj.group_size, bits=s.gate_proj.bits)
+            g, u, gate, gate_src, gate_at = sin[..., :w], sin[..., w : 2 * w], sin[..., 2 * w :], sin, 2 * w
         else:
             g, u, gate = s.gate_proj(x), s.up_proj(x), self.shared_expert_gate(x)
+            gate_src, gate_at = gate, 0
         shared = s.down_proj(nn.silu(g) * u)
+        if self.use_kernels and tail_fits(routed, weights, shared):
+            # The same, one launch (kernels.moe_tail); the gate logit read in place.
+            return moe_tail(routed, weights, gate_src, shared, gate_at)
+        routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
         return routed + mx.sigmoid(gate) * shared
 
     def stack(self) -> None:

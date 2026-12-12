@@ -354,3 +354,31 @@ def test_experts_give_the_default_row_ids_once_per_shape():
     dot = Path(tempfile.mkdtemp()) / "g.dot"
     mx.export_to_dot(str(dot), e(x[:1], idx[:1]))
     assert "Arange" not in re.findall(r'label\s*=\s*"([A-Za-z_]+)', dot.read_text())
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 7, 16, 64, 2048])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_moe_tail_is_the_separate_ops(rows, compiled):
+    """Weighted sum of the routed experts plus the gated shared expert, bit for bit
+    as multiply, sum, cast, sigmoid, multiply, add (MoE.__call__), with the gate
+    read in place from a wider product, as stacked models give it."""
+    from breakaway.kernels.moe_tail import moe_tail
+
+    mx.random.seed(60 + rows)
+    routed = (mx.random.normal((1, rows, 8, 2048)) * 2).astype(mx.bfloat16)
+    weights = mx.softmax(mx.random.normal((1, rows, 8)) * 2, axis=-1)
+    wide = (mx.random.normal((1, rows, 1025)) * 3).astype(mx.bfloat16)
+    shared = mx.random.normal((1, rows, 2048)).astype(mx.bfloat16)
+
+    def separate(routed, weights, wide, shared):
+        r = (routed * weights[..., None]).sum(axis=-2).astype(routed.dtype)
+        return r + mx.sigmoid(wide[..., 1024:]) * shared
+
+    def fused(routed, weights, wide, shared):
+        return moe_tail(routed, weights, wide, shared, 1024)
+
+    if compiled:
+        separate, fused = mx.compile(separate), mx.compile(fused)
+    a, b = separate(routed, weights, wide, shared), fused(routed, weights, wide, shared)
+    assert a.dtype == b.dtype and a.shape == b.shape
+    assert mx.array_equal(a, b).item(), (a != b).sum()
