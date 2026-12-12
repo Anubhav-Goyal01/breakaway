@@ -134,3 +134,89 @@ def route(scores: mx.array, k: int, stacked: bool = False):
         output_dtypes=[mx.uint32, scores.dtype] + ([mx.uint32] if stacked else []),
     )
     return tuple(out)
+
+
+# The router's scores for one token, x (d,) against the router weight (E, d) as
+# stored (bfloat16), in float32. The model computes x.astype(float32) @ w32.T with
+# w32 = w.astype(float32) converted once: a cast launch per layer and a float32
+# copy of the weight read every token. This reads the stored weight and converts
+# each value as it goes (exact: every bfloat16 is a float32), in MLX's gemv order
+# for that call (mlx/backend/metal/kernels/gemv.h GEMVKernel and its dispatch in
+# mlx/backend/metal/matmul.cpp, MLX v0.32.5, MIT, Copyright Apple Inc.): four
+# simdgroups per threadgroup, four rows per simdgroup, each lane four columns
+# per 128-wide step, accumulated in float, then shuffle-down sums. Only for one
+# row: at two or more MLX takes a matrix-matrix kernel with another order.
+_LOGITS_SOURCE = """
+    constexpr int TM = 4, TN = 4, SN = 32, BLOCK_N = SN * TN;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    int out_row = int(threadgroup_position_in_grid.x) * (BM * TM) + int(sg) * TM;
+    if (out_row >= E) {
+        return;
+    }
+    out_row = out_row + TM <= E ? out_row : E - TM;
+    const device T* mat = w + size_t(out_row) * D;
+    float result[TM] = {0};
+    float inter[TN];
+    float v_coeff[TN];
+    int bn = int(lane) * TN;
+    for (int i = 0; i < D / BLOCK_N; ++i) {
+        for (int tn = 0; tn < TN; tn++) {
+            v_coeff[tn] = float(x[bn + tn]);
+        }
+        int mat_offset = 0;
+        for (int tm = 0; tm < TM; tm++) {
+            for (int tn = 0; tn < TN; tn++) {
+                inter[tn] = float(mat[mat_offset + bn + tn]);
+            }
+            for (int tn = 0; tn < TN; tn++) {
+                result[tm] += inter[tn] * v_coeff[tn];
+            }
+            mat_offset += D;
+        }
+        bn += BLOCK_N;
+    }
+    for (int tm = 0; tm < TM; tm++) {
+        for (ushort sn = SN / 2; sn >= 1; sn >>= 1) {
+            result[tm] += simd_shuffle_down(result[tm], sn);
+        }
+    }
+    if (lane == 0) {
+        for (int tm = 0; tm < TM; tm++) {
+            logits[out_row + tm] = result[tm];
+        }
+    }
+"""
+
+_logits_kernel = mx.fast.metal_kernel(
+    name="router_logits",
+    input_names=["x", "w"],
+    output_names=["logits"],
+    source=_LOGITS_SOURCE,
+)
+
+_BM = 4  # simdgroups per threadgroup, as MLX dispatches for fewer than 4,096 outputs
+
+
+def logits_fit(x: mx.array, w: mx.array) -> bool:
+    """One token; MLX's dispatch for it as above (no leftover columns, at least
+    four outputs, the narrow-K and long-K variants excluded)."""
+    E, D = w.shape
+    return (
+        x.size == D and D % 128 == 0 and E % 4 == 0 and 64 < D < 16 * E and E < 4096
+        and w.dtype in (mx.bfloat16, mx.float16, mx.float32)
+    )
+
+
+def logits(x: mx.array, w: mx.array) -> mx.array:
+    """x (..., d) holding one token, w (E, d): x.astype(float32) @ w.astype(float32).T,
+    (..., E) float32, bit for bit as MLX's gemv computes it."""
+    E, D = w.shape
+    return _logits_kernel(
+        inputs=[x, w],
+        template=[("T", w.dtype), ("E", E), ("D", D), ("BM", _BM)],
+        grid=(32 * _BM * -(-E // (_BM * 4)), 1, 1),
+        threadgroup=(32 * _BM, 1, 1),
+        output_shapes=[(*x.shape[:-1], E)],
+        output_dtypes=[mx.float32],
+    )[0]

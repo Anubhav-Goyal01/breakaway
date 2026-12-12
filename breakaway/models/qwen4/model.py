@@ -549,7 +549,11 @@ class MoE(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         # Router in float32: score all experts, keep the top k, softmax over those k only.
-        logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
+        if self.use_kernels and router.logits_fit(x, self.gate.weight):
+            # One token: the same scores in one launch, from the stored weight.
+            logits = router.logits(x, self.gate.weight)
+        else:
+            logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
         both = None
         if self.use_kernels and router.fits(logits, self.top_k):
             # The same, one launch (kernels.router); stacked experts also take

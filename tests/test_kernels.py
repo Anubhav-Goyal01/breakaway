@@ -382,3 +382,29 @@ def test_moe_tail_is_the_separate_ops(rows, compiled):
     a, b = separate(routed, weights, wide, shared), fused(routed, weights, wide, shared)
     assert a.dtype == b.dtype and a.shape == b.shape
     assert mx.array_equal(a, b).item(), (a != b).sum()
+
+
+@pytest.mark.parametrize("scale", [0.1, 1.0, 30.0])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_router_logits_are_the_float32_matmul(scale, compiled):
+    """One token's router scores from the stored bfloat16 weight, bit for bit as
+    x.astype(float32) @ w.astype(float32).T (MLX's gemv), at Qwen4's shape."""
+    from breakaway.kernels.router import logits, logits_fit
+
+    mx.random.seed(70)
+    w = (mx.random.normal((256, 2048)) * 0.02).astype(mx.bfloat16)
+    w32 = w.astype(mx.float32).T
+
+    def separate(x):
+        return x.astype(mx.float32) @ w32
+
+    def fused(x):
+        return logits(x, w)
+
+    if compiled:
+        separate, fused = mx.compile(separate), mx.compile(fused)
+    for _ in range(20):
+        x = (mx.random.normal((1, 1, 2048)) * scale).astype(mx.bfloat16)
+        assert logits_fit(x, w)
+        a, b = separate(x), fused(x)
+        assert a.shape == b.shape and mx.array_equal(a, b).item()
