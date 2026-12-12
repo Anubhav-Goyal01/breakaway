@@ -1,8 +1,16 @@
+import sys
+
 import pytest
 from mlx.utils import tree_flatten
 
 from breakaway.load import load
 from breakaway.models.qwen4 import check_layout
+
+
+# These tests make a file's pages cold with drop_cached (msync MS_INVALIDATE). That
+# drops them from the OS cache on macOS; Linux keeps its page cache, so there is no
+# cold table to observe.
+_EVICTS = pytest.mark.skipif(sys.platform != "darwin", reason="msync(MS_INVALIDATE) evicts file pages only on macOS")
 
 
 def test_strict_load(qwen4_path):
@@ -70,6 +78,7 @@ def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
         gc.collect()
 
 
+@_EVICTS
 def test_reading_in_keeps_the_mapped_tables_cached(tmp_path):
     """read_in drops each copied weight's file pages (a second copy nobody reads),
     but not a mapped table's: those pages are what the table's rows are read from.
@@ -108,6 +117,7 @@ def test_reading_in_keeps_the_mapped_tables_cached(tmp_path):
     assert resident("copied") < 0.1
 
 
+@_EVICTS
 def test_read_ahead_brings_evicted_tables_back(tmp_path):
     """After a reboot or an eviction a mapped table is cold; read_ahead reads it
     into the OS cache on a background thread, and skips what memory can't take."""

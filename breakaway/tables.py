@@ -109,7 +109,8 @@ def _drop_cached_pages(mm: np.memmap) -> None:
 
 def drop_cached(entry: dict) -> None:
     """Drop a checkpoint tensor's file pages from the OS cache (after its bytes have
-    been copied into memory, they are a second copy nobody reads)."""
+    been copied into memory, they are a second copy nobody reads). macOS drops them;
+    Linux keeps its page cache and reclaims it under pressure on its own."""
     nbytes = int(np.prod(entry["shape"], dtype=np.int64)) * mx.zeros((), _DTYPES[entry["dtype"]][1]).itemsize
     if nbytes:
         _drop_cached_pages(np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=(nbytes,)))
