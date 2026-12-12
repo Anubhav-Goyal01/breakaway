@@ -43,8 +43,41 @@ def load_pair(model_dir):
     return ref, ours, tokenizer
 
 
+def _evaluated_every(n: int):
+    """The reference's plain delta-rule loop (mlx_lm.layers.recurrent.gated_delta_ops),
+    same ops in the same order, evaluated every n tokens. Left as one lazy graph, a
+    2,304-token prompt holds every step's state at once (6.7 GB above the weights,
+    measured), which next to the 31 GB pair pushed a 48 GB machine into swap.
+    Evaluation points do not change any value; the twin test checks it bit for bit."""
+    from mlx_lm.layers import recurrent
+
+    def gated_delta_ops(q, k, v, g, beta, state=None, mask=None):
+        B, T, Hk, Dk = q.shape
+        Hv, Dv = v.shape[-2:]
+        if state is None:
+            state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
+        if (repeat_factor := Hv // Hk) > 1:
+            q = mx.repeat(q, repeat_factor, -2)
+            k = mx.repeat(k, repeat_factor, -2)
+        ys = []
+        for t in range(T):
+            m = None if mask is None else mask[:, t]
+            y, state = recurrent._gated_delta_step_ops(q[:, t], k[:, t], v[:, t], g[:, t], beta[:, t], state, m)
+            ys.append(y)
+            if (t + 1) % n == 0 and t + 1 < T:
+                mx.eval(state, ys)
+        return mx.stack(ys, axis=1), state
+
+    return gated_delta_ops
+
+
 def set_reference_kernels(ref, on: bool) -> None:
     """Switch the reference's two fast kernels on (its default) or off."""
+    from mlx_lm.layers import recurrent
+
+    if not hasattr(recurrent, "_plain_gated_delta_ops"):
+        recurrent._plain_gated_delta_ops = recurrent.gated_delta_ops
+    recurrent.gated_delta_ops = recurrent._plain_gated_delta_ops if on else _evaluated_every(256)
     for layer in ref.model.layers:
         if hasattr(layer, "linear_attn"):
             # The reference uses its kernel when not training.

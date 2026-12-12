@@ -51,7 +51,7 @@ def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
     import mlx.core as mx
 
     from breakaway.models.qwen4 import is_host_tensor
-    from breakaway.tables import map_tensor, safetensors_index
+    from breakaway.tables import drop_cached, map_tensor, safetensors_index, take_rows
 
     _, ours, _ = pair
     in_memory = dict(tree_flatten(ours.parameters()))
@@ -62,8 +62,9 @@ def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
         mapped = map_tensor(index[name])
         n = mapped.shape[0]
         rows = mx.concatenate([mx.array([0, n - 1]), mx.random.randint(0, n, (4096,), key=mx.random.key(len(name)))])
-        a = mx.take(mapped, rows, axis=0, stream=mx.cpu)
+        a = take_rows(mapped, rows, in_memory[name].dtype)
         b = mx.take(in_memory[name], rows, axis=0, stream=mx.cpu)
         assert mx.array_equal(a, b).item(), name
         del mapped, a, b
+        drop_cached(index[name])  # the rows read in are file cache the kernel would keep over the pair
         gc.collect()

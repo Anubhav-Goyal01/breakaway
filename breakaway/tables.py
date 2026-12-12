@@ -5,13 +5,13 @@ n-gram embeddings: 11.5 GB, of which a token reads 16 rows of ~70 bytes). Loaded
 like other weights they take that much RAM. Mapped instead:
 
 - the array is the checkpoint file itself: a read-only memory map wrapped without a
-  copy (mx.from_dlpack). Wrapping it as a Metal buffer reads most of its pages in
-  (measured: 7.6 of 11.5 GB), so map_tensor drops them again right away
-  (msync(MS_INVALIDATE); safe for a clean read-only mapping). After that only the
-  pages tokens touch are read in, as the file's page cache: not wired, not
-  process memory, and droppable. Left in place, those 7.6 GB of just-read pages
-  were kept by the kernel over other processes' memory: loaded next to another
-  31 GB model, the system swapped 4 GB within seconds.
+  copy (mx.from_dlpack). It is wrapped as raw bytes, (rows, row_bytes) uint8: MLX
+  wraps a pointer without copying only if it is a multiple of the element size,
+  and safetensors offsets often are not (in Qwen4's checkpoint, 25 of the 48 table
+  tensors; wrapped as their own dtype those were silently copied, 7.3 GB). Rows
+  are viewed as the table's dtype after they are gathered (`take_rows`). Only the
+  pages tokens touch are read in, as the file's page cache: not wired, not process
+  memory, and droppable.
 - under moderate pressure the kernel still prefers to keep recently-read pages and
   swap colder memory, so a long run that touches most rows keeps most of the
   table cached until something needs the memory (with another process holding
@@ -60,21 +60,37 @@ def safetensors_index(path: Path) -> dict[str, dict]:
     return index
 
 
-def map_tensor(entry: dict) -> mx.array:
-    """The tensor as an MLX array over a read-only memory map of the file (no copy).
-    Read it only on the CPU stream (mx.take(..., stream=mx.cpu))."""
+def table_dtype(entry: dict) -> mx.Dtype:
+    """The MLX dtype a checkpoint tensor holds."""
     if entry["dtype"] not in _DTYPES:
         raise ValueError(f"cannot map dtype {entry['dtype']}")
-    np_dtype, mx_dtype = _DTYPES[entry["dtype"]]
-    mm = np.memmap(entry["file"], dtype=np_dtype, mode="r", offset=entry["offset"], shape=entry["shape"])
-    a = mx.from_dlpack(mm)
-    _drop_cached_pages(mm)
-    if a.dtype != mx_dtype:
-        a = a.view(mx_dtype)
-    return a
+    return _DTYPES[entry["dtype"]][1]
+
+
+def map_tensor(entry: dict) -> mx.array:
+    """The tensor's bytes, (*shape[:-1], shape[-1] * itemsize) uint8, over a read-only
+    memory map of the file. No copy at any offset: a uint8 pointer is always aligned.
+    Gather rows with take_rows."""
+    itemsize = mx.zeros((), table_dtype(entry)).itemsize
+    *rows, cols = entry["shape"]
+    mm = np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=(*rows, cols * itemsize))
+    return mx.from_dlpack(mm)
+
+
+def take_rows(table: mx.array, ids: mx.array, dtype: mx.Dtype) -> mx.array:
+    """Rows `ids` of a table, as `dtype`, gathered on the CPU stream. The table is
+    either a mapped byte table (map_tensor) or an ordinary array of `dtype`."""
+    rows = mx.take(table, ids, axis=0, stream=mx.cpu)
+    return rows.view(dtype, stream=mx.cpu) if rows.dtype != dtype else rows
 
 
 _MS_INVALIDATE = 2  # same value on macOS and Linux
+
+
+def mapped_shape(entry: dict) -> tuple:
+    """The shape map_tensor gives a tensor."""
+    *rows, cols = entry["shape"]
+    return (*rows, cols * mx.zeros((), table_dtype(entry)).itemsize)
 
 
 def _drop_cached_pages(mm: np.memmap) -> None:

@@ -50,10 +50,26 @@ def load(
         weights = map_host_tables(path, weights, is_host)
     if hasattr(package, "check_layout"):
         package.check_layout(weights)
-    model.load_weights(list(weights.items()), strict=True)
+    _load_strict(model, weights, {n for n in weights if is_host(n)})
     if not lazy:
         read_in(model, path)
     return model
+
+
+def _load_strict(model, weights: dict[str, mx.array], mapped: set[str]) -> None:
+    """load_weights(strict=True), except that a mapped host table is the parameter's
+    bytes, (..., cols * itemsize) uint8 (breakaway.tables)."""
+    params = dict(tree_flatten(model.parameters()))
+    if extra := weights.keys() - params.keys():
+        raise ValueError(f"{len(extra)} tensors not in the model: {sorted(extra)[:5]}")
+    if missing := params.keys() - weights.keys():
+        raise ValueError(f"{len(missing)} parameters missing: {sorted(missing)[:5]}")
+    for name, p in params.items():
+        w = weights[name]
+        want = (*p.shape[:-1], p.shape[-1] * p.itemsize) if name in mapped else p.shape
+        if w.shape != want or (name in mapped and w.dtype != mx.uint8):
+            raise ValueError(f"{name}: expected shape {want}, got {w.shape} ({w.dtype})")
+    model.load_weights(list(weights.items()), strict=False)
 
 
 def read_in(model, path: Path | None = None, piece_bytes: int = 1 << 30) -> None:

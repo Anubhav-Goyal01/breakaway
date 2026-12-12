@@ -11,12 +11,16 @@ checkpoint on load; they are never materialized.
 import mlx.core as mx
 import mlx.nn as nn
 
+from breakaway.tables import take_rows
+
+_PACKED_DTYPES = {"weight": mx.uint32, "scales": mx.bfloat16, "biases": mx.bfloat16}
+
 
 def _packed(rows_shape: tuple, in_dims: int, group_size: int, bits: int) -> dict:
     return {
-        "weight": mx.zeros((*rows_shape, in_dims * bits // 32), dtype=mx.uint32),
-        "scales": mx.zeros((*rows_shape, in_dims // group_size), dtype=mx.bfloat16),
-        "biases": mx.zeros((*rows_shape, in_dims // group_size), dtype=mx.bfloat16),
+        "weight": mx.zeros((*rows_shape, in_dims * bits // 32), dtype=_PACKED_DTYPES["weight"]),
+        "scales": mx.zeros((*rows_shape, in_dims // group_size), dtype=_PACKED_DTYPES["scales"]),
+        "biases": mx.zeros((*rows_shape, in_dims // group_size), dtype=_PACKED_DTYPES["biases"]),
     }
 
 
@@ -63,7 +67,8 @@ class QEmbedding(nn.Module):
     """Row lookup in a quantized (num_rows, dims) table.
 
     host: the table is a big, rarely-read host table (breakaway.tables): rows are
-    gathered on the CPU stream, so the table can stay a memory map of the file.
+    gathered on the CPU stream, so the table can stay a memory map of the file
+    (held as raw bytes; the gathered rows are viewed back as their dtype).
     """
 
     def __init__(self, num_rows: int, dims: int, group_size: int, bits: int, host: bool = False):
@@ -73,8 +78,10 @@ class QEmbedding(nn.Module):
             setattr(self, name, value)
 
     def __call__(self, ids: mx.array) -> mx.array:
-        s = mx.cpu if self.host else None
-        rows = [mx.take(t, ids, axis=0, stream=s) for t in (self.weight, self.scales, self.biases)]
+        if self.host:
+            rows = [take_rows(getattr(self, n), ids, _PACKED_DTYPES[n]) for n in ("weight", "scales", "biases")]
+        else:
+            rows = [mx.take(getattr(self, n), ids, axis=0) for n in ("weight", "scales", "biases")]
         return mx.dequantize(*rows, group_size=self.group_size, bits=self.bits)
 
 

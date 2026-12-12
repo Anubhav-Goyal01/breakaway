@@ -1,14 +1,17 @@
 """Host tables (breakaway.tables) on a small hand-written safetensors file: the mapped
 arrays must equal what mx.load reads, bit for bit. No checkpoint needed."""
 
+import gc
 import json
+import os
 import struct
+import sys
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
-from breakaway.tables import map_tensor, safetensors_index
+from breakaway.tables import map_tensor, mapped_shape, safetensors_index, table_dtype, take_rows
 
 
 def _write_safetensors(path, tensors):
@@ -52,11 +55,12 @@ def test_mapped_equals_loaded(checkpoint, name):
     entry = safetensors_index(checkpoint)[name]
     loaded = mx.load(str(entry["file"]))[name]
     mapped = map_tensor(entry)
-    assert mapped.dtype == loaded.dtype and mapped.shape == loaded.shape
-    bits = lambda a: a.view(mx.uint16) if a.dtype == mx.bfloat16 else a  # noqa: E731
-    assert mx.array_equal(bits(mapped), bits(loaded)).item()
+    assert mapped.dtype == mx.uint8 and mapped.shape == mapped_shape(entry)
+    assert mx.array_equal(mapped, loaded.view(mx.uint8)).item()
     rows = mx.array([0, 1, 7, mapped.shape[0] - 1, 3, 3])
-    gathered = mx.take(mapped, rows, axis=0, stream=mx.cpu)
+    gathered = take_rows(mapped, rows, table_dtype(entry))
+    assert gathered.dtype == loaded.dtype
+    bits = lambda a: a.view(mx.uint16) if a.dtype == mx.bfloat16 else a  # noqa: E731
     assert mx.array_equal(bits(gathered), bits(mx.take(loaded, rows, axis=0))).item()
 
 
@@ -64,3 +68,41 @@ def test_unsupported_dtype_is_refused(checkpoint):
     entry = dict(safetensors_index(checkpoint)["table.weight"], dtype="F8_E4M3")
     with pytest.raises(ValueError, match="cannot map dtype"):
         map_tensor(entry)
+
+
+def _process_memory() -> int:
+    """Bytes of this process's own (anonymous) memory: what a copy would add and a
+    file mapping does not."""
+    if sys.platform == "darwin":
+        import ctypes
+
+        class RUsage(ctypes.Structure):  # rusage_info_v4: ri_phys_footprint is field 7 after the uuid
+            _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(f"f{i}", ctypes.c_uint64) for i in range(40)]
+
+        r = RUsage()
+        ctypes.CDLL("libc.dylib").proc_pid_rusage(os.getpid(), 4, ctypes.byref(r))
+        return r.f7
+    for line in open("/proc/self/status"):
+        if line.startswith("RssAnon:"):
+            return int(line.split()[1]) * 1024
+    pytest.skip("no way to read process memory here")
+
+
+def test_wrapping_never_copies(tmp_path):
+    """A table at a misaligned offset (most are, in real checkpoints) is wrapped in
+    place: process memory does not grow by its size."""
+    rows, cols = 4096, 4096  # 64 MB of uint32
+    data = np.random.default_rng(1).integers(0, 2**32, (rows, cols), dtype=np.uint32)
+    _write_safetensors(tmp_path / "model.safetensors", {"odd": ("U8", np.zeros(3, np.uint8)), "t": ("U32", data)})
+    entry = safetensors_index(tmp_path)["t"]
+    assert entry["offset"] % 4, "the tensor must be misaligned for its dtype"
+    del data
+    gc.collect()
+    before = _process_memory()
+    mapped = map_tensor(entry)
+    mx.eval(mapped)
+    grown = _process_memory() - before
+    assert grown < 8 * 1024**2, f"wrapping grew process memory by {grown / 1024**2:.0f} MB (table: 64 MB)"
+    first = take_rows(mapped, mx.array([0, rows - 1]), mx.uint32)
+    expected = np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=(rows, cols * 4))
+    assert np.array_equal(np.array(first.view(mx.uint8)), expected[[0, rows - 1]])
