@@ -236,6 +236,8 @@ class Engine:
         self.head_cache = self.head.make_cache(max_len) if self.head else None
         self.empty = _Entry((), self.model.snapshot(self.cache), self._head_snapshot(), None)
         self.entries: list[_Entry] = []
+        inf = [(0, float("inf"))]  # speculation never loses until calibrate()
+        self.plain_points = {"greedy": inf, "sample": inf}
 
     def _head_snapshot(self):
         return self.head.snapshot(self.head_cache) if self.head else None
@@ -275,18 +277,83 @@ class Engine:
             del self.entries[: -self.keep]
         last = x[:, P - 1 :]
         sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
-        if self.head:
+
+        def plain(prompt, n, seed):
             if sampling:
-                stream = sp.speculative_sample_stream(
-                    self.model, self.head, last, sampling, self.cache, self.head_cache, seed=seed, n=n, pending=pending
-                )
-            else:
-                stream = sp.speculative_greedy_stream(self.model, self.head, last, self.cache, self.head_cache, n=n, pending=pending)
-        elif sampling:
-            stream = sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n)
+                return sp.sample_stream(self.model, prompt, sampling, self.cache, seed=seed, n=n)
+            return sp.greedy_stream(self.model, prompt, self.cache, n=n)
+
+        if not self.head:
+            return plain(last, n, seed), hit
+        self.stats = stats = sp.Stats()
+        if sampling:
+            spec = sp.speculative_sample_stream(
+                self.model, self.head, last, sampling, self.cache, self.head_cache, seed=seed, stats=stats, n=n, pending=pending
+            )
         else:
-            stream = sp.greedy_stream(self.model, last, self.cache, n=n)
-        return stream, hit
+            spec = sp.speculative_greedy_stream(self.model, self.head, last, self.cache, self.head_cache, stats=stats, n=n, pending=pending)
+        rest = lambda t, done: plain(mx.array([[t]]), n - done, seed + 1)
+        return sp.with_fallback(spec, rest, self._losing(P, "sample" if sampling else "greedy"), stats), hit
+
+    def _losing(self, P: int, mode: str, window: int = 64, every: int = 16):
+        """losing() for with_fallback: whether the last `window` tokens took longer
+        than plain steps would at this position (plain_ms). The window's own noise
+        (from acceptance) is a few percent; where speculation wins it wins by 10% or
+        more (fallback-ab.log)."""
+        times, count = [], 0
+
+        def losing() -> bool:
+            nonlocal count
+            times.append(time.perf_counter())
+            del times[: -window - 1]
+            count += 1
+            if len(times) <= window or count % every:
+                return False
+            per_token = (times[-1] - times[0]) / window
+            return per_token > self.plain_ms(P + count, mode) / 1e3
+
+        return losing
+
+    def calibrate(self, positions=(64, 2048), steps=24) -> None:
+        """Time plain one-token steps (pipelined, as greedy_stream and sample_stream
+        run them; sampling adds ~1 ms a token) at a few positions, for plain_ms.
+        The ids are arbitrary: a step's cost does not depend on them beyond which
+        experts are read."""
+        from breakaway import speculative as sp
+        from breakaway.engine import prefill
+
+        mx = self.mx
+        self.plain_points = {"greedy": [], "sample": []}
+        ids = mx.arange(1000, 1000 + max(positions))[None] % self.model.vocab_size
+        for p in positions:
+            cache = self.model.make_cache(p + 2 * (steps + 8))
+            prefill(self.model, ids[:, :p], cache)
+            snap = self.model.snapshot(cache)
+            for mode in ("greedy", "sample"):
+                self.model.restore(cache, snap)
+                one = mx.array([[1000]])
+                stream = sp.sample_stream(self.model, one, sp.Sampling(), cache, n=steps + 8) if mode == "sample" else (
+                    sp.greedy_stream(self.model, one, cache, n=steps + 8))
+                for _ in range(8):  # warm up
+                    next(stream)
+                t0 = time.perf_counter()
+                for _ in range(steps):
+                    next(stream)
+                self.plain_points[mode].append((p, (time.perf_counter() - t0) / steps * 1e3))
+                stream.close()
+        mx.clear_cache()
+
+    def plain_ms(self, position: int, mode: str = "greedy") -> float:
+        """A plain step's time at `position`, interpolated between calibrated points;
+        held flat past the last one (beyond the indexer budget, attention reads a
+        fixed number of rows)."""
+        pts = self.plain_points[mode]
+        if position <= pts[0][0]:
+            return pts[0][1]
+        for (p0, m0), (p1, m1) in zip(pts, pts[1:]):
+            if position <= p1:
+                return m0 + (m1 - m0) * (position - p0) / (p1 - p0)
+        return pts[-1][1]
 
 
 def load_engine(args) -> Engine:
@@ -298,7 +365,10 @@ def load_engine(args) -> Engine:
         from breakaway.models.qwen4.mtp import load_mtp
 
         head = load_mtp(model, Path(args.mtp), bits=4)
-    return Engine(model, head, args.max_len, args.snapshots)
+    engine = Engine(model, head, args.max_len, args.snapshots)
+    if head:
+        engine.calibrate()
+    return engine
 
 
 def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:

@@ -222,3 +222,73 @@ def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mt
     assert got == plain[:k]
     assert cache.position == prompt.shape[1] + k - 1
     assert list(greedy_stream(exact, mx.array([[got[-1]]]), cache, n=8)) == plain[k : k + 8]
+
+
+def _story_ids(qwen4_path):
+    from breakaway.chat import ChatFormat
+
+    chat = ChatFormat(qwen4_path)
+    return chat.encode([{"role": "user", "content": "Write a long story about a lighthouse keeper and a storm."}], enable_thinking=False)
+
+
+def test_server_falls_back_to_plain_decoding_where_guesses_miss(exact, mtp_head, qwen4_path):
+    """On a story prompt the head's guesses are accepted about half the time and
+    speculation is slower than plain steps: the server's stream switches to plain
+    greedy and still gives plain greedy's tokens (fed with the same call boundaries)."""
+    from breakaway.engine import prefill
+    from breakaway.server import Engine
+    from breakaway.speculative import greedy_stream
+
+    ids = _story_ids(qwen4_path)
+    engine = Engine(exact, mtp_head, max_len=4096)
+    engine.calibrate()
+    stream, _ = engine.start(ids, 200, 0.0, 0, 1.0, 0)
+    got = list(stream)
+    assert engine.stats.fell_back_at is not None
+    cache = exact.make_cache(4096)
+    prefill(exact, mx.array(ids[:-1])[None], cache)
+    assert got == list(greedy_stream(exact, mx.array(ids[-1:])[None], cache, n=200))
+
+
+def test_server_path_keeps_the_head_aligned(exact, mtp_head):
+    """The server feeds a prompt in pieces (all but the last token, then the last;
+    after a prefix hit, the rest) and restores snapshots taken before earlier
+    replies were decoded. It gives the tokens, rounds and acceptances of the stream
+    functions fed the same pieces directly, so the head's pending row survives the
+    pieces and the restores (a misaligned row would only lower acceptance)."""
+    from breakaway.server import Engine
+    from breakaway.speculative import Stats, feed, speculative_greedy_stream
+
+    ids = json.loads((DATA / "eval_ids.json").read_text())[:40]
+    x = mx.array(ids)[None]
+    for first in (None, ids[:24]):
+        cache, head_cache, pending = exact.make_cache(4096), mtp_head.make_cache(4096), None
+        for a, b in ([(0, 23), (23, 39)] if first else [(0, 39)]):
+            _, pending = feed(exact, mtp_head, x[:, a:b], cache, head_cache, pending)
+        want = Stats()
+        tokens = list(speculative_greedy_stream(exact, mtp_head, x[:, 39:], cache, head_cache, stats=want, n=48, pending=pending))
+        engine = Engine(exact, mtp_head, max_len=4096)
+        if first:
+            s, _ = engine.start(first, 32, 0.0, 0, 1.0, 0)
+            list(s)
+        s, hit = engine.start(ids, 48, 0.0, 0, 1.0, 0)
+        assert hit == (23 if first else 0)
+        assert list(s) == tokens
+        assert (engine.stats.rounds, engine.stats.accepted) == (want.rounds, want.accepted) and want.accepted > 0
+
+
+@pytest.mark.parametrize("position", [0, 2116])
+def test_short_calls_are_row_by_row(exact, ids, position):
+    """With exact_short_calls, a call of 2 to 4 tokens gives each row's logits bit
+    for bit as one-token calls do (a guess check is 2 tokens; a depth-2 check 3)."""
+    cache = exact.make_cache(4096)
+    if position:
+        mx.eval(prefill(exact, mx.array(ids[:position])[None], cache))
+    snap = exact.snapshot(cache)
+    for S in (2, 3, 4):
+        x = mx.array(ids[position : position + S])[None]
+        exact.restore(cache, snap)
+        together = exact.forward(x, cache)
+        exact.restore(cache, snap)
+        apart = mx.concatenate([exact.forward(x[:, i : i + 1], cache) for i in range(S)], axis=1)
+        assert mx.array_equal(together, apart).item(), S

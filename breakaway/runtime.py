@@ -78,7 +78,8 @@ _KEEPING = contextvars.ContextVar("keeping_steps", default=False)
 
 
 # Set while a short call (2 to max(compiled_lengths) tokens) must compute each row as
-# a one-token call would, bit for bit (options.exact_short_calls).
+# a one-token call would, bit for bit (options.exact_short_calls). Exact for 2 to 4
+# tokens; longer calls still differ in places (Qwen4Options.exact_short_calls).
 _ROWWISE = contextvars.ContextVar("one_row_at_a_time", default=False)
 
 

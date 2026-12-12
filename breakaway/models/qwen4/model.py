@@ -54,10 +54,12 @@ class Qwen4Options:
     compile_decode: bool = True
     # Positions per compiled variant of the decode step above the indexer budget.
     decode_band: int = 8192
-    # Calls of 2 to 16 tokens (checking guesses) give each token exactly what a
+    # Calls of 2 to 4 tokens (checking guesses) give each token exactly what a
     # one-token call gives (breakaway.runtime.one_row_at_a_time): guesses checked
     # with them accept exactly the plain greedy output. Slower: several weights are
-    # read once per row.
+    # read once per row. Measured (test_short_calls_are_row_by_row): longer calls
+    # are not exact at every position (5-7 and 9-15 differ; 8 and 16 only past the
+    # indexer budget).
     exact_short_calls: bool = False
     # With use_kernels, projections that read the same input are stacked after
     # loading (MoE.stack): one launch instead of two or three, the same bits.

@@ -121,6 +121,7 @@ class Stats:
     rounds: int = 0
     accepted: int = 0  # rounds whose guess matched
     tokens: list = field(default_factory=list)
+    fell_back_at: int | None = None  # with_fallback: the round after which decoding went plain
 
     @property
     def acceptance(self) -> float:
@@ -394,3 +395,29 @@ def speculative_sample(
     stats = Stats()
     stats.tokens = list(speculative_sample_stream(model, head, prompt, sampling, cache, head_cache, chunk, seed, stats, n))
     return stats.tokens, stats
+
+
+def with_fallback(spec, plain, losing, stats: "Stats | None" = None):
+    """Yield from the speculative stream `spec` until losing() says it is slower than
+    plain decoding would be (asked after every token), then close it and continue
+    with plain(last_token, tokens_yielded) for the rest. Closing leaves the cache
+    holding every token yielded but the last, so plain(last, k) feeds that one and
+    goes on as if it had decoded from there (test_short_calls checks the
+    continuation). The switch is one way; `stats.fell_back_at` records the round.
+
+    Whether speculation pays depends on the text (acceptance on a story prompt 0.55,
+    on the eval text 0.89) and on the context (a round costs 1.81 plain steps at 36
+    tokens, 1.63 at 2,116, sampling), so it is only known while decoding."""
+    last, emitted = None, 0
+    try:
+        for t in spec:
+            yield t
+            last, emitted = t, emitted + 1
+            if losing():
+                spec.close()
+                if stats is not None:
+                    stats.fell_back_at = stats.rounds
+                yield from plain(last, emitted)
+                return
+    finally:
+        spec.close()
