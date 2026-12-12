@@ -4,7 +4,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from breakaway.speculative import Sampling, accept_or_resample, probabilities
+from breakaway.speculative import Sampling, accept_or_resample, accept_or_resample_candidates, probabilities
 
 
 def test_accepted_or_resampled_token_is_distributed_as_p():
@@ -37,3 +37,49 @@ def test_probabilities_keep_top_k_then_top_p(top_k, top_p, expect):
     p = probabilities(logits, Sampling(temperature=1.0, top_k=top_k, top_p=top_p))
     assert int((np.array(p) > 0).sum()) == expect
     assert abs(float(p.sum()) - 1) < 1e-6
+
+
+def test_probabilities_match_a_full_sort_with_ties():
+    """The pooled top-k equals masking the whole vocabulary at the k-th value,
+    ties included (bf16 logits tie often)."""
+    def full_sort(logits, s):
+        x = logits.astype(mx.float32) / s.temperature
+        x = mx.where(x < mx.sort(x, axis=-1)[..., -s.top_k][..., None], -mx.inf, x)
+        p = mx.softmax(x, axis=-1)
+        order = mx.argsort(-p, axis=-1)
+        sp = mx.take_along_axis(p, order, axis=-1)
+        keep = mx.put_along_axis(mx.zeros(p.shape, dtype=mx.bool_), order, mx.cumsum(sp, axis=-1) - sp < s.top_p, axis=-1)
+        p = mx.where(keep, p, 0)
+        return p / p.sum(axis=-1, keepdims=True)
+
+    mx.random.seed(0)
+    ties = 0
+    for top_p in (1.0, 0.95, 0.5):
+        s = Sampling(temperature=1.0, top_k=20, top_p=top_p)
+        x = (mx.random.normal((8, 2, 4096)) * 4).astype(mx.bfloat16)  # coarse values: ties at the 20th
+        kth = mx.sort(x.astype(mx.float32), axis=-1)[..., -20:-19]
+        ties += int(((x.astype(mx.float32) >= kth).sum(axis=-1) > 20).sum().item())
+        assert mx.allclose(probabilities(x, s), full_sort(x, s), atol=1e-6)
+    assert ties > 0  # the case this test is for happened
+
+
+def test_accept_or_resample_on_candidates_is_distributed_as_p():
+    """The candidate form: p and q on different, partly overlapping token sets, in
+    no particular order. Emitted tokens still follow p; acceptance is sum(min(p, q))."""
+    V, N = 12, 200_000
+    rng = np.random.default_rng(1)
+    p_ids, q_ids = np.array([7, 2, 9, 4, 11, 0]), np.array([4, 3, 7, 10, 2, 5, 8])  # overlap: 7, 2, 4
+    p = rng.dirichlet(np.ones(len(p_ids))).astype(np.float32)
+    q = rng.dirichlet(np.ones(len(q_ids)) * 0.5).astype(np.float32)
+    bc = lambda a: mx.broadcast_to(mx.array(a), (N, len(a)))  # noqa: E731
+    P_ids, P, Q_ids, Q = bc(p_ids), bc(p), bc(q_ids), bc(q)
+    d = mx.take_along_axis(Q_ids, mx.random.categorical(mx.log(Q), key=mx.random.key(1))[:, None], axis=-1)[:, 0]
+    accepted, replacement = accept_or_resample_candidates(P_ids, P, Q_ids, Q, d, mx.random.key(2))
+    emitted = np.array(mx.where(accepted, d, replacement))
+    dense_p = np.zeros(V, np.float32)
+    dense_p[p_ids] = p
+    dense_q = np.zeros(V, np.float32)
+    dense_q[q_ids] = q
+    freq = np.bincount(emitted, minlength=V) / N
+    assert np.abs(freq - dense_p).max() < 4 * np.sqrt(dense_p.max() / N) + 1e-3, (freq, dense_p)
+    assert abs(float(np.array(accepted).mean()) - np.minimum(dense_p, dense_q).sum()) < 0.01
