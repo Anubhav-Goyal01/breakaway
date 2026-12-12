@@ -469,8 +469,11 @@ class SharedExpert(nn.Module):
         self.down_proj = QLinear(width, c.hidden_size, *q)
 
 
-# Calls of up to this many tokens use the stacked projections (MoE.stack).
-_STACKED_ROWS = 16
+# Calls of up to this many tokens use the stacked shared-expert product
+# (MoE.stack). Measured at Qwen4's shapes (2,048 in; 512, 512 and 1 out): stacked
+# equals separate bit for bit at 1 to 3 rows; from 4 to 16 (and 32 on) MLX's
+# kernel choice for the 1,025-wide product gives other last bits.
+_STACKED_ROWS = 3
 
 
 class Experts(nn.Module):
@@ -566,8 +569,7 @@ class MoE(nn.Module):
         stacked = self.__dict__.get("_shared_in")
         if stacked is not None and x.shape[1] <= _STACKED_ROWS and not one_row_at_a_time():
             # gate, up and the shared expert's gate row in one product (stack).
-            # Short calls only: on many rows MLX takes its matrix-matrix kernel,
-            # whose result for the stacked shape differs in the last bits.
+            # Up to _STACKED_ROWS rows, where it is bit for bit the separate products.
             w = s.gate_proj.weight.shape[0]
             both = mx.quantized_matmul(x, *stacked, transpose=True, group_size=s.gate_proj.group_size, bits=s.gate_proj.bits)
             g, u, gate = both[..., :w], both[..., w : 2 * w], both[..., 2 * w :]
@@ -827,6 +829,9 @@ class Qwen4(Runtime, nn.Module):
         if self.options.use_kernels and self.options.stack_projections:
             for layer in self.model.layers:
                 layer.mlp.stack()
+                # The originals are free now; MLX would keep them in its buffer
+                # cache (measured: 6.8 GB held after loading).
+                mx.clear_cache()
 
     def new_states(self, capacity: int) -> list[LayerState]:
         layers = []

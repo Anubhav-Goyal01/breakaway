@@ -295,11 +295,11 @@ def test_stacked_projections_are_the_separate_ones():
     """stack_in_place: the parameters keep their values as views of one buffer,
     and the stacked products (Experts' gate and up in one gather, the shared
     expert's gate, up and gate row in one product) match the separate ones bit
-    for bit, at one and two rows."""
+    for bit, at Qwen4's shapes and every row count each is used for."""
     from breakaway.nn import QExperts, QLinear, _row_ids, stack_in_place
 
     mx.random.seed(5)
-    E, d, w = 16, 256, 64
+    E, d, w = 256, 2048, 512  # Qwen4's shapes: MLX's kernel choice depends on them
 
     def fill(m):
         wq, sc, bi = mx.quantize((mx.random.normal((*m.weight.shape[:-1], d)) * 0.05).astype(mx.bfloat16), group_size=64, bits=4)
@@ -312,7 +312,9 @@ def test_stacked_projections_are_the_separate_ones():
     gu, sin = stack_in_place([gate, up]), stack_in_place([sg, su, sgate])
     for m, a in zip((gate, up, sg, su, sgate), before):
         assert mx.array_equal(m.weight, a).item()
-    for S in (1, 2):
+    from breakaway.models.qwen4.model import _STACKED_ROWS
+
+    for S in range(1, 8):  # unsorted gathers: up to 7 tokens of 8 picks (Experts.SORT_FROM)
         x = mx.random.normal((1, S, d)).astype(mx.bfloat16)
         idx = mx.random.randint(0, E, (1, S, 4)).astype(mx.uint32)
         xe = mx.expand_dims(x, (-2, -3))
@@ -320,6 +322,8 @@ def test_stacked_projections_are_the_separate_ones():
                              transpose=True, group_size=64, bits=4)
         assert mx.array_equal(both[..., :4, :, :], gate(xe, idx)).item()
         assert mx.array_equal(both[..., 4:, :, :], up(xe, idx)).item()
+        if S > _STACKED_ROWS:
+            continue
         out = mx.quantized_matmul(x, *sin, transpose=True, group_size=64, bits=4)
         assert mx.array_equal(out[..., :w], sg(x)).item() and mx.array_equal(out[..., w : 2 * w], su(x)).item()
         assert mx.array_equal(out[..., 2 * w :], sgate(x)).item()
