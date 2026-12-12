@@ -8,7 +8,15 @@
     "largest_margin_flipped": 1.625,
     "next_largest_margin_flipped": 0.5
   },
-  "allowed_margin": 3.25,
-  "why": "2x the largest margin that flipped. The 2x is borrowed from the main bar, where it was calibrated against planted bugs; here it is not calibrated. 3.25 logits is about 26:1 odds at temperature 1, so this bounds the drift, it does not mean only exact ties may flip.",
-  "measured_on": "2026-12-12, commit d842b98, mlx 0.32.5 (log: verify_margin_steps.log; the first measurement, without keep_steps, gave 0.75 and was the wrong path)"
+  "floor": {
+    "about": "The reference against itself, its kernels on vs off, one-token calls, teacher-forced on the same 2,600 positions; each cache fed its prompt with its own setting in 2,048-token chunks. Margin: the kernels-on call's top-1 minus top-2 logit.",
+    "positions": 2600,
+    "max_abs_logit_diff_median": 0.9375,
+    "max_abs_logit_diff_p99": 3.4453125,
+    "argmax_flips": 42,
+    "largest_margin_flipped": 0.5625
+  },
+  "allowed_margin": 1.125,
+  "why": "2x the largest margin that flipped in the floor (0.5625), the multiple the other bars use. Our own measurement has one flip above it (1.625, position 33,448: near-tied block scores picked in another order by a two-row call); exact_short_calls removes it. Plain greedy's margin where speculative greedy first departs is what the test checks.",
+  "measured_on": "ours: 2026-12-12, commit d842b98 (verify_margin_steps.log); floor: 2026-12-12, commit 908f348, mlx 0.32.5, mlx-lm 7b35ab5 (margin-floor.log)"
 }
