@@ -56,6 +56,7 @@ def load(
     package = package_for(path)
     model = package.build(package.Config.from_file(path / "config.json"), options)
     is_host = getattr(package, "is_host_tensor", lambda name: False) if map_host else (lambda name: False)
+    shared = weights is not None
     if weights is None:
         weights = read_weights(path, is_host)
     else:
@@ -68,7 +69,13 @@ def load(
         index = safetensors_index(path)
         read_ahead([index[n] for n in host], lambda nbytes: available_memory() - MEMORY_RESERVE > nbytes)
     if not lazy:
-        read_in(model, path, mapped={n for n in weights if is_host(n)})
+        mapped = {n for n in weights if is_host(n)}
+        del weights  # the model holds them now; stacking must free each original
+        read_in(model, path, mapped=mapped)
+        # Stacking copies the stacked weights into new buffers: only for weights
+        # this call read itself (shared ones would be held twice).
+        if not shared and hasattr(model, "stack"):
+            model.stack()
     return model
 
 

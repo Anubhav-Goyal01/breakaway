@@ -54,6 +54,26 @@ def _row_ids(shape: tuple) -> mx.array:
     return out
 
 
+def stack_in_place(modules: list, names=("weight", "scales", "biases")) -> tuple[mx.array, ...]:
+    """For each of `names`: one buffer holding the modules' arrays end to end along
+    axis 0, the modules' own arrays replaced by contiguous views of it (same names,
+    shapes and values; nothing copied twice). Returns the buffers. Lets one launch
+    read several same-input projections (stacked outputs) while every parameter
+    keeps its checkpoint name."""
+    out = []
+    for name in names:
+        parts = [getattr(m, name) for m in modules]
+        buf = mx.concatenate(parts, axis=0)
+        mx.eval(buf)
+        at = 0
+        for m, a in zip(modules, parts):
+            setattr(m, name, buf[at : at + a.shape[0]])
+            at += a.shape[0]
+        out.append(buf)
+    mx.eval([getattr(m, n) for m in modules for n in names])
+    return tuple(out)
+
+
 class QExperts(nn.Module):
     """A stack of `num` quantized matrices (num, out_dims, in_dims); each token uses a few."""
 

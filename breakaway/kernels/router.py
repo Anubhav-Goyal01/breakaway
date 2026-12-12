@@ -96,6 +96,21 @@ _kernel = mx.fast.metal_kernel(
     source=_SOURCE,
 )
 
+# Also the picks for two expert stacks held end to end (models' stacked gate and
+# up, breakaway.nn.stack_in_place): each pick e, then each e + E.
+_kernel_stacked = mx.fast.metal_kernel(
+    name="route_top_k_stacked",
+    input_names=["scores"],
+    output_names=["experts", "weights", "stacked"],
+    source=_SOURCE
+    + """
+    if (lane < uint(K)) {
+        stacked[size_t(row) * 2 * K + lane] = picked_e;
+        stacked[size_t(row) * 2 * K + K + lane] = picked_e + E;
+    }
+""",
+)
+
 
 def fits(scores: mx.array, k: int) -> bool:
     """One simdgroup per token: k picks held one per lane, the softmax's k values
@@ -103,17 +118,19 @@ def fits(scores: mx.array, k: int) -> bool:
     return k <= 32 and scores.dtype == mx.float32
 
 
-def route(scores: mx.array, k: int):
+def route(scores: mx.array, k: int, stacked: bool = False):
     """scores (..., experts), float32. Returns (experts (..., k) uint32, weights
-    (..., k) float32): as argpartition top k, take_along_axis, softmax."""
+    (..., k) float32): as argpartition top k, take_along_axis, softmax.
+    stacked: also (..., 2k) uint32, the experts then the experts + E."""
     E = scores.shape[-1]
     rows = scores.size // E
-    experts, weights = _kernel(
+    lead = scores.shape[:-1]
+    out = (_kernel_stacked if stacked else _kernel)(
         inputs=[scores],
         template=[("E", E), ("K", k), ("OutT", scores.dtype)],
         grid=(rows * 32, 1, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[(*scores.shape[:-1], k), (*scores.shape[:-1], k)],
-        output_dtypes=[mx.uint32, scores.dtype],
+        output_shapes=[(*lead, k), (*lead, k)] + ([(*lead, 2 * k)] if stacked else []),
+        output_dtypes=[mx.uint32, scores.dtype] + ([mx.uint32] if stacked else []),
     )
-    return experts, weights
+    return tuple(out)

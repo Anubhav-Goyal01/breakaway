@@ -276,6 +276,55 @@ def test_route_is_the_separate_ops(rows, ties, compiled):
         assert mx.array_equal(a, b).item(), (a, b)
 
 
+@pytest.mark.parametrize("rows", [1, 2, 7])
+def test_route_stacked_gives_both_halves(rows):
+    """stacked=True: the same experts and weights, plus the experts then the
+    experts + E (the up half of stacked gate and up)."""
+    from breakaway.kernels.router import route
+
+    mx.random.seed(40 + rows)
+    scores = mx.random.normal((1, rows, 256)) * 3
+    idx, w = route(scores, 8)
+    idx2, w2, both = route(scores, 8, stacked=True)
+    assert mx.array_equal(idx, idx2).item() and mx.array_equal(w, w2).item()
+    assert both.dtype == mx.uint32
+    assert mx.array_equal(both, mx.concatenate([idx, idx + 256], axis=-1)).item()
+
+
+def test_stacked_projections_are_the_separate_ones():
+    """stack_in_place: the parameters keep their values as views of one buffer,
+    and the stacked products (Experts' gate and up in one gather, the shared
+    expert's gate, up and gate row in one product) match the separate ones bit
+    for bit, at one and two rows."""
+    from breakaway.nn import QExperts, QLinear, _row_ids, stack_in_place
+
+    mx.random.seed(5)
+    E, d, w = 16, 256, 64
+
+    def fill(m):
+        wq, sc, bi = mx.quantize((mx.random.normal((*m.weight.shape[:-1], d)) * 0.05).astype(mx.bfloat16), group_size=64, bits=4)
+        m.weight, m.scales, m.biases = wq, sc, bi
+        return m
+
+    gate, up = fill(QExperts(E, d, w, 64, 4)), fill(QExperts(E, d, w, 64, 4))
+    sg, su, sgate = fill(QLinear(d, w, 64, 4)), fill(QLinear(d, w, 64, 4)), fill(QLinear(d, 1, 64, 4))
+    before = [mx.array(m.weight) for m in (gate, up, sg, su, sgate)]
+    gu, sin = stack_in_place([gate, up]), stack_in_place([sg, su, sgate])
+    for m, a in zip((gate, up, sg, su, sgate), before):
+        assert mx.array_equal(m.weight, a).item()
+    for S in (1, 2):
+        x = mx.random.normal((1, S, d)).astype(mx.bfloat16)
+        idx = mx.random.randint(0, E, (1, S, 4)).astype(mx.uint32)
+        xe = mx.expand_dims(x, (-2, -3))
+        both = mx.gather_qmm(xe, *gu, lhs_indices=_row_ids((1, S, 1)), rhs_indices=mx.concatenate([idx, idx + E], -1),
+                             transpose=True, group_size=64, bits=4)
+        assert mx.array_equal(both[..., :4, :, :], gate(xe, idx)).item()
+        assert mx.array_equal(both[..., 4:, :, :], up(xe, idx)).item()
+        out = mx.quantized_matmul(x, *sin, transpose=True, group_size=64, bits=4)
+        assert mx.array_equal(out[..., :w], sg(x)).item() and mx.array_equal(out[..., w : 2 * w], su(x)).item()
+        assert mx.array_equal(out[..., 2 * w :], sgate(x)).item()
+
+
 def test_experts_give_the_default_row_ids_once_per_shape():
     """QExperts passes gather_qmm the lhs_indices MLX would build (an Arange per
     call otherwise) on unsorted calls: same bits as leaving them out. Sorted calls

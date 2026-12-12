@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
-from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
+from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, stack_in_place
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels import router, streams
@@ -58,6 +58,9 @@ class Qwen4Options:
     # with them accept exactly the plain greedy output. Slower: several weights are
     # read once per row.
     exact_short_calls: bool = False
+    # With use_kernels, projections that read the same input are stacked after
+    # loading (MoE.stack): one launch instead of two or three, the same bits.
+    stack_projections: bool = True
 
 
 class GatedDeltaNet(nn.Module):
@@ -466,6 +469,10 @@ class SharedExpert(nn.Module):
         self.down_proj = QLinear(width, c.hidden_size, *q)
 
 
+# Calls of up to this many tokens use the stacked projections (MoE.stack).
+_STACKED_ROWS = 16
+
+
 class Experts(nn.Module):
     # From this many (token, expert) pairs on, rows are sorted by expert first.
     SORT_FROM = 64
@@ -478,8 +485,14 @@ class Experts(nn.Module):
         self.up_proj = QExperts(n, d, w, *q)
         self.down_proj = QExperts(n, w, d, *q)
 
-    def __call__(self, x: mx.array, idx: mx.array) -> mx.array:
-        """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d)."""
+    def stack(self) -> None:
+        """Hold gate and up in one buffer (their parameters become views of it), so
+        decoding reads both in one launch. Bit for bit the same products."""
+        object.__setattr__(self, "_gate_up", stack_in_place([self.gate_proj, self.up_proj]))
+
+    def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
+        """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d). both: (B, S, 2k),
+        idx then idx + num_experts, if the router made it (stacked gate and up)."""
         sort = idx.size >= self.SORT_FROM
         ids = idx
         if sort:
@@ -488,7 +501,19 @@ class Experts(nn.Module):
             flat = idx.flatten()
             order = mx.argsort(flat)
             x, ids = x.flatten(0, -3)[order // k], flat[order]
-        hidden = nn.silu(self.gate_proj(x, ids, sort)) * self.up_proj(x, ids, sort)
+        stacked = self.__dict__.get("_gate_up")
+        if stacked is not None and not sort:
+            # One launch for both: gate experts then up experts, end to end in one
+            # buffer (stack), so up's expert e is row num_experts + e.
+            k = ids.shape[-1]
+            both = mx.gather_qmm(
+                x, *stacked, lhs_indices=_row_ids(tuple(x.shape[:-2])),
+                rhs_indices=both if both is not None else mx.concatenate([ids, ids + self.gate_proj.weight.shape[0]], axis=-1),
+                transpose=True, group_size=self.gate_proj.group_size, bits=self.gate_proj.bits,
+            )
+            hidden = nn.silu(both[..., :k, :, :]) * both[..., k:, :, :]
+        else:
+            hidden = nn.silu(self.gate_proj(x, ids, sort)) * self.up_proj(x, ids, sort)
         out = self.down_proj(hidden, ids, sort)
         if sort:
             out = mx.unflatten(out[mx.argsort(order)], 0, idx.shape)
@@ -521,20 +546,42 @@ class MoE(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         # Router in float32: score all experts, keep the top k, softmax over those k only.
         logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
+        both = None
         if self.use_kernels and router.fits(logits, self.top_k):
-            idx, weights = router.route(logits, self.top_k)  # the same, one launch (kernels.router)
+            # The same, one launch (kernels.router); stacked experts also take
+            # the picks into the up half.
+            stacked = "_gate_up" in self.switch_mlp.__dict__ and logits.size // logits.shape[-1] * self.top_k < Experts.SORT_FROM
+            idx, weights, *rest = router.route(logits, self.top_k, stacked=stacked)
+            both = rest[0] if rest else None
         else:
             idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
             weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
 
         # Each token visits its k experts: (B, S, 1, 1, d) against k expert matrices.
         xe = mx.expand_dims(x, (-2, -3))
-        routed = self.switch_mlp(xe, idx).squeeze(-2)  # (B, S, k, d)
+        routed = self.switch_mlp(xe, idx, both).squeeze(-2)  # (B, S, k, d)
         routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
 
         s = self.shared_expert
-        shared = s.down_proj(nn.silu(s.gate_proj(x)) * s.up_proj(x))
-        return routed + mx.sigmoid(self.shared_expert_gate(x)) * shared
+        stacked = self.__dict__.get("_shared_in")
+        if stacked is not None and x.shape[1] <= _STACKED_ROWS and not one_row_at_a_time():
+            # gate, up and the shared expert's gate row in one product (stack).
+            # Short calls only: on many rows MLX takes its matrix-matrix kernel,
+            # whose result for the stacked shape differs in the last bits.
+            w = s.gate_proj.weight.shape[0]
+            both = mx.quantized_matmul(x, *stacked, transpose=True, group_size=s.gate_proj.group_size, bits=s.gate_proj.bits)
+            g, u, gate = both[..., :w], both[..., w : 2 * w], both[..., 2 * w :]
+        else:
+            g, u, gate = s.gate_proj(x), s.up_proj(x), self.shared_expert_gate(x)
+        shared = s.down_proj(nn.silu(g) * u)
+        return routed + mx.sigmoid(gate) * shared
+
+    def stack(self) -> None:
+        """Stack the projections that read the same input (Experts.stack; the shared
+        expert's gate, up and gate row): fewer launches per token, same bits."""
+        self.switch_mlp.stack()
+        s = self.shared_expert
+        object.__setattr__(self, "_shared_in", stack_in_place([s.gate_proj, s.up_proj, self.shared_expert_gate]))
 
 
 class NGramEmbedding(nn.Module):
@@ -772,6 +819,14 @@ class Qwen4(Runtime, nn.Module):
     # make_cache's cap when none is given: the longest length the quality bar checks
     # (tests/test_quality.py::test_long_context_within_noise_floor, windows to 64K).
     default_context = 65_536
+
+    def stack(self) -> None:
+        """After the weights are read in: stack same-input projections (MoE.stack),
+        if the options ask for it. Their parameters become views of the stacked
+        buffers: names, shapes and values unchanged."""
+        if self.options.use_kernels and self.options.stack_projections:
+            for layer in self.model.layers:
+                layer.mlp.stack()
 
     def new_states(self, capacity: int) -> list[LayerState]:
         layers = []
