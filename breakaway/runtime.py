@@ -38,6 +38,7 @@ free memory, not a number fixed when the cache is made.
 """
 
 import contextvars
+import functools
 import os
 import re
 import subprocess
@@ -87,6 +88,17 @@ def one_row_at_a_time() -> bool:
     Checking guessed tokens this way accepts exactly what one-token greedy decoding
     would emit, at the cost of reading those weights once per row."""
     return _ROWWISE.get()
+
+
+@functools.lru_cache(maxsize=256)
+def index_range(start: int, stop: int | None = None, step: int = 1) -> mx.array:
+    """mx.arange(start, stop, step) as int32, built and evaluated once per arguments.
+    A decode step needs the same index ranges every token; built in the step, each
+    is an Arange kernel launch per token (Qwen4: 160 per step). Inside a compiled
+    step the cached array is a constant input."""
+    out = mx.arange(start, stop, step, dtype=mx.int32) if stop is not None else mx.arange(start, dtype=mx.int32)
+    mx.eval(out)
+    return out
 
 
 # Set while a call must also return the model's hidden state per token

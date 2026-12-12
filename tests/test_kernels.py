@@ -235,3 +235,30 @@ def test_route_is_the_separate_ops(rows, ties, compiled):
     for a, b in zip(separate(scores), fused(scores)):
         assert a.dtype == b.dtype and a.shape == b.shape
         assert mx.array_equal(a, b).item(), (a, b)
+
+
+def test_experts_give_the_default_row_ids_once_per_shape():
+    """QExperts passes gather_qmm the lhs_indices MLX would build (an Arange per
+    call otherwise) on unsorted calls: same bits as leaving them out. Sorted calls
+    leave them out: there MLX takes another path when they are given."""
+    import re
+    import tempfile
+    from pathlib import Path
+
+    from breakaway.nn import QExperts
+
+    mx.random.seed(0)
+    e = QExperts(16, 256, 512, 64, 4)
+    e.weight, e.scales, e.biases = mx.quantize(mx.random.normal((16, 512, 256)), group_size=64, bits=4)
+    for shape, sort in (((1, 1, 8), False), ((64, 8), False), ((512,), True)):
+        x = mx.random.normal((*shape, 1, 256)).astype(mx.bfloat16)
+        idx = mx.random.randint(0, 16, shape).astype(mx.uint32)
+        if sort:
+            idx = mx.sort(idx.flatten()).reshape(shape)
+        plain = mx.gather_qmm(x, e.weight, e.scales, e.biases, rhs_indices=idx, transpose=True,
+                              group_size=64, bits=4, sorted_indices=sort)
+        out = e(x, idx, sorted_indices=sort)
+        assert mx.array_equal(out, plain).item(), shape
+    dot = Path(tempfile.mkdtemp()) / "g.dot"
+    mx.export_to_dot(str(dot), e(x[:1], idx[:1]))
+    assert "Arange" not in re.findall(r'label\s*=\s*"([A-Za-z_]+)', dot.read_text())

@@ -26,6 +26,7 @@ from breakaway.kernels import router, streams
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.runtime import (
     Runtime,
+    index_range,
     keeping_steps,
     one_row_at_a_time,
     record_steps,
@@ -243,7 +244,7 @@ class Indexer(nn.Module):
         best = mx.take_along_axis(scores, top, axis=-1)
         ids = mx.take_along_axis(mx.broadcast_to(cols, scores.shape), top, axis=-1)
         ids = mx.concatenate([ids, n_complete[..., None]], axis=-1)
-        tok = (ids[..., None] * r + mx.arange(r)).reshape(B, S, -1)
+        tok = (ids[..., None] * r + index_range(r)).reshape(B, S, -1)
         picked = mx.concatenate([best > -mx.inf, mx.ones((B, S, 1), mx.bool_)], axis=-1)
         valid = mx.repeat(picked, r, axis=-1) & (tok <= last_visible)
         return mx.minimum(tok, last_row), valid
@@ -275,8 +276,8 @@ class Indexer(nn.Module):
         st.index_keys = mx.slice_update(st.index_keys, raw_k, pos, axes=(1,))
 
         # Pooled key of the block of r rows ending at each new row (rows before 0 are zeros).
-        at = pos + mx.arange(S)  # positions of the new tokens
-        rows = at[:, None] + mx.arange(1 - r, 1)  # (S, r)
+        at = pos + index_range(S)  # positions of the new tokens
+        rows = at[:, None] + index_range(1 - r, 1)  # (S, r)
         window = mx.take(st.index_keys, mx.maximum(rows, 0).flatten(), axis=1).reshape(B, S, r, -1)
         window = mx.where((rows >= 0)[None, :, :, None], window, mx.zeros_like(window))
         pooled = window.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
@@ -290,7 +291,7 @@ class Indexer(nn.Module):
         q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
         n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
         scores = self._block_scores(q, block_keys)  # (B, S, nb)
-        cols = mx.arange(nb)
+        cols = index_range(nb)
         scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
         if S == 1 or not one_row_at_a_time():
             return self._select(scores, cols, n_complete, at[:, None], st.max_len - 1)
@@ -415,7 +416,7 @@ class Attention(nn.Module):
             # Within the budget: every past token, as plain attention over the first
             # `budget` rows with the rest masked (causally for several tokens).
             n = min(self.indexer.budget, st.max_len)
-            mask = (mx.arange(n)[None] <= (pos + mx.arange(S))[:, None])[None, None]
+            mask = (index_range(n)[None] <= (pos + index_range(S))[:, None])[None, None]
             out = mx.fast.scaled_dot_product_attention(
                 q, st.keys[:, :, :n], st.values[:, :, :n], scale=self.scale, mask=mask
             )
@@ -434,7 +435,7 @@ class Attention(nn.Module):
     def _attend_selected(self, q, keys, values, tok, valid):
         """One query: gather only the selected positions' keys and values."""
         B, _, T, D = keys.shape
-        first = mx.arange(0, B * self.n_kv * T, T).reshape(B, -1, 1)
+        first = index_range(0, B * self.n_kv * T, T).reshape(B, -1, 1)
         rows = first + tok[:, :1]
         k = mx.take(keys.reshape(-1, D), rows, axis=0)
         v = mx.take(values.reshape(-1, D), rows, axis=0)

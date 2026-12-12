@@ -8,6 +8,9 @@ Parameters are created as lazy zeros of the right shape and replaced by the
 checkpoint on load; they are never materialized.
 """
 
+import functools
+import math
+
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -43,6 +46,14 @@ class QLinear(nn.Module):
         )
 
 
+@functools.lru_cache(maxsize=64)
+def _row_ids(shape: tuple) -> mx.array:
+    """0, 1, ... over `shape`, uint32, evaluated once: gather_qmm's default lhs_indices."""
+    out = mx.arange(math.prod(shape), dtype=mx.uint32).reshape(shape)
+    mx.eval(out)
+    return out
+
+
 class QExperts(nn.Module):
     """A stack of `num` quantized matrices (num, out_dims, in_dims); each token uses a few."""
 
@@ -57,9 +68,14 @@ class QExperts(nn.Module):
 
         sorted_indices: rows of x are grouped by expert id, which lets MLX use its
         matrix-matrix kernel (used for prompts) instead of one product per row.
+        Unsorted (decode), lhs_indices are passed: what MLX makes when none are
+        given (each row of x is its own input), built once per shape instead of an
+        Arange in every call. Sorted, they are left out: MLX then takes another
+        kernel path (measured: different results with them given).
         """
         return mx.gather_qmm(
             x, self.weight, self.scales, self.biases,
+            lhs_indices=None if sorted_indices else _row_ids(tuple(x.shape[:-2])),
             rhs_indices=indices, transpose=True,
             group_size=self.group_size, bits=self.bits,
             sorted_indices=sorted_indices,
