@@ -309,3 +309,10 @@ def test_window_steps_are_the_window_after_each_token():
     full = mx.arange(2 + 4)[None]  # a window of 2, then 4 new inputs
     steps = window_steps(full, 2)
     assert steps.tolist() == [[[1, 2]], [[2, 3]], [[3, 4]]]
+
+
+def test_keep_steps_refuses_long_calls():
+    model = Toy()
+    cache = model.make_cache(64)
+    with pytest.raises(ValueError, match="short calls"):
+        model.forward(mx.zeros((1, 17), dtype=mx.int32), cache, keep_steps=True)

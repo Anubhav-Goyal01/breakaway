@@ -84,3 +84,41 @@ def test_speculative_greedy_equals_greedy(exact, mtp_head, text):
     spec, stats = speculative_greedy(exact, mtp_head, prompt, 96, exact.make_cache(8192))
     assert stats.rounds > stats.accepted > 0  # both kinds of round happened
     assert spec == plain
+
+
+@pytest.fixture(scope="module")
+def batched_head(pair):
+    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
+    if not path:
+        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
+    from breakaway.models.qwen4.mtp import load_mtp
+
+    return load_mtp(pair[1], Path(path), bits=4)
+
+
+@pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
+def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, text):
+    """Without exact_short_calls, checking calls round differently from one-token
+    calls. Speculative greedy may then leave plain greedy, but only where plain
+    greedy's top two logits were within the frozen margin
+    (data/guess_check_margin.json)."""
+    from breakaway.speculative import greedy, speculative_greedy
+
+    ours = pair[1]
+    allowed = json.loads((DATA / "guess_check_margin.json").read_text())["allowed_margin"]
+    prompt = mx.array(json.loads((DATA / text).read_text())[:2116])[None]
+    plain = greedy(ours, prompt, 128, ours.make_cache(8192))
+    spec, _ = speculative_greedy(ours, batched_head, prompt, 128, ours.make_cache(8192))
+    i = next((i for i, (a, b) in enumerate(zip(plain, spec)) if a != b), None)
+    if i is None:
+        return
+    # plain greedy's margin at the first token that differs
+    cache = ours.make_cache(8192)
+    for s in range(0, 2116, 512):
+        last = ours.forward(prompt[:, s : s + 512], cache)
+    for t in plain[:i]:
+        last = ours.forward(mx.array([[t]]), cache)
+    top2 = mx.topk(last[0, -1].astype(mx.float32), 2)
+    margin = (top2.max() - top2.min()).item()
+    print(f"\n{text}: first difference at token {i}, plain margin {margin:.4f} (allowed {allowed})")
+    assert margin <= allowed

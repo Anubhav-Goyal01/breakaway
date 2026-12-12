@@ -1,0 +1,13 @@
+{
+  "about": "Two-token guess-checking calls (Runtime.forward(..., keep_steps=True), without exact_short_calls) against one-token calls, teacher-forced on tests/data/long_eval_ids.json: 1,000 positions from 2,116, 1,000 from 9,000, 600 from 33,000. Per position: max |logit difference|, whether the argmax differs, and the one-token call's top-1 minus top-2 logit (its margin).",
+  "measured": {
+    "positions": 2600,
+    "max_abs_logit_diff_median": 0.8125,
+    "max_abs_logit_diff_p99": 3.1015625,
+    "argmax_flips": 33,
+    "largest_margin_flipped": 0.75
+  },
+  "allowed_margin": 1.5,
+  "why": "2x the largest margin that flipped (the main bar's multiple): speculative greedy without exact_short_calls may leave plain greedy only where plain greedy's own top two were within this many logits",
+  "measured_on": "2026-12-12, commit 7cb122c, mlx 0.32.5"
+}

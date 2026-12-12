@@ -334,6 +334,10 @@ class Runtime:
         its __call__ as `inputs`."""
         tokens = tokens.astype(mx.int32)
         S = tokens.shape[1]
+        if keep_steps and S > max(self.compiled_lengths):
+            # Every recurrent field once per token: for a long call, far more memory
+            # than the cache itself (Qwen4: 60 MB per token).
+            raise ValueError(f"keep_steps is for short calls (at most {max(self.compiled_lengths)} tokens), not {S}")
         keep_steps = keep_steps and S > 1
         cache.pending = None
         if cache.position + S > cache.max_len:

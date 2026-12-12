@@ -141,3 +141,48 @@ def test_long_context_within_noise_floor(pair):
         assert q[k] <= limits[k], (k, q)
     for P, d in ppl.items():
         assert d <= bar["perplexity_abs_diff_max_per_window"][str(P)], ("perplexity_abs_diff", P, ppl)
+
+
+def test_checking_guesses_within_noise_floor(pair):
+    """Decoding as speculative decoding does without exact_short_calls: after the
+    prompt, two tokens per call, keeping per-token state (the guess-checking call).
+    Its rounding differs from one-token calls; it must still pass the same frozen
+    bars: the main one and the long-context one."""
+    from breakaway.engine import prefill
+
+    ref, ours, _ = pair
+    floor = json.loads((DATA / "noise_floor.json").read_text())
+    ids = mx.array(json.loads((DATA / "eval_ids.json").read_text()))[None]
+    set_reference_kernels(ref, True)
+    base = teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"])
+    got = quality(
+        base, teacher_forced_logprobs(our_step(ours, keep_steps=True), ids, floor["prefill"], per_call=2), ids
+    )
+    bar = floor["bar"]
+    print("\nchecking guesses: top1 %.4f ppl diff %.5f kl_mean %.5f kl_p99 %.4f"
+          % (got["top1_agreement"], got["perplexity_abs_diff"], got["kl_mean"], got["kl_p99"]))
+    assert got["top1_agreement"] >= bar["top1_agreement_min"]
+    assert got["perplexity_abs_diff"] <= bar["perplexity_abs_diff_max"]
+    assert got["kl_mean"] <= bar["kl_mean_max"]
+    assert got["kl_p99"] <= bar["kl_p99_max"]
+
+    long = json.loads((DATA / "noise_floor_long.json").read_text())
+    lids = mx.array(json.loads((DATA / "long_eval_ids.json").read_text()))[None]
+    ref_cache = ref.make_cache()
+    ref_call = lambda x: ref(x, cache=ref_cache)  # noqa: E731
+    lbase = teacher_forced_windows(chunked_feed(ref_call, 2048), ref_call, lids)
+    del ref_cache
+    mx.clear_cache()
+    ours.clear_compiled()
+    cache = ours.make_cache(ours.max_context)
+    lgot = teacher_forced_windows(
+        lambda x: prefill(ours, x, cache), lambda x: ours.forward(x, cache, keep_steps=True), lids, per_call=2
+    )
+    q, lbar = quality_windows(lbase, lgot), long["bar"]
+    print("checking guesses, long: top1 %.4f kl_mean %.5f kl_p99 %.4f" % (q["top1_agreement"], q["kl_mean"], q["kl_p99"]))
+    assert q["top1_agreement"] >= lbar["top1_agreement_min"], q
+    assert q["kl_mean"] <= lbar["kl_mean_max"] and q["kl_p99"] <= lbar["kl_p99_max"], q
+    for P, b, o in zip(LONG_WINDOWS, lbase, lgot):
+        d = quality_windows([b], [o])["perplexity_abs_diff"]
+        print("  window %6d: ppl diff %.5f (bar %.5f)" % (P, d, lbar["perplexity_abs_diff_max_per_window"][str(P)]))
+        assert d <= lbar["perplexity_abs_diff_max_per_window"][str(P)], (P, d)

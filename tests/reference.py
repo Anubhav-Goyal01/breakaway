@@ -93,7 +93,7 @@ def reference_step(ref):
     return lambda ids: ref(ids, cache=cache)
 
 
-def our_step(ours, max_len: int = 4096, chunk: int = 0):
+def our_step(ours, max_len: int = 4096, chunk: int = 0, keep_steps: bool = False):
     """Our engine through its public interface (breakaway.engine.LanguageModel).
     chunk > 0: multi-token calls go through forward in chunks of that many tokens,
     each evaluated before the next (as breakaway.engine.prefill does)."""
@@ -102,7 +102,7 @@ def our_step(ours, max_len: int = 4096, chunk: int = 0):
 
     def step(ids):
         if not chunk or ids.shape[1] <= chunk:
-            return ours.forward(ids, cache)
+            return ours.forward(ids, cache, keep_steps=keep_steps and ids.shape[1] <= max(ours.compiled_lengths))
         parts = []
         for start in range(0, ids.shape[1], chunk):
             parts.append(ours.forward(ids[:, start : start + chunk], cache))
@@ -128,11 +128,12 @@ def _log_softmax(logits: mx.array) -> mx.array:
     return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
 
-def teacher_forced_logprobs(step, ids: mx.array, prefill: int) -> np.ndarray:
+def teacher_forced_logprobs(step, ids: mx.array, prefill: int, per_call: int = 1) -> np.ndarray:
     """Next-token log-probabilities at every position of `ids` (1, T), float32.
 
     The first `prefill` tokens go in one call (the prompt path), the rest one
-    token per call (the decode path). Returns (T, vocab) as a numpy array on disk
+    token per call (the decode path; per_call > 1: that many per call, as when
+    checking guesses). Returns (T, vocab) as a numpy array on disk
     (see _disk_rows); each row is computed exactly as on a whole array.
     """
     logits = step(ids[:, :prefill])[0]
@@ -142,8 +143,9 @@ def teacher_forced_logprobs(step, ids: mx.array, prefill: int) -> np.ndarray:
         e = min(s + ROWS, prefill)
         out[s:e] = np.array(_log_softmax(logits[s:e]))
     del logits
-    for t in range(prefill, ids.shape[1]):
-        out[t] = np.array(_log_softmax(step(ids[:, t : t + 1])[0]))[0]
+    for t in range(prefill, ids.shape[1], per_call):
+        e = min(t + per_call, ids.shape[1])
+        out[t:e] = np.array(_log_softmax(step(ids[:, t:e])[0]))
     return out
 
 
@@ -151,7 +153,9 @@ LONG_WINDOWS = (8192, 16384, 32768, 65536)  # long-context windows start here
 LONG_STEPS = 300  # one-token steps per window
 
 
-def teacher_forced_windows(feed, step, ids: mx.array, windows=LONG_WINDOWS, n: int = LONG_STEPS) -> list:
+def teacher_forced_windows(
+    feed, step, ids: mx.array, windows=LONG_WINDOWS, n: int = LONG_STEPS, per_call: int = 1
+) -> list:
     """Teacher-forced log-probabilities in windows of one long sequence.
 
     For each start P: the prompt path brings the sequence to P (`feed(ids)`: any
@@ -162,8 +166,8 @@ def teacher_forced_windows(feed, step, ids: mx.array, windows=LONG_WINDOWS, n: i
     out, pos = [], 0
     for P in windows:
         lp = [feed(ids[:, pos:P])[0, -1:].astype(mx.float32)]
-        for t in range(P, P + n):
-            lp.append(step(ids[:, t : t + 1])[0].astype(mx.float32))
+        for t in range(P, P + n, per_call):
+            lp.append(step(ids[:, t : min(t + per_call, P + n)])[0].astype(mx.float32))
             mx.eval(lp[-1])
         lp = mx.concatenate(lp, axis=0)
         lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
