@@ -4,6 +4,8 @@ calls give, and keep(cache, n) leaves the cache exactly where n one-token calls
 would. Bit for bit, so nothing hides behind rounding."""
 
 import json
+import os
+from pathlib import Path
 
 import mlx.core as mx
 import pytest
@@ -29,7 +31,7 @@ def _cache_at(model, ids, start):
     return cache
 
 
-@pytest.mark.parametrize("start", [1500, 2100, 2400])  # below, across and past the indexer budget (2,048)
+@pytest.mark.parametrize("start", [1500, 2100, 2400, 2401, 2402, 2403])  # below, across and past the budget; every block offset
 @pytest.mark.parametrize("S", [2, 4])
 def test_short_call_equals_one_token_calls(exact, ids, start, S):
     a = _cache_at(exact, ids, start)
@@ -42,7 +44,7 @@ def test_short_call_equals_one_token_calls(exact, ids, start, S):
         assert mx.array_equal(x, y).item()
 
 
-@pytest.mark.parametrize("start", [1500, 2400])
+@pytest.mark.parametrize("start", [1500, 2400, 2403])
 @pytest.mark.parametrize("S,n", [(2, 1), (4, 1), (4, 3), (4, 4)])
 def test_keep_equals_one_token_calls(exact, ids, start, S, n):
     """Check S tokens, keep the first n: recurrent state, position and the next
@@ -59,3 +61,26 @@ def test_keep_equals_one_token_calls(exact, ids, start, S, n):
     nxt = ids[start + n]
     x, y = exact.forward(mx.array([[nxt]]), a), exact.forward(mx.array([[nxt]]), b)
     assert mx.array_equal(x, y).item()
+
+
+@pytest.fixture(scope="module")
+def mtp_head(exact):
+    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
+    if not path:
+        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
+    from breakaway.models.qwen4.mtp import load_mtp
+
+    return load_mtp(exact, Path(path), bits=4)
+
+
+@pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
+def test_speculative_greedy_equals_greedy(exact, mtp_head, text):
+    """With exact short calls, speculative decoding emits plain greedy's tokens,
+    whatever the head guesses: accepted rounds and rejected ones (keep)."""
+    from breakaway.speculative import greedy, speculative_greedy
+
+    prompt = mx.array(json.loads((DATA / text).read_text())[:2116])[None]
+    plain = greedy(exact, prompt, 96, exact.make_cache(8192))
+    spec, stats = speculative_greedy(exact, mtp_head, prompt, 96, exact.make_cache(8192))
+    assert stats.rounds > stats.accepted > 0  # both kinds of round happened
+    assert spec == plain

@@ -36,7 +36,7 @@ class QLinear(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         if one_row_at_a_time() and x.ndim >= 2 and x.shape[-2] > 1:
-            return mx.concatenate([self(x[..., i : i + 1, :]) for i in range(x.shape[-2])], axis=-2)
+            return mx.concatenate([self(mx.contiguous(x[..., i : i + 1, :])) for i in range(x.shape[-2])], axis=-2)
         return mx.quantized_matmul(
             x, self.weight, self.scales, self.biases,
             transpose=True, group_size=self.group_size, bits=self.bits,

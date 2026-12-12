@@ -23,7 +23,14 @@ from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels.indexed_attention import indexed_attention
-from breakaway.runtime import Runtime, keeping_steps, one_row_at_a_time, record_steps, window_steps
+from breakaway.runtime import (
+    Runtime,
+    keeping_steps,
+    one_row_at_a_time,
+    record_steps,
+    returning_hidden,
+    window_steps,
+)
 
 from . import ngram
 from .cache import DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState
@@ -220,8 +227,7 @@ class Indexer(nn.Module):
         # A query at position p sees only blocks that are complete at p.
         n_complete = mx.broadcast_to((offset + 1 + mx.arange(S)) // r, (B, S))
         all_visible = offset + 1 >= n_blocks * r
-        scores = _rowwise_matmul(q, block_keys[:, None].astype(mx.float32).swapaxes(-1, -2), axis=2)
-        scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.dim)  # (B, S, n_blocks)
+        scores = self._block_scores(q, block_keys)  # (B, S, n_blocks)
         cols = mx.arange(n_blocks)
         if not all_visible:
             scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
@@ -240,6 +246,20 @@ class Indexer(nn.Module):
         picked = mx.concatenate([best > -mx.inf, mx.ones((B, S, 1), mx.bool_)], axis=-1)
         valid = mx.repeat(picked, r, axis=-1) & (tok <= last_visible)
         return mx.minimum(tok, last_row), valid
+
+    def _block_scores(self, q: mx.array, block_keys: mx.array) -> mx.array:
+        """q (B, heads, S, dim) float32 against block keys (B, n, dim): the sum over
+        heads of relu(q . key), scaled. (B, S, n). In a short call that must match
+        one-token calls, per row: the matmul's and the head sum's rounding both
+        depend on the row count (measured: same blocks picked, in another order)."""
+        keys_t = block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+        score = lambda qi: mx.maximum(qi @ keys_t, 0).sum(axis=1) / math.sqrt(self.dim)  # noqa: E731
+        S = q.shape[2]
+        if S == 1 or not one_row_at_a_time():
+            return score(q)
+        # Each row contiguous, as a one-token call's q is: a strided row takes
+        # another matmul path, rounded differently (measured).
+        return mx.concatenate([score(mx.contiguous(q[:, :, i : i + 1])) for i in range(S)], axis=1)
 
     def decode(self, x: mx.array, st: AttentionState, pos: mx.array, nb: int):
         """S new tokens at positions pos.. (pos an array), fixed shapes for the compiled
@@ -268,8 +288,7 @@ class Indexer(nn.Module):
         block_keys = st.block_keys[:, r - 1 : nb * r : r]
         q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
         n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
-        scores = _rowwise_matmul(q, block_keys[:, None].astype(mx.float32).swapaxes(-1, -2), axis=2)
-        scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.dim)  # (B, S, nb)
+        scores = self._block_scores(q, block_keys)  # (B, S, nb)
         cols = mx.arange(nb)
         scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
         if S == 1 or not one_row_at_a_time():
@@ -292,7 +311,7 @@ def _rowwise_matmul(a: mx.array, b: mx.array, axis: int) -> mx.array:
     rows = []
     for i in range(a.shape[axis]):
         idx[axis] = slice(i, i + 1)
-        rows.append(a[tuple(idx)] @ b)
+        rows.append(mx.contiguous(a[tuple(idx)]) @ b)
     return mx.concatenate(rows, axis=axis)
 
 
@@ -678,6 +697,8 @@ class Body(nn.Module):
         h = mx.tile(h, (1, 1, self.hc))  # every stream starts as the token embedding
         for layer, st in zip(self.layers, cache, strict=True):
             h = layer(h, ids, st, pos, n_blocks)
+        if returning_hidden():  # the MTP head reads the streams before the final mixer
+            return self.hyper_connection_mixer(h), h
         return self.hyper_connection_mixer(h)
 
 
@@ -693,7 +714,10 @@ class Qwen4(Runtime, nn.Module):
         """ids: (B, S) new tokens at positions pos.. pos + S - 1. Returns next-token
         scores (B, S, vocab). n_blocks: the compiled step's variant (decode_variant).
         Callers outside this class use forward(), which owns the position."""
-        return self.lm_head(self.model(ids, cache, pos, n_blocks or 0))
+        out = self.model(ids, cache, pos, n_blocks or 0)
+        if returning_hidden():
+            return self.lm_head(out[0]), out[1]
+        return self.lm_head(out)
 
     # Engine machinery (forward, compiled one-token step, snapshots) is shared:
     # breakaway.runtime.Runtime. Qwen4 provides its states and its decode variants.
