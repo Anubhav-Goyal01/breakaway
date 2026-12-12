@@ -104,6 +104,40 @@ def test_packed_prompt_kernel_is_the_references():
         assert mx.array_equal(y1, y2).item() and mx.array_equal(s1, s2).item(), T
 
 
+@pytest.mark.parametrize("lanes", [1, 2, 4, 8, 16, 32])
+def test_packed_kernel_at_every_lanes_setting(lanes):
+    """LANES is a measured per-shape setting: every value that fits computes the
+    same math as delta_rule (the deltanet limit), y and state; 4 at Qwen4's shape is
+    the reference's own order (test above)."""
+    from breakaway.kernels.delta_rule import delta_rule_kernel, lanes_fit
+    from breakaway.models.qwen4.model import delta_rule
+
+    assert lanes_fit(lanes, 128, 128)
+    mx.random.seed(lanes)
+    T = 33
+    q = (mx.random.normal((1, T, 16, 128)) * 0.01).astype(mx.bfloat16)
+    k = (mx.random.normal((1, T, 16, 128)) / 128).astype(mx.bfloat16)
+    v = mx.random.normal((1, T, 32, 128)).astype(mx.bfloat16)
+    decay = mx.random.uniform(0.9, 1.0, (1, T, 32))
+    beta = mx.random.uniform(0, 1, (1, T, 32)).astype(mx.bfloat16)
+    state = mx.random.normal((1, 32, 128, 128)) * 0.1
+    y0, s0 = delta_rule(q, k, v, decay, beta, state)
+    y1, s1 = delta_rule_kernel(q, k, v, decay, beta, state, lanes=lanes)
+    lim = limit("deltanet")
+    for what, a, b in [("y", y1, y0), ("state", s1, s0)]:
+        mx_rel, mean_rel = errors(a, b)
+        assert mx_rel <= lim["max_rel"] and mean_rel <= lim["mean_rel"], (lanes, what, mx_rel, mean_rel)
+
+
+def test_lanes_that_do_not_fit_are_refused():
+    from breakaway.kernels.delta_rule import delta_rule_kernel, lanes_fit
+
+    assert not lanes_fit(3, 128, 128) and not lanes_fit(64, 128, 128) and not lanes_fit(4, 96, 128)
+    x = mx.zeros((1, 2, 1, 128))
+    with pytest.raises(ValueError, match="do not fit"):
+        delta_rule_kernel(x, x, x, mx.ones((1, 2, 1)), mx.ones((1, 2, 1)), None, lanes=3)
+
+
 @pytest.mark.parametrize("variant", ["tensor_ops", "simdgroup_matrix"])
 @pytest.mark.parametrize("L,N,topk", [(1, 300, 64), (17, 4096, 2048), (512, 9000, 2048), (64, 70000, 2048)])
 def test_indexed_attention_is_the_references(variant, L, N, topk):

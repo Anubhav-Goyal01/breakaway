@@ -114,17 +114,24 @@ ROWS_PER_THREADGROUP = 4
 # Prompt passes (T > 1) use a packed layout, ported from the pinned mlx-lm
 # (kernels/gated_delta.py, the packed "btree" kernel). With one SIMD group per
 # row, each thread holds only Dk / 32 = 4 values and every token pays two full
-# 32-lane reductions. Packed: 4 threads own a row, 8 rows per SIMD group, each
-# thread keeps 32 contiguous values; a token's dot products reduce inside the
-# thread first, then across only 4 lanes. The reduction order is written out
-# (four 4-element chains, a pairwise tree, then shuffles xor 1 and 2), so the
-# result is the reference's, bit for bit. Ported from mlx-lm's kernels/gated_delta.py
+# 32-lane reductions. Packed: LANES threads own a row, 32 / LANES rows per SIMD
+# group, each thread keeps Dk / LANES contiguous values; a token's dot products
+# reduce inside the thread first, then across only LANES lanes. The reduction
+# order is fixed: 4-element chains, a pairwise tree over them, then shuffles xor
+# 1, 2, ... For LANES = 4 and Dk = 128 that is the reference's order (eight
+# chains, ((0+1)+(2+3))+((4+5)+(6+7)), xor 1 and 2), so the result is the
+# reference's, bit for bit. Ported from mlx-lm's kernels/gated_delta.py
 # (commit 7b35ab5; MIT License, Copyright (c) 2023 Apple Inc.).
+#
+# The best LANES depends on the shape and the chip, so it is measured
+# (bench/delta_lanes.py) and stored per (Dk, Dv) in PACKED_LANES; a shape not in it
+# runs the per-row kernel. Qwen4's shape on an M5 Pro, 30 layers x 2,304 tokens:
+# lanes 1/2/4/8/16/32 took 644/105/71/78/589/171 ms.
+PACKED_LANES = {(128, 128): 4}
 _PACKED_SOURCE = """
     const int T = q_shape[1];
-    constexpr int LANES = 4;                               // threads per row
     constexpr int ROWS = 32 / LANES;                       // rows per SIMD group
-    constexpr int N = Dk / LANES;                          // values per thread (32)
+    constexpr int N = Dk / LANES;                          // values per thread
     constexpr int P = N / 4;                               // 4-element partial sums
 
     uint n    = thread_position_in_grid.z;                 // batch entry * Hv + value head
@@ -132,7 +139,7 @@ _PACKED_SOURCE = """
     uint hv   = n % Hv;
     uint hk   = hv / (Hv / Hk);
     uint lane = thread_index_in_simdgroup;
-    uint sub  = lane & (LANES - 1);                        // which quarter of the row
+    uint sub  = lane & (LANES - 1);                        // which part of the row
     uint i    = thread_position_in_grid.y * ROWS + lane / LANES;   // row inside the head
 
     const device InT* q_ = q + ((size_t)b * T * Hk + hk) * Dk + sub * N;
@@ -159,9 +166,10 @@ _PACKED_SOURCE = """
             }
             part[pb] = acc;
         }
-        float kv = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
-        kv += simd_shuffle_xor(kv, 1);
-        kv += simd_shuffle_xor(kv, 2);
+        float kv = pairwise_sum<P>(part);
+        for (int o = 1; o < LANES; o *= 2) {
+            kv += simd_shuffle_xor(kv, o);
+        }
 
         float d = (static_cast<float>(v_[i]) - kv) * static_cast<float>(beta_[hv]);
         for (int pb = 0; pb < P; pb++) {
@@ -172,9 +180,10 @@ _PACKED_SOURCE = """
             }
             part[pb] = acc;
         }
-        float yv = ((part[0] + part[1]) + (part[2] + part[3])) + ((part[4] + part[5]) + (part[6] + part[7]));
-        yv += simd_shuffle_xor(yv, 1);
-        yv += simd_shuffle_xor(yv, 2);
+        float yv = pairwise_sum<P>(part);
+        for (int o = 1; o < LANES; o *= 2) {
+            yv += simd_shuffle_xor(yv, o);
+        }
         if (sub == 0) {
             y_[i] = static_cast<OutT>(yv);
         }
@@ -193,36 +202,76 @@ _PACKED_SOURCE = """
     }
 """
 
+# A pairwise tree over N values, written out by the compiler: for N = 8,
+# ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)). (A loop adding into the array
+# in place gives the same order but kept the array out of registers: 115 vs 73 ms.)
+_PAIRWISE = """
+template <int N>
+struct Pairwise {
+    static inline float sum(thread const float* p) {
+        return Pairwise<N / 2>::sum(p) + Pairwise<N / 2>::sum(p + N / 2);
+    }
+};
+template <>
+struct Pairwise<1> {
+    static inline float sum(thread const float* p) { return p[0]; }
+};
+template <int N>
+inline float pairwise_sum(thread const float* p) { return Pairwise<N>::sum(p); }
+"""
+
 _packed_kernel = mx.fast.metal_kernel(
     name="gated_delta_rule_packed",
     input_names=["q", "k", "v", "g", "beta", "state_in"],
     output_names=["y", "state_out"],
     source=_PACKED_SOURCE,
+    header=_PAIRWISE,
 )
 
 
+def packed_lanes(Dk: int, Dv: int) -> int | None:
+    """Threads per row for the packed kernel at this shape: the measured setting,
+    or None if the shape was never measured (the per-row kernel runs instead)."""
+    lanes = PACKED_LANES.get((Dk, Dv))
+    return lanes if lanes is not None and lanes_fit(lanes, Dk, Dv) else None
+
+
+def lanes_fit(lanes: int, Dk: int, Dv: int) -> bool:
+    """Whether the packed layout works with `lanes` threads per row: a power of two
+    up to 32, whole 4-element chains per thread, a power-of-two count of them for
+    the tree, and whole SIMD groups of rows (two per threadgroup)."""
+    if lanes < 1 or lanes > 32 or lanes & (lanes - 1) or Dk % (4 * lanes):
+        return False
+    chains, rows = Dk // lanes // 4, 32 // lanes
+    return chains & (chains - 1) == 0 and Dv % (2 * rows) == 0
+
+
 def _packed_fits(q, v, decay, state_dtype) -> bool:
-    Dk, Dv = q.shape[-1], v.shape[-1]
-    return q.shape[1] > 1 and Dk == 128 and Dv % 8 == 0 and decay.dtype == mx.float32 and state_dtype == mx.float32
+    return (q.shape[1] > 1 and packed_lanes(q.shape[-1], v.shape[-1]) is not None
+            and decay.dtype == mx.float32 and state_dtype == mx.float32)
 
 
-def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, packed: bool = True):
+def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, packed: bool = True, lanes: int | None = None):
     """Same contract as models.qwen4.model.delta_rule: q, k (B, T, Hk, Dk);
     v (B, T, Hv, Dv); decay, beta (B, T, Hv); state (B, Hv, Dv, Dk) or None.
     Returns y (B, T, Hv, Dv) in q's dtype and the new state in `state_dtype`.
     The math always runs in float32; `state_dtype` is only how the state is
-    stored between calls."""
+    stored between calls. lanes: run the packed kernel with this many threads per
+    row instead of the stored setting (for measuring, bench/delta_lanes.py)."""
     B, T, Hk, Dk = q.shape
     Hv, Dv = v.shape[-2:]
     assert Dk % 32 == 0 and Hv % Hk == 0
     if state is None:
         state = mx.zeros((B, Hv, Dv, Dk), dtype=state_dtype)
-    if packed and _packed_fits(q, v, decay, state_dtype):
+    if lanes is not None and not lanes_fit(lanes, Dk, Dv):
+        raise ValueError(f"{lanes} lanes per row do not fit Dk={Dk}, Dv={Dv}")
+    if packed and (lanes is not None or _packed_fits(q, v, decay, state_dtype)):
+        lanes = lanes or packed_lanes(Dk, Dv)
         return tuple(_packed_kernel(
             inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
             template=[("InT", q.dtype), ("OutT", q.dtype), ("BetaT", beta.dtype), ("StateT", state_dtype),
-                      ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
-            grid=(32, Dv // 8, B * Hv),
+                      ("LANES", lanes), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
+            grid=(32, Dv // (32 // lanes), B * Hv),
             threadgroup=(32, 2, 1),
             output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
             output_dtypes=[q.dtype, state_dtype],
