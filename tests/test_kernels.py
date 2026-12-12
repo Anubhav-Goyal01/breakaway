@@ -149,3 +149,36 @@ def test_steps_kernel_equals_chained_one_token_calls(T):
     assert mx.array_equal(final, states[-1]).item()
     for t in range(T - 1):
         assert mx.array_equal(steps[t], states[t]).item(), t
+
+
+@pytest.mark.parametrize("rows", [1, 2, 5])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_streams_add_norm_is_the_separate_ops(rows, compiled):
+    """The fused residual add + grouped norm equals _add_to_streams then Norm, bit
+    for bit, in and out of mx.compile (the decode step is compiled)."""
+    from breakaway.kernels.streams import add_and_norm_streams
+    from breakaway.models.qwen4.model import _add_to_streams
+    from breakaway.nn import Norm
+
+    mx.random.seed(rows)
+    S, d, eps = 4, 2048, 1e-6
+    norm = Norm(S * d, eps, group_size=d)
+    norm.weight = (1 + 0.1 * mx.random.normal((S * d,))).astype(mx.bfloat16)
+    h = (4 * mx.random.normal((1, rows, S * d))).astype(mx.bfloat16)
+    x = (2 * mx.random.normal((1, rows, d))).astype(mx.bfloat16)
+    inject = (2 * mx.sigmoid(mx.random.normal((1, rows, S)))).astype(mx.bfloat16)
+
+    def separate(h, x, inject):
+        h = _add_to_streams(h, x, inject)
+        return h, norm(h), norm(h)
+
+    def fused(h, x, inject):
+        h2, normed = add_and_norm_streams(h, norm.weight, eps, d, x, inject)
+        _, only = add_and_norm_streams(h2, norm.weight, eps, d)
+        return h2, normed, only
+
+    if compiled:
+        separate, fused = mx.compile(separate), mx.compile(fused)
+    for a, b in zip(separate(h, x, inject), fused(h, x, inject)):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        assert mx.array_equal(a, b).item()

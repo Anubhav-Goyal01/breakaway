@@ -22,6 +22,7 @@ import mlx.nn as nn
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
+from breakaway.kernels import streams
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.runtime import (
     Runtime,
@@ -623,8 +624,9 @@ class PLE(nn.Module):
 class GatedResidual(nn.Module):
     """Reads the 4 streams into one input; with `inject`, also gives per-stream write weights."""
 
-    def __init__(self, c: Qwen4Config, inject: bool = True):
+    def __init__(self, c: Qwen4Config, inject: bool = True, use_kernels: bool = True):
         super().__init__()
+        self.use_kernels = use_kernels
         hc_dim = c.hc_count * c.hidden_size
         down = c.hc_lowrank + (c.hc_count if inject else 0)
         self.hc_norm = Norm(hc_dim, c.rms_norm_eps, group_size=c.hidden_size)
@@ -634,19 +636,31 @@ class GatedResidual(nn.Module):
 
     def __call__(self, h: mx.array):
         """h: (..., hc * d). Returns the mixed input (..., d), and (..., hc) write weights."""
-        normed = self.hc_norm(h)
+        return self.read(h)[1:] if self.inject else self.read(h)[1]
+
+    def read(self, h: mx.array, residual: tuple | None = None):
+        """As __call__, after first adding a pending block output to the streams
+        (residual: (x, inject), as _add_to_streams). Returns (h, mixed, inject),
+        h being the streams after the add; inject is None without `inject`. With
+        kernels the add and the norm are one fused pass (kernels.streams)."""
+        if self.use_kernels and streams.fits(h, self.d):
+            h, normed = streams.add_and_norm_streams(h, self.hc_norm.weight, self.hc_norm.eps, self.d, *(residual or ()))
+        else:
+            if residual is not None:
+                h = _add_to_streams(h, *residual)
+            normed = self.hc_norm(h)
         down = self.input_mix_weight_down(normed)
         # Low-rank gate: one weight per stream per channel, in (0, 1).
         w = nn.silu(down[..., : self.lowrank] / self.hc)
         w = mx.sigmoid(self.input_mix_weight_up(w))
         w = w.reshape(*w.shape[:-1], self.hc, self.d)
-        streams = normed.reshape(*normed.shape[:-1], self.hc, self.d)
-        mixed = (w * streams).mean(axis=-2)
+        parts = normed.reshape(*normed.shape[:-1], self.hc, self.d)
+        mixed = (w * parts).mean(axis=-2)
         if not self.inject:
-            return mixed
+            return h, mixed, None
         # The last hc outputs of the down projection: how strongly each stream takes the result, in (0, 2).
         inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc)
-        return mixed, inject
+        return h, mixed, inject
 
 
 class DecoderLayer(nn.Module):
@@ -660,21 +674,30 @@ class DecoderLayer(nn.Module):
         self.mlp = MoE(c)
         if table_rows is not None:
             self.ple = PLE(c, table_rows, c.ple_layer_ids.index(index + 1))
-        self.attn_hyper_connection = GatedResidual(c)
-        self.mlp_hyper_connection = GatedResidual(c)
+        self.attn_hyper_connection = GatedResidual(c, use_kernels=options.use_kernels)
+        self.mlp_hyper_connection = GatedResidual(c, use_kernels=options.use_kernels)
 
     def __call__(self, h: mx.array, ids: mx.array, st: LayerState, pos, n_blocks: int = 0) -> mx.array:
         """pos: position of the first new token (int, or a (1,) array in the compiled step)."""
+        h, residual = self.step(h, None, ids, st, pos, n_blocks)
+        return _add_to_streams(h, *residual)
+
+    def step(self, h: mx.array, residual, ids: mx.array, st: LayerState, pos, n_blocks: int = 0):
+        """The layer on streams h with the previous layer's last block output still
+        to add (residual: (x, inject), or None). Returns (h, residual): this layer's
+        last output is left for the next read to add, which fuses the add with
+        that read's norm."""
         if st.ple is not None:
+            if residual is not None:
+                h, residual = _add_to_streams(h, *residual), None
             h = h + self.ple(h, ids, st.ple)
-        x, inject = self.attn_hyper_connection(h)
+        h, x, inject = self.attn_hyper_connection.read(h, residual)
         if self.kind == "linear_attention":
             out = self.linear_attn(x, st.mixer)
         else:
             out = self.self_attn(x, st.mixer, pos, n_blocks)
-        h = _add_to_streams(h, out, inject)
-        x, inject = self.mlp_hyper_connection(h)
-        return _add_to_streams(h, self.mlp(x), inject)
+        h, x, inject2 = self.mlp_hyper_connection.read(h, (out, inject))
+        return h, (self.mlp(x), inject2)
 
 
 def _add_to_streams(h: mx.array, x: mx.array, inject: mx.array) -> mx.array:
@@ -689,17 +712,19 @@ class Body(nn.Module):
         self.layers = [
             DecoderLayer(c, i, ple_table_rows.get(i), options) for i in range(c.num_hidden_layers)
         ]
-        self.hyper_connection_mixer = GatedResidual(c, inject=False)
+        self.hyper_connection_mixer = GatedResidual(c, inject=False, use_kernels=options.use_kernels)
         self.hc = c.hc_count
 
     def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int = 0) -> mx.array:
         h = self.embed_tokens(ids)
         h = mx.tile(h, (1, 1, self.hc))  # every stream starts as the token embedding
+        residual = None
         for layer, st in zip(self.layers, cache, strict=True):
-            h = layer(h, ids, st, pos, n_blocks)
+            h, residual = layer.step(h, residual, ids, st, pos, n_blocks)
+        h, mixed, _ = self.hyper_connection_mixer.read(h, residual)
         if returning_hidden():  # the MTP head reads the streams before the final mixer
-            return self.hyper_connection_mixer(h), h
-        return self.hyper_connection_mixer(h)
+            return mixed, h
+        return mixed
 
 
 class Qwen4(Runtime, nn.Module):
