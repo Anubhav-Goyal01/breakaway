@@ -97,6 +97,13 @@ def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
 
     class Cache:
         max_len = 64
+        position, pending = 0, None
+
+        def arrays(self):
+            return []
+
+        def set_arrays(self, arrays):
+            pass
 
     class Stub:
         def make_cache(self, max_len=None):

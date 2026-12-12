@@ -151,3 +151,74 @@ def test_checking_calls_flip_only_within_margin(qwen4):
     worst = max(flipped, key=lambda f: f[1], default=(None, 0.0))
     print(f"\n{len(flipped)} flips; largest margin {worst[1]:.4f} at {worst[0]} (allowed {spec['allowed_margin']})")
     assert worst[1] <= spec["allowed_margin"], worst
+
+
+def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed):
+    """speculative_sample as a straight loop: each round built after the last one's
+    result is read (no pipelining, no rollback). The reference for the pipelined
+    loop: same keys per round, so the same tokens."""
+    from breakaway.speculative import accept_or_resample_candidates, candidates, draw_candidate
+
+    cache, head_cache = model.make_cache(8192), head.make_cache(8192)
+    key = mx.random.key(seed)
+    P = prompt.shape[1]
+    for s in range(0, P, 2048):
+        logits, hidden = model.forward(prompt[:, s : s + 2048], cache, with_hidden=True)
+        rows = min(s + 2048, P - 1) - s
+        if rows > 0:
+            mx.eval(head.forward(prompt[:, s + 1 : s + 1 + rows], head_cache, inputs=(hidden[:, :rows],)))
+        mx.eval(logits, hidden)
+    key, k = mx.random.split(key)
+    t = draw_candidate(*candidates(logits[:, -1], sampling), k)[:, None]
+    pending_h, pending_ids, out = hidden[:, -1:], t, [t.item()]
+    while len(out) < n:
+        key, k_draft, k_check, k_bonus = mx.random.split(key, 4)
+        q_idx, q = candidates(head.forward(pending_ids, head_cache, inputs=(pending_h,))[:, -1], sampling)
+        d = draw_candidate(q_idx, q, k_draft)[:, None]
+        logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
+        p_idx, p = candidates(logits, sampling)
+        accepted, replacement = accept_or_resample_candidates(p_idx[:, 0], p[:, 0], q_idx, q, d[:, 0], k_check)
+        bonus = draw_candidate(p_idx[:, 1], p[:, 1], k_bonus)
+        if accepted.item():
+            out += [d.item(), bonus.item()]
+            t = bonus[:, None]
+            pending_h, pending_ids = hidden, mx.concatenate([d, t], axis=1)
+        else:
+            model.keep(cache, 1)
+            out.append(replacement.item())
+            t = replacement[:, None]
+            pending_h, pending_ids = hidden[:, :1], t
+    return out[:n]
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_pipelined_speculative_sample_draws_the_same_tokens(pair, batched_head, seed):
+    """speculative_sample builds the next round before reading this one's result
+    and rolls back on a reject: the same tokens as one round at a time."""
+    from breakaway.speculative import Sampling, speculative_sample
+
+    ours = pair[1]
+    prompt = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2116])[None]
+    want = _sample_one_round_at_a_time(ours, batched_head, prompt, 64, Sampling(), seed)
+    got, stats = speculative_sample(ours, batched_head, prompt, 64, Sampling(), ours.make_cache(8192),
+                                    batched_head.make_cache(8192), seed=seed)
+    assert stats.rounds > stats.accepted > 0  # both kinds of round happened
+    assert got == want
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 5, 8, 13])
+def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mtp_head, k):
+    """Closed after k tokens, mid-round or not, speculative_greedy_stream leaves the
+    cache holding the prompt and the first k - 1 tokens: queued rounds are rolled
+    back. Greedy decoding from there continues plain greedy's tokens."""
+    from breakaway.speculative import greedy, greedy_stream, speculative_greedy_stream
+
+    prompt = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2116])[None]
+    plain = greedy(exact, prompt, k + 8, exact.make_cache(8192))
+    cache = exact.make_cache(8192)
+    stream = speculative_greedy_stream(exact, mtp_head, prompt, cache, mtp_head.make_cache(8192))
+    got = [next(stream) for _ in range(k)]
+    stream.close()
+    assert got == plain[:k]
+    assert cache.position == prompt.shape[1] + k - 1
+    assert list(greedy_stream(exact, mx.array([[got[-1]]]), cache, n=8)) == plain[k : k + 8]
