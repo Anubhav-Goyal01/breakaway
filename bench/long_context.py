@@ -15,7 +15,7 @@ for the whole run, to see how the engine behaves when another program needs the
 memory: whether file-backed host tables get evicted instead of the system
 swapping.
 
-usage: python bench/long_context.py MODEL_DIR [--lengths 32768 65536 131072] [--tokens 200] [--warmup 4] [--pressure-gb 0]
+usage: python bench/long_context.py MODEL_DIR [--lengths 32768 65536 131072] [--tokens 200] [--warmup 4] [--pressure-gb 0] [--read-ahead]
 """
 
 import argparse
@@ -84,11 +84,12 @@ def main():
     p.add_argument("--tokens", type=int, default=200)
     p.add_argument("--warmup", type=int, default=4, help="untimed decode steps before the timed ones")
     p.add_argument("--pressure-gb", type=float, default=0)
+    p.add_argument("--read-ahead", action="store_true", help="read the host tables into the OS cache at load")
     args = p.parse_args()
 
     ids = json.loads((DATA / "eval_ids.json").read_text())
     text = (ids * (max(args.lengths) // len(ids) + 1))[: max(args.lengths)]
-    model = load(Path(args.model_dir))
+    model = load(Path(args.model_dir), read_tables_ahead=args.read_ahead)
     is_host = getattr(package_for(Path(args.model_dir)), "is_host_tensor", lambda name: False)
     host = [e for name, e in safetensors_index(Path(args.model_dir)).items() if is_host(name)]
 

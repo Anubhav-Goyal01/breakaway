@@ -35,7 +35,7 @@ def load(
     options=None,
     map_host: bool = True,
     lazy: bool = False,
-    read_tables_ahead: bool = True,
+    read_tables_ahead: bool = False,
 ):
     """Build the model named by config.json's model_type and load every checkpoint
     tensor by name.
@@ -47,6 +47,10 @@ def load(
     lazy=True skips reading the weights in (see read_in); they load on first use.
     read_tables_ahead: start reading the mapped host tables into the OS cache on a
     background thread (breakaway.tables.read_ahead), while the other weights load.
+    Off by default. Tables cold, it cuts the first 2,048-token pass from 4.6 to
+    1.2 s; but when something else allocates while it reads (a 10 GB holder
+    started after load), macOS swapped 1.3 GB of anonymous memory rather than drop
+    the freshly read pages, which were evicted later anyway (no read-ahead: no swap).
     """
     path = Path(path)
     package = package_for(path)
