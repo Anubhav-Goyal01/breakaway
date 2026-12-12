@@ -182,3 +182,29 @@ def test_streams_add_norm_is_the_separate_ops(rows, compiled):
     for a, b in zip(separate(h, x, inject), fused(h, x, inject)):
         assert a.dtype == b.dtype and a.shape == b.shape
         assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 5])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_streams_mix_is_the_separate_ops(rows, compiled):
+    """sigmoid(gate) * streams, averaged over streams, bit for bit as
+    GatedResidual.read's separate ops."""
+    from breakaway.kernels.streams import mix_streams
+
+    mx.random.seed(10 + rows)
+    S, d = 4, 2048
+    gate = (3 * mx.random.normal((1, rows, S * d))).astype(mx.bfloat16)
+    normed = (2 * mx.random.normal((1, rows, S * d))).astype(mx.bfloat16)
+
+    def separate(gate, normed):
+        w = mx.sigmoid(gate).reshape(1, rows, S, d)
+        return (w * normed.reshape(1, rows, S, d)).mean(axis=-2)
+
+    def fused(gate, normed):
+        return mix_streams(gate, normed, d)
+
+    if compiled:
+        separate, fused = mx.compile(separate), mx.compile(fused)
+    a, b = separate(gate, normed), fused(gate, normed)
+    assert a.dtype == b.dtype and a.shape == b.shape
+    assert mx.array_equal(a, b).item(), mx.abs(a.astype(mx.float32) - b.astype(mx.float32)).max()

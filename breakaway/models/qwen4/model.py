@@ -642,24 +642,27 @@ class GatedResidual(nn.Module):
         """As __call__, after first adding a pending block output to the streams
         (residual: (x, inject), as _add_to_streams). Returns (h, mixed, inject),
         h being the streams after the add; inject is None without `inject`. With
-        kernels the add and the norm are one fused pass (kernels.streams)."""
-        if self.use_kernels and streams.fits(h, self.d):
+        kernels the add and the norm are one fused pass, and so is the mix
+        (kernels.streams); both bit-identical to the separate ops."""
+        fused = self.use_kernels and streams.fits(h, self.d)
+        if fused:
             h, normed = streams.add_and_norm_streams(h, self.hc_norm.weight, self.hc_norm.eps, self.d, *(residual or ()))
         else:
             if residual is not None:
                 h = _add_to_streams(h, *residual)
             normed = self.hc_norm(h)
         down = self.input_mix_weight_down(normed)
-        # Low-rank gate: one weight per stream per channel, in (0, 1).
+        # Low-rank gate: one weight per stream per channel, in (0, 1). The last hc
+        # outputs of the down projection: how strongly each stream takes the
+        # result, in (0, 2).
         w = nn.silu(down[..., : self.lowrank] / self.hc)
-        w = mx.sigmoid(self.input_mix_weight_up(w))
-        w = w.reshape(*w.shape[:-1], self.hc, self.d)
-        parts = normed.reshape(*normed.shape[:-1], self.hc, self.d)
-        mixed = (w * parts).mean(axis=-2)
-        if not self.inject:
-            return h, mixed, None
-        # The last hc outputs of the down projection: how strongly each stream takes the result, in (0, 2).
-        inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc)
+        inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc) if self.inject else None
+        gate = self.input_mix_weight_up(w)
+        if fused:
+            mixed = streams.mix_streams(gate, normed, self.d)
+        else:
+            w = mx.sigmoid(gate).reshape(*gate.shape[:-1], self.hc, self.d)
+            mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(axis=-2)
         return h, mixed, inject
 
 

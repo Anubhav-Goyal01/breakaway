@@ -114,3 +114,48 @@ def add_and_norm_streams(
         return h_new, normed
     (normed,) = _norm_only(inputs=[h, weight, eps_arr], output_shapes=[h.shape], output_dtypes=[h.dtype], **kw)
     return h, normed
+
+
+# The read's mix: mean over streams of sigmoid(gate) * normed stream, as the
+# separate ops round it: MLX's Sigmoid on the activation dtype
+# (mlx/backend/metal/kernels/unary_ops.h), a multiply, then the sum as MLX's
+# col_reduce_small does it for a short strided axis (one stream per thread, then
+# ((s0 + s1) + s2) + s3 in the activation dtype), then the mean's scale.
+_MIX_SOURCE = """
+    uint row = thread_position_in_grid.y;
+    uint c = thread_position_in_grid.x;
+    size_t base = size_t(row) * STREAMS * D + c;
+    T total = T(0);
+    for (int s = 0; s < STREAMS; s++) {
+        T g = gate[base + s * D];
+        T y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+        T w = (g < 0) ? y : 1 - y;
+        T part = w * normed[base + s * D];
+        total = (s == 0) ? T(0) + part : part + total;
+    }
+    out[size_t(row) * D + c] = total * scale[0];
+"""
+
+_mix = mx.fast.metal_kernel(
+    name="streams_mix",
+    input_names=["gate", "normed", "scale"],
+    output_names=["out"],
+    source=_MIX_SOURCE,
+)
+
+
+def mix_streams(gate: mx.array, normed: mx.array, d: int) -> mx.array:
+    """(sigmoid(gate) * normed) over (..., streams, d), averaged over streams:
+    gate, normed (..., streams * d). Returns (..., d)."""
+    streams = gate.shape[-1] // d
+    rows = gate.size // gate.shape[-1]
+    scale = mx.array([1 / streams], dtype=gate.dtype)
+    (out,) = _mix(
+        inputs=[gate, normed, scale],
+        template=[("T", gate.dtype), ("STREAMS", streams), ("D", d)],
+        grid=(d, rows, 1),
+        threadgroup=(min(d, 256), 1, 1),
+        output_shapes=[(*gate.shape[:-1], d)],
+        output_dtypes=[gate.dtype],
+    )
+    return out
