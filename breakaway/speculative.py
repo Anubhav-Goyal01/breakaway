@@ -144,6 +144,17 @@ def greedy(model, prompt: mx.array, n: int, cache=None, chunk: int = 512) -> lis
     return out
 
 
+def _mark(cache):
+    """What a rollback needs: the cache's arrays (references, not copies), position
+    and pending kept steps."""
+    return cache.arrays(), cache.position, cache.pending
+
+
+def _back(cache, mark) -> None:
+    arrays, cache.position, cache.pending = mark
+    cache.set_arrays(arrays)
+
+
 def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_cache=None, chunk: int = 512):
     """n tokens after `prompt` (1, P) by greedy speculative decoding. Returns
     (tokens, Stats)."""
@@ -158,26 +169,48 @@ def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_c
             mx.eval(head.forward(prompt[:, s + 1 : s + 1 + rows], head_cache, inputs=(hidden[:, :rows],)))
         mx.eval(logits, hidden)
     t = mx.argmax(logits[:, -1], axis=-1)[:, None]
-    pending_h, pending_ids = hidden[:, -1:], t  # head rows not written yet
     stats = Stats()
     out = [t.item()]
-    while len(out) < n:
+
+    def round_(t, pending_h, pending_ids):
+        """Guess one token, then check [t, guess] in one call: built, not evaluated."""
         d = mx.argmax(head.forward(pending_ids, head_cache, inputs=(pending_h,))[:, -1], axis=-1)[:, None]
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
-        picks = mx.argmax(logits, axis=-1)  # (1, 2): after t, after d
-        mx.eval(d, picks)  # the one wait per round: d alone would submit the head, wait, then the check
+        return d, mx.argmax(logits, axis=-1), hidden  # picks (1, 2): after t, after d
+
+    # Pipelined: while the GPU runs a round, the host builds the round that follows
+    # if the guess is accepted (most rounds); on a reject it rolls both caches back
+    # and builds the other one. The host waits once per round.
+    cur = round_(t, hidden[:, -1:], t)  # the head's pending row: the prompt's last
+    mx.async_eval(cur[:2])
+    while len(out) < n:
+        d, picks, hidden = cur
+        nxt = None
+        if len(out) + 2 < n:
+            mark = _mark(cache), _mark(head_cache)
+            t2 = picks[:, 1:]
+            nxt = round_(t2, hidden, mx.concatenate([d, t2], axis=1))
+        mx.eval(d, picks)  # the one wait per round
         d_val, (a0, a1) = d.item(), picks[0].tolist()
         stats.rounds += 1
         if a0 == d_val:
             stats.accepted += 1
             out += [d_val, a1]
-            t = picks[:, 1:]
-            pending_h, pending_ids = hidden, mx.concatenate([d, t], axis=1)
+            if nxt is None:
+                break
+            mark = None  # no rollback: drop the second reference to every cache array
+            cur = nxt
         else:
-            model.keep(cache, 1)
             out.append(a0)
-            t = picks[:, :1]
-            pending_h, pending_ids = hidden[:, :1], t
+            if nxt is not None:
+                _back(cache, mark[0])
+                _back(head_cache, mark[1])
+            if len(out) >= n:
+                break
+            model.keep(cache, 1)
+            t1 = picks[:, :1]
+            cur = round_(t1, hidden[:, :1], t1)
+        mx.async_eval(cur[:2])
     stats.tokens = out[:n]
     return stats.tokens, stats
 
