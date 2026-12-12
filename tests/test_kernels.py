@@ -102,3 +102,25 @@ def test_packed_prompt_kernel_is_the_references():
         y1, s1 = delta_rule_kernel(q, k, v, decay, beta, state)
         y2, s2 = gated_delta_kernel(q, k, v, decay, beta, state)
         assert mx.array_equal(y1, y2).item() and mx.array_equal(s1, s2).item(), T
+
+
+@pytest.mark.parametrize("variant", ["tensor_ops", "simdgroup_matrix"])
+@pytest.mark.parametrize("L,N,topk", [(1, 300, 64), (17, 4096, 2048), (512, 9000, 2048), (64, 70000, 2048)])
+def test_indexed_attention_is_the_references(variant, L, N, topk):
+    """Our port of the sparse attention kernel against mlx-lm's own, bit for bit, at
+    Qwen4's QSA sizes (16 heads over 2 kv heads, head_dim 256), with skipped (-1) slots."""
+    ref_kernels = pytest.importorskip("mlx_lm.kernels.sparse_attention")
+    from breakaway.kernels import indexed_attention as ours
+
+    if not ours.is_available(variant):
+        pytest.skip(f"{variant} not available on this device")
+    mx.random.seed(L + N)
+    q = (mx.random.normal((16, L, 256)) * 0.5).astype(mx.bfloat16)
+    k = (mx.random.normal((2, N, 256)) * 0.5).astype(mx.bfloat16)
+    v = mx.random.normal((2, N, 256)).astype(mx.bfloat16)
+    idx = mx.random.randint(0, N, (L, topk))
+    idx = mx.where(mx.random.uniform(shape=(L, topk)) < 0.1, -1, idx)  # skipped slots
+    a = ours.indexed_attention(q, k, v, idx, 0.0625, variant=variant)
+    b = ref_kernels.indexed_attention(q, k, v, idx, 0.0625, variant=variant)
+    assert a is not None and b is not None
+    assert mx.array_equal(a, b).item()

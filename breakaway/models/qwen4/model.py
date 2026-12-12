@@ -21,6 +21,7 @@ import mlx.nn as nn
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear
 
 from breakaway.kernels.delta_rule import delta_rule_kernel
+from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.runtime import Runtime
 
 from . import ngram
@@ -263,8 +264,9 @@ def _write(buf: mx.array, x: mx.array, start: int, axis: int) -> mx.array:
 class Attention(nn.Module):
     """QSA: grouped-query attention over the positions the indexer picks."""
 
-    def __init__(self, c: Qwen4Config):
+    def __init__(self, c: Qwen4Config, use_kernels: bool = True):
         super().__init__()
+        self.use_kernels = use_kernels
         q = (c.group_size, c.bits)
         # q_proj also carries the output gate, hence the factor 2.
         self.q_proj = QLinear(c.hidden_size, 2 * c.num_attention_heads * c.head_dim, *q)
@@ -323,11 +325,23 @@ class Attention(nn.Module):
         elif S == 1:
             out = self._attend_selected(q, k, v, *selection)
         else:
-            out = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=self.scale, mask=_selection_mask(*selection, k.shape[2])
-            )
+            out = self._attend_selections(q, st, k, v, *selection)
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
         return self.o_proj(out * mx.sigmoid(gate))
+
+    def _attend_selections(self, q, st, k, v, tok, valid):
+        """Several queries, each over its own selection. With kernels: one kernel that
+        reads only the selected rows of the cache buffers (indexed_attention), so cost
+        follows the selection, not the context. Otherwise (or where the kernel does
+        not apply): attention over every row with the selection as a dense mask."""
+        if self.use_kernels and q.shape[0] == 1:
+            idx = mx.where(valid, tok, -1)[0]  # the kernel skips -1
+            out = indexed_attention(q[0], st.keys[0], st.values[0], idx, self.scale)
+            if out is not None:
+                return out[None]
+        return mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=self.scale, mask=_selection_mask(tok, valid, k.shape[2])
+        )
 
     def _decode(self, x: mx.array, st: AttentionState, pos: mx.array, n_blocks: int) -> mx.array:
         """S tokens at positions pos.. (pos an array; S is small: one token, or a few
@@ -579,7 +593,7 @@ class DecoderLayer(nn.Module):
         if self.kind == "linear_attention":
             self.linear_attn = GatedDeltaNet(c, options.use_kernels)
         else:
-            self.self_attn = Attention(c)
+            self.self_attn = Attention(c, options.use_kernels)
         self.mlp = MoE(c)
         if table_rows is not None:
             self.ple = PLE(c, table_rows, c.ple_layer_ids.index(index + 1))

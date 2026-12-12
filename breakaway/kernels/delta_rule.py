@@ -85,7 +85,8 @@ ROWS_PER_THREADGROUP = 4
 # thread keeps 32 contiguous values; a token's dot products reduce inside the
 # thread first, then across only 4 lanes. The reduction order is written out
 # (four 4-element chains, a pairwise tree, then shuffles xor 1 and 2), so the
-# result is the reference's, bit for bit.
+# result is the reference's, bit for bit. Ported from mlx-lm's kernels/gated_delta.py
+# (commit 7b35ab5; MIT License, Copyright (c) 2023 Apple Inc.).
 _PACKED_SOURCE = """
     const int T = q_shape[1];
     constexpr int LANES = 4;                               // threads per row
