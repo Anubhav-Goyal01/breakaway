@@ -9,7 +9,8 @@ like other weights they take that much RAM. Mapped instead:
   wraps a pointer without copying only if it is a multiple of the element size,
   and safetensors offsets often are not (in Qwen4's checkpoint, 25 of the 48 table
   tensors; wrapped as their own dtype those were silently copied, 7.3 GB). Rows
-  are viewed as the table's dtype after they are gathered (`take_rows`). Only the
+  are viewed as the table's dtype after they are gathered (`take_rows`). (MLX wraps
+  without a copy on Metal only; its Linux CPU build copies.) Only the
   pages tokens touch are read in, as the file's page cache: not wired, not process
   memory, and droppable.
 - under moderate pressure the kernel still prefers to keep recently-read pages and
