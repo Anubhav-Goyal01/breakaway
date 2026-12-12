@@ -2,12 +2,9 @@
   "about": "Two-token guess-checking calls (Runtime.forward(..., keep_steps=True), as speculative decoding runs them, without exact_short_calls) against one-token calls, teacher-forced on tests/data/long_eval_ids.json at `windows` ([start, positions]). Per position: whether the argmax differs, and the one-token call's top-1 minus top-2 logit (its margin). tests/test_short_calls.py asserts the largest flipped margin is within allowed_margin.",
   "measured": {
     "positions": 2600,
-    "max_abs_logit_diff_median": 0.8251953125,
-    "max_abs_logit_diff_p99": 3.0537109375,
-    "argmax_flips": 35,
+    "argmax_flips": 46,
     "largest_margin_flipped": 1.0,
-    "next_largest_margin_flipped": 0.5625,
-    "on": "2026-12-12, 9033808 + packed delta-rule kernel at every T + prompt chunks of 2,048 + per-row indexer in checking calls (verify-margin-rowindexer.log). Before those (d842b98): 40 flips, largest 1.625."
+    "on": "2026-12-12, 29857b3 + router scores per row in checking calls (tests-rrows-rest.log): 46 flips, largest 1.0. Before: 35 flips, largest 1.0 (packed delta rule at every T, chunks of 2,048, per-row indexer); d842b98: 40 flips, largest 1.625."
   },
   "floor": {
     "about": "The reference against itself, its kernels on vs off, one-token calls, teacher-forced on the same 2,600 positions; each cache fed its prompt with its own setting in 2,048-token chunks. Margin: the kernels-on call's top-1 minus top-2 logit.",

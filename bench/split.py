@@ -10,7 +10,12 @@ decode loop only GPU time is on the critical path.
 Timing parts in isolation overstates small ones: each isolated run pays fixed
 launch and wait costs that the real step shares.
 
-usage: python bench/split.py MODEL_DIR [--prompt N] [--rounds R]
+--tokens 2: each step is a two-token call with hidden states (a checking call
+without keep_steps: the stand-ins do not record steps),
+as speculative decoding runs it; compare with the default one-token step to see
+what the second row costs per part.
+
+usage: python bench/split.py MODEL_DIR [--prompt N] [--rounds R] [--tokens T]
 """
 
 import argparse
@@ -116,7 +121,7 @@ STANDINS = {
     "deltanet (whole)": lambda: patch(Q.GatedDeltaNet, "__call__", lambda self, x, st: x),
     "attention (whole)": lambda: patch(Q.Attention, "__call__", lambda self, x, st, pos, n_blocks=0: x),
     "moe (whole)": lambda: patch(Q.MoE, "__call__", lambda self, x: x),
-    "moe routed experts": lambda: patch(Q.Experts, "__call__", lambda self, x, idx: mx.broadcast_to(
+    "moe routed experts": lambda: patch(Q.Experts, "__call__", lambda self, x, idx, *rest: mx.broadcast_to(
         x, (*idx.shape, 1, x.shape[-1]))),
     "hyper-connections": lambda: patch(Q.GatedResidual, "read", hc_standin),
     "ple": lambda: patch(Q.PLE, "__call__", lambda self, h, ids, st: mx.zeros_like(h)),
@@ -129,12 +134,14 @@ def main():
     a.add_argument("--prompt", type=int, default=2016)
     a.add_argument("--rounds", type=int, default=6)
     a.add_argument("--steps", type=int, default=20)
+    a.add_argument("--tokens", type=int, default=1)
     args = a.parse_args()
     model = load(Path(args.model_dir))
     config = json.loads((Path(args.model_dir) / "config.json").read_text())
     NGRAM_DIM[0] = config.get("text_config", config)["ple_embed_dim"]
     ids = mx.array(json.loads((REPO / "tests/data/eval_ids.json").read_text())[: args.prompt])[None]
-    cache = model.make_cache(args.prompt + 256)
+    T = args.tokens
+    cache = model.make_cache(args.prompt + T * args.steps + 256)
     y = mx.argmax(model.forward(ids, cache)[:, -1], -1)[:, None]
     mx.eval(y)
     mx.clear_cache()
@@ -148,10 +155,14 @@ def main():
             with ctx():
                 model.clear_compiled()  # the step is traced with whatever code is patched in
                 model.restore(cache, start)
-                tok = y
+                tok = mx.repeat(y, T, axis=1)
                 for i in range(args.steps):
                     t0 = time.perf_counter()
-                    nxt = mx.argmax(model.forward(tok, cache)[:, -1], -1)[:, None]
+                    if T == 1:
+                        nxt = mx.argmax(model.forward(tok, cache)[:, -1], -1)[:, None]
+                    else:
+                        logits, hidden = model.forward(tok, cache, with_hidden=True)  # keep_steps: stand-ins skip recording steps (it costs ~0.3 ms)
+                        nxt = mx.argmax(logits, -1)
                     t1 = time.perf_counter()
                     mx.eval(nxt)
                     t2 = time.perf_counter()
@@ -161,7 +172,7 @@ def main():
                     tok = nxt
     med = {n: (statistics.median(build[n]) * 1e3, statistics.median(gpu[n]) * 1e3) for n in variants}
     b0, g0 = med["full step"]
-    print(f"position {args.prompt}, median of {args.rounds} interleaved rounds x {args.steps - 3} steps")
+    print(f"tokens per call {T}, position {args.prompt}, median of {args.rounds} interleaved rounds x {args.steps - 3} steps")
     print(f"{'':22s} {'build ms':>9s} {'gpu ms':>8s} {'gpu saved':>10s}")
     print(f"{'full step':22s} {b0:9.2f} {g0:8.2f}")
     for name in sorted(STANDINS, key=lambda n: med[n][1]):

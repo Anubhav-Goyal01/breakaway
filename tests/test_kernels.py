@@ -408,3 +408,17 @@ def test_router_logits_are_the_float32_matmul(scale, compiled):
         assert logits_fit(x, w)
         a, b = separate(x), fused(x)
         assert a.shape == b.shape and mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("rows", [2, 3, 16])
+def test_router_logits_score_each_token_as_alone(rows):
+    """Several tokens: each row's scores bit for bit what a one-token call gives."""
+    from breakaway.kernels.router import logits, logits_fit
+
+    mx.random.seed(90 + rows)
+    w = (mx.random.normal((256, 2048)) * 0.02).astype(mx.bfloat16)
+    w32 = w.astype(mx.float32).T
+    x = mx.random.normal((1, rows, 2048)).astype(mx.bfloat16)
+    assert logits_fit(x, w)
+    alone = mx.concatenate([x[:, i : i + 1].astype(mx.float32) @ w32 for i in range(rows)], axis=1)
+    assert mx.array_equal(logits(x, w), alone).item()

@@ -144,8 +144,11 @@ def route(scores: mx.array, k: int, stacked: bool = False):
 # for that call (mlx/backend/metal/kernels/gemv.h GEMVKernel and its dispatch in
 # mlx/backend/metal/matmul.cpp, MLX v0.32.5, MIT, Copyright Apple Inc.): four
 # simdgroups per threadgroup, four rows per simdgroup, each lane four columns
-# per 128-wide step, accumulated in float, then shuffle-down sums. Only for one
-# row: at two or more MLX takes a matrix-matrix kernel with another order.
+# per 128-wide step, accumulated in float, then shuffle-down sums. Several tokens
+# (a short checking call) are scored each as its own one-token call would be:
+# MLX's matmul takes a matrix-matrix kernel there, slower (a float32 GEMM, about
+# 37 us a layer at two rows) and rounded otherwise; per row is what
+# exact_short_calls computes (breakaway.runtime.one_row_at_a_time).
 _LOGITS_SOURCE = """
     constexpr int TM = 4, TN = 4, SN = 32, BLOCK_N = SN * TN;
     uint lane = thread_index_in_simdgroup;
@@ -156,6 +159,9 @@ _LOGITS_SOURCE = """
     }
     out_row = out_row + TM <= E ? out_row : E - TM;
     const device T* mat = w + size_t(out_row) * D;
+    uint tok = threadgroup_position_in_grid.y;
+    x += size_t(tok) * D;
+    logits += size_t(tok) * E;
     float result[TM] = {0};
     float inter[TN];
     float v_coeff[TN];
@@ -198,24 +204,28 @@ _logits_kernel = mx.fast.metal_kernel(
 _BM = 4  # simdgroups per threadgroup, as MLX dispatches for fewer than 4,096 outputs
 
 
+# Calls of up to this many tokens are scored per row (checking calls).
+LOGITS_ROWS = 16
+
+
 def logits_fit(x: mx.array, w: mx.array) -> bool:
-    """One token; MLX's dispatch for it as above (no leftover columns, at least
-    four outputs, the narrow-K and long-K variants excluded)."""
+    """At most LOGITS_ROWS tokens; MLX's one-token dispatch as above (no leftover
+    columns, at least four outputs, the narrow-K and long-K variants excluded)."""
     E, D = w.shape
     return (
-        x.size == D and D % 128 == 0 and E % 4 == 0 and 64 < D < 16 * E and E < 4096
+        x.shape[-1] == D and x.size // D <= LOGITS_ROWS and D % 128 == 0 and E % 4 == 0 and 64 < D < 16 * E and E < 4096
         and w.dtype in (mx.bfloat16, mx.float16, mx.float32)
     )
 
 
 def logits(x: mx.array, w: mx.array) -> mx.array:
-    """x (..., d) holding one token, w (E, d): x.astype(float32) @ w.astype(float32).T,
-    (..., E) float32, bit for bit as MLX's gemv computes it."""
+    """x (..., d), w (E, d): x.astype(float32) @ w.astype(float32).T, (..., E)
+    float32, each token bit for bit as MLX's gemv computes it for that token alone."""
     E, D = w.shape
     return _logits_kernel(
         inputs=[x, w],
         template=[("T", w.dtype), ("E", E), ("D", D), ("BM", _BM)],
-        grid=(32 * _BM * -(-E // (_BM * 4)), 1, 1),
+        grid=(32 * _BM * -(-E // (_BM * 4)), x.size // D, 1),
         threadgroup=(32 * _BM, 1, 1),
         output_shapes=[(*x.shape[:-1], E)],
         output_dtypes=[mx.float32],
