@@ -43,7 +43,10 @@ class LanguageModel(Protocol):
         """Put the cache back to the snapshot's position and state."""
 
 
-def prefill(model: LanguageModel, tokens: mx.array, cache: Cache, chunk: int = 512) -> mx.array:
+PREFILL_CHUNK = 2048
+
+
+def prefill(model: LanguageModel, tokens: mx.array, cache: Cache, chunk: int = PREFILL_CHUNK) -> mx.array:
     """Run a prompt (1, S) through `forward` in chunks of `chunk` tokens and return the
     logits for its last position (1, 1, vocab).
 
@@ -51,6 +54,11 @@ def prefill(model: LanguageModel, tokens: mx.array, cache: Cache, chunk: int = 5
     (about 1 MB per token for Qwen4), so peak memory grows with prompt length.
     Chunks bound it. Each chunk is evaluated before the next is built; left lazy,
     the whole prompt's graph would be held at once and nothing would be saved.
+
+    2,048 (Qwen4, M5 Pro, 5 interleaved rounds): 1,566 / 1,440 tok/s at 8K / 32K,
+    against 1,136 / 1,139 at 512 and 1,631 / 1,366 at 4,096; peak above the
+    weights 2.9 / 3.2 GB (512: 1.0 / 1.8; 4,096: 4.4 / 5.0). mlx-lm's generate
+    also feeds 2,048, so the long quality test compares like with like.
     """
     if chunk < 1:
         raise ValueError("chunk must be at least 1")

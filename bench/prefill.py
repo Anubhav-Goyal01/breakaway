@@ -14,7 +14,7 @@ than compilation. Track 8K and 16K as the headline numbers.
 --engine reference runs mlx-lm on the same prompts, in chunks of --chunk tokens
 (mlx-lm's own generate uses 2,048).
 
-usage: python bench/prefill.py MODEL_DIR [--engine ours|reference] [--lengths 8192 16384] [--chunk 512]
+usage: python bench/prefill.py MODEL_DIR [--engine ours|reference] [--lengths 8192 16384] [--chunk 2048]
 """
 
 import argparse
@@ -30,7 +30,7 @@ import mlx.core as mx
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from breakaway.engine import prefill  # noqa: E402
+from breakaway.engine import PREFILL_CHUNK, prefill  # noqa: E402
 from breakaway.load import load  # noqa: E402
 from tests.reference import DATA  # noqa: E402
 
@@ -45,7 +45,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model_dir")
     p.add_argument("--lengths", type=int, nargs="+", default=[8192, 16384])
-    p.add_argument("--chunk", type=int, default=512, help="tokens per forward call; 0 = whole prompt")
+    p.add_argument("--chunk", type=int, default=PREFILL_CHUNK, help="tokens per forward call; 0 = whole prompt")
     p.add_argument("--max-len", type=int, default=32768)
     p.add_argument("--engine", default="ours", choices=["ours", "reference"])
     args = p.parse_args()

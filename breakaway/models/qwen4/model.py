@@ -30,6 +30,7 @@ from breakaway.runtime import (
     keeping_steps,
     one_row_at_a_time,
     record_steps,
+    rows_apart,
     returning_hidden,
     window_steps,
 )
@@ -123,7 +124,7 @@ class GatedDeltaNet(nn.Module):
             out, state.state, steps = rule(q, k, v, decay, beta, state.state)
             record_steps(state, "state", steps)
         else:
-            rule = partial(delta_rule_kernel, packed=not one_row_at_a_time()) if self.use_kernels else delta_rule
+            rule = delta_rule_kernel if self.use_kernels else delta_rule
             out, state.state = rule(q, k, v, decay, beta, state.state)
         out = mx.fast.rms_norm(out, self.norm.weight, self.norm.eps)
         out = (out * self.gate_act(z.astype(mx.float32))).astype(x.dtype)
@@ -411,7 +412,12 @@ class Attention(nn.Module):
         q, k, v, gate = self._qkv(x, pos)
         st.keys = mx.slice_update(st.keys, k, pos, axes=(2,))
         st.values = mx.slice_update(st.values, v, pos, axes=(2,))
-        selection = self.indexer.decode(x, st, pos, n_blocks)
+        # Checking guesses (keeping steps), the indexer scores and picks per row, as
+        # one-token calls do: picking blocks is a discrete choice, and near-tied
+        # block scores rounded for a two-row call can pick other blocks (measured:
+        # the largest flipped margin in checking calls, 1.625 at 33,448).
+        with rows_apart(keeping_steps() and S > 1):
+            selection = self.indexer.decode(x, st, pos, n_blocks)
         if selection is None:
             # Within the budget: every past token, as plain attention over the first
             # `budget` rows with the rest masked (causally for several tokens).

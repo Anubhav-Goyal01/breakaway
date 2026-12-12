@@ -94,7 +94,8 @@ def test_short_context_within_noise_floor(pair):
 def test_long_context_within_noise_floor(pair):
     """Windows of 300 one-token steps at 8K, 16K, 32K and 64K of a code-heavy text,
     where the indexer's sparse selection and the cache's growth do the real work.
-    The prompt pass goes through breakaway.engine.prefill (chunks of 512), the cache
+    The prompt pass goes through breakaway.engine.prefill (its default chunks, 2,048,
+    as the reference is fed), the cache
     starts at one band and grows. Floor and bar frozen in data/noise_floor_long.json
     (tools/measure_long_floor.py): top-1 and KL pooled over the windows, perplexity
     per window (pooled, a window that rises cancels one that falls). Passing it is

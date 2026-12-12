@@ -111,7 +111,9 @@ _steps_kernel = mx.fast.metal_kernel(
 
 ROWS_PER_THREADGROUP = 4
 
-# Prompt passes (T > 1) use a packed layout, ported from the pinned mlx-lm
+# Every call the layout fits uses a packed layout (one-token calls too, as the
+# reference does: with the per-row kernel at T = 1, decode drifted from the
+# reference's, and long-context windows showed it), ported from the pinned mlx-lm
 # (kernels/gated_delta.py, the packed "btree" kernel). With one SIMD group per
 # row, each thread holds only Dk / 32 = 4 values and every token pays two full
 # 32-lane reductions. Packed: LANES threads own a row, 32 / LANES rows per SIMD
@@ -228,6 +230,33 @@ _packed_kernel = mx.fast.metal_kernel(
     header=_PAIRWISE,
 )
 
+# The packed kernel that also writes the state after each token but the last
+# (steps[t]: after token t + 1), as _steps_kernel does for the per-row layout. The
+# state stays in float32 registers between tokens, so steps[t] equals t + 1
+# one-token calls of the packed kernel, bit for bit.
+_packed_steps_kernel = mx.fast.metal_kernel(
+    name="gated_delta_rule_packed_steps",
+    input_names=["q", "k", "v", "g", "beta", "state_in"],
+    output_names=["y", "state_out", "steps"],
+    source=_PACKED_SOURCE.replace(
+        """        if (sub == 0) {
+            y_[i] = static_cast<OutT>(yv);
+        }
+""",
+        """        if (sub == 0) {
+            y_[i] = static_cast<OutT>(yv);
+        }
+        if (t < T - 1) {
+            device StateT* s_step = steps + (((size_t)t * state_in_shape[0] * Hv + n) * Dv + i) * Dk + sub * N;
+            for (int j = 0; j < N; j++) {
+                s_step[j] = static_cast<StateT>(s[j]);
+            }
+        }
+""",
+    ),
+    header=_PAIRWISE,
+)
+
 
 def packed_lanes(Dk: int, Dv: int) -> int | None:
     """Threads per row for the packed kernel at this shape: the measured setting,
@@ -247,7 +276,7 @@ def lanes_fit(lanes: int, Dk: int, Dv: int) -> bool:
 
 
 def _packed_fits(q, v, decay, state_dtype) -> bool:
-    return (q.shape[1] > 1 and packed_lanes(q.shape[-1], v.shape[-1]) is not None
+    return (packed_lanes(q.shape[-1], v.shape[-1]) is not None
             and decay.dtype == mx.float32 and state_dtype == mx.float32)
 
 
@@ -289,14 +318,26 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, packe
 
 
 def delta_rule_steps_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
-    """delta_rule_kernel on the per-row kernel, for short calls (T >= 2) that may
-    keep only their first tokens. Returns y, the new state, and steps
-    (T - 1, B, Hv, Dv, Dk): the state after each token but the last."""
+    """delta_rule_kernel for short calls (T >= 2) that may keep only their first
+    tokens, on the same layout one-token calls use (packed where it fits). Returns
+    y, the new state, and steps (T - 1, B, Hv, Dv, Dk): the state after each token
+    but the last."""
     B, T, Hk, Dk = q.shape
     Hv, Dv = v.shape[-2:]
     assert T >= 2 and Dk % 32 == 0 and Hv % Hk == 0
     if state is None:
         state = mx.zeros((B, Hv, Dv, Dk), dtype=state_dtype)
+    if _packed_fits(q, v, decay, state_dtype):
+        lanes = packed_lanes(Dk, Dv)
+        return tuple(_packed_steps_kernel(
+            inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
+            template=[("InT", q.dtype), ("OutT", q.dtype), ("BetaT", beta.dtype), ("StateT", state_dtype),
+                      ("LANES", lanes), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
+            grid=(32, Dv // (32 // lanes), B * Hv),
+            threadgroup=(32, 2, 1),
+            output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk), (T - 1, B, Hv, Dv, Dk)],
+            output_dtypes=[q.dtype, state_dtype, state_dtype],
+        ))
     return tuple(_steps_kernel(
         inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
         template=[("OutT", q.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],

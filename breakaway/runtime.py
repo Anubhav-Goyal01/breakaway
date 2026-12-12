@@ -37,6 +37,7 @@ MemoryError instead of growing into swap. So the practical limit is the machine'
 free memory, not a number fixed when the cache is made.
 """
 
+import contextlib
 import contextvars
 import functools
 import os
@@ -99,6 +100,18 @@ def index_range(start: int, stop: int | None = None, step: int = 1) -> mx.array:
     out = mx.arange(start, stop, step, dtype=mx.int32) if stop is not None else mx.arange(start, dtype=mx.int32)
     mx.eval(out)
     return out
+
+
+@contextlib.contextmanager
+def rows_apart(on: bool = True):
+    """Within this block, build as one_row_at_a_time() calls do (each row as a
+    one-token call computes it), if `on`. For parts of a call whose output must
+    not depend on the row count while the rest stays batched."""
+    token = _ROWWISE.set(on or _ROWWISE.get())
+    try:
+        yield
+    finally:
+        _ROWWISE.reset(token)
 
 
 # Set while a call must also return the model's hidden state per token

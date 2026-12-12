@@ -84,15 +84,16 @@ def test_delta_rule_kernel_bf16_state_storage():
         assert mx_rel <= lim["max_rel"] and mean_rel <= lim["mean_rel"], (what, mx_rel, mean_rel)
 
 
-def test_packed_prompt_kernel_is_the_references():
-    """Prompt passes (T > 1) use the packed layout ported from the pinned mlx-lm:
-    bit-identical to its packed kernel, y and state, at several lengths."""
+def test_packed_kernel_is_the_references():
+    """Every call uses the packed layout ported from the pinned mlx-lm, one-token
+    calls included (as the reference): bit-identical to its packed kernel, y and
+    state, at several lengths."""
     from mlx_lm.kernels.gated_delta import gated_delta_kernel
 
     from breakaway.kernels.delta_rule import delta_rule_kernel
 
     mx.random.seed(2)
-    for T in (2, 3, 64, 513):
+    for T in (1, 2, 3, 64, 513):
         q = (mx.random.normal((1, T, 16, 128)) * 0.01).astype(mx.bfloat16)
         k = (mx.random.normal((1, T, 16, 128)) / 128).astype(mx.bfloat16)
         v = mx.random.normal((1, T, 32, 128)).astype(mx.bfloat16)
@@ -163,7 +164,8 @@ def test_indexed_attention_is_the_references(variant, L, N, topk):
 @pytest.mark.parametrize("T", [2, 3, 4, 16])
 def test_steps_kernel_equals_chained_one_token_calls(T):
     """The stepped kernel's output, final state and state after each token equal
-    T one-token calls of the same kernel chained, bit for bit."""
+    T one-token calls chained, bit for bit (all on the packed layout at Qwen4's
+    shape)."""
     from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 
     mx.random.seed(T)
@@ -174,6 +176,7 @@ def test_steps_kernel_equals_chained_one_token_calls(T):
     b = mx.random.uniform(0, 1, (1, T, 32)).astype(mx.bfloat16)
     s0 = mx.random.normal((1, 32, 128, 128)) * 0.1
     y, final, steps = delta_rule_steps_kernel(q, k, v, g, b, s0)
+    y_all, final_all = delta_rule_kernel(q, k, v, g, b, s0)
     s, ys, states = s0, [], []
     for t in range(T):
         yt, s = delta_rule_kernel(q[:, t : t + 1], k[:, t : t + 1], v[:, t : t + 1], g[:, t : t + 1], b[:, t : t + 1], s)
@@ -181,6 +184,8 @@ def test_steps_kernel_equals_chained_one_token_calls(T):
         states.append(s)
     assert mx.array_equal(y, mx.concatenate(ys, axis=1)).item()
     assert mx.array_equal(final, states[-1]).item()
+    # one call of T tokens (prompt passes, exact short calls) equals them too
+    assert mx.array_equal(y_all, y).item() and mx.array_equal(final_all, final).item()
     for t in range(T - 1):
         assert mx.array_equal(steps[t], states[t]).item(), t
 
