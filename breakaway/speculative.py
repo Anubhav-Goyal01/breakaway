@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 
 import mlx.core as mx
 
+from breakaway.engine import PREFILL_CHUNK
+
 
 @dataclass(frozen=True)
 class Sampling:
@@ -125,7 +127,7 @@ class Stats:
         return self.accepted / self.rounds if self.rounds else 0.0
 
 
-def greedy(model, prompt: mx.array, n: int, cache=None, chunk: int = 512) -> list[int]:
+def greedy(model, prompt: mx.array, n: int, cache=None, chunk: int = PREFILL_CHUNK) -> list[int]:
     """Plain greedy decoding, pipelined (the next step is queued before waiting):
     n tokens after `prompt` (1, P)."""
     cache = cache or model.make_cache()
@@ -155,7 +157,7 @@ def _back(cache, mark) -> None:
     cache.set_arrays(arrays)
 
 
-def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_cache=None, chunk: int = 512):
+def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK):
     """n tokens after `prompt` (1, P) by greedy speculative decoding. Returns
     (tokens, Stats)."""
     cache = cache or model.make_cache()
@@ -215,7 +217,7 @@ def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_c
     return stats.tokens, stats
 
 
-def sample(model, prompt: mx.array, n: int, sampling: Sampling = Sampling(), cache=None, chunk: int = 512, seed=0):
+def sample(model, prompt: mx.array, n: int, sampling: Sampling = Sampling(), cache=None, chunk: int = PREFILL_CHUNK, seed=0):
     """Plain sampling, pipelined: n tokens after `prompt` (1, P)."""
     cache = cache or model.make_cache()
     key = mx.random.key(seed)
@@ -237,7 +239,7 @@ def sample(model, prompt: mx.array, n: int, sampling: Sampling = Sampling(), cac
 
 def speculative_sample(
     model, head, prompt: mx.array, n: int, sampling: Sampling = Sampling(), cache=None, head_cache=None,
-    chunk: int = 512, seed=0,
+    chunk: int = PREFILL_CHUNK, seed=0,
 ):
     """n tokens after `prompt` (1, P) by speculative sampling with one guess per
     round: each emitted token is distributed exactly as plain sampling's. The head
