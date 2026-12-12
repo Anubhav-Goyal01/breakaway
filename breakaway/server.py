@@ -445,25 +445,25 @@ class Engine:
         rest = lambda t, done: plain(mx.array([[t]]), n - done, seed + 1)
         return sp.with_fallback(spec, rest, self._losing(P, "sample" if sampling else "greedy"), stats), hit
 
-    def _losing(self, P: int, mode: str, window: int = 64, every: int = 16, slack: float = 1.05):
+    def _losing(self, P: int, mode: str, window: int = 64, every: int = 16, slack: float = 1.0, checks: int = 1):
         """losing() for with_fallback: whether the last `window` tokens took longer
-        than `slack` times a plain step at this position (plain_ms).
-
-        slack: calibration reads plain steps 3-5% faster than plain decoding runs
-        in a request (fallback-ab-calib4.log: 12.78 vs 13.20 ms sampled at 16K,
-        12.49 vs 13.09 at 2K). Where speculation loses it loses by ~13%
-        (short-context-ab.log), where it wins it wins by 10% or more."""
-        times, count = [], 0
+        than `slack` times a plain step at this position (plain_ms), at `checks`
+        checks in a row. Two in a row cut wrong fallbacks on winning text but let a
+        losing prompt lose ~10 rounds longer (fallback-ab-checks2.log). Where
+        speculation loses it loses by ~13% (short-context-ab.log), where it wins it
+        wins by 10% or more."""
+        times, count, slow = [], 0, 0
 
         def losing() -> bool:
-            nonlocal count
+            nonlocal count, slow
             times.append(time.perf_counter())
             del times[: -window - 1]
             count += 1
             if len(times) <= window or count % every:
                 return False
             per_token = (times[-1] - times[0]) / window
-            return per_token > slack * self.plain_ms(P + count, mode) / 1e3
+            slow = slow + 1 if per_token > slack * self.plain_ms(P + count, mode) / 1e3 else 0
+            return slow >= checks
 
         return losing
 
@@ -475,7 +475,10 @@ class Engine:
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
-        mx, n = self.mx, steps + 8
+        # 8 warm-up steps, the timed ones, then 8 more the stream must still queue:
+        # a pipelined stream's last steps come free (nothing is queued after them),
+        # and timing them read plain steps ~3% fast (stream-drift.log).
+        mx, n = self.mx, steps + 16
         positions = [p for p in positions if p + n < self.max_len]
         self.plain_points = {"greedy": [], "sample": []}
         cache = self.model.make_cache(max(positions) + n + 1)
