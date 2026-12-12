@@ -31,6 +31,7 @@ import json
 import queue
 import re
 import secrets
+import statistics
 import threading
 import time
 from dataclasses import dataclass, field
@@ -368,6 +369,15 @@ class Engine:
         inf = [(0, float("inf"))]  # speculation never loses until calibrate()
         self.plain_points = {"greedy": inf, "sample": inf}
 
+    def _evict(self) -> None:
+        """Down to `keep` snapshots: first the ends of earlier prompts (a later
+        prompt extends them, and its end is kept), oldest first, then the shortest.
+        Snapshots at chunk multiples outlive turn ends: they are what a new
+        conversation with the same system prompt or document reuses."""
+        while len(self.entries) > max(self.keep, 0):
+            ends = [e for e in self.entries[:-1] if len(e.ids) % self.chunk]
+            self.entries.remove(ends[0] if ends else self.entries[0])
+
     def _head_snapshot(self):
         return self.head.snapshot(self.head_cache) if self.head else None
 
@@ -398,12 +408,10 @@ class Engine:
             self._restore(self.empty)
         hit, pending = len(start.ids), start.pending
         # Rows from `hit` on are about to be rewritten, and rows before it hold this
-        # prompt: only snapshots of a start of it stay valid.
+        # prompt: only snapshots of a start of it stay valid (snapshots copy no
+        # rows, so the kept ones are always one path, shortest first).
         path = tuple(ids[:hit])
         self.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
-        if start in self.entries:  # most recently used last
-            self.entries.remove(start)
-            self.entries.append(start)
         # Feed up to the last token in pieces ending at multiples of the chunk, and
         # keep a snapshot after each: prompts sharing a long start (a system prompt,
         # a document) reuse it even when they differ before the end.
@@ -416,7 +424,7 @@ class Engine:
                 prefill(self.model, x[:, a:b], self.cache, self.chunk)
             self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending))
             a = b
-        del self.entries[: -self.keep]
+        self._evict()
         last = x[:, P - 1 :]
         sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
 
@@ -437,11 +445,14 @@ class Engine:
         rest = lambda t, done: plain(mx.array([[t]]), n - done, seed + 1)
         return sp.with_fallback(spec, rest, self._losing(P, "sample" if sampling else "greedy"), stats), hit
 
-    def _losing(self, P: int, mode: str, window: int = 64, every: int = 16):
+    def _losing(self, P: int, mode: str, window: int = 64, every: int = 16, slack: float = 1.05):
         """losing() for with_fallback: whether the last `window` tokens took longer
-        than plain steps would at this position (plain_ms). The window's own noise
-        (from acceptance) is a few percent; where speculation wins it wins by 10% or
-        more (fallback-ab.log)."""
+        than `slack` times a plain step at this position (plain_ms).
+
+        slack: calibration reads plain steps 3-5% faster than plain decoding runs
+        in a request (fallback-ab-calib4.log: 12.78 vs 13.20 ms sampled at 16K,
+        12.49 vs 13.09 at 2K). Where speculation loses it loses by ~13%
+        (short-context-ab.log), where it wins it wins by 10% or more."""
         times, count = [], 0
 
         def losing() -> bool:
@@ -452,37 +463,45 @@ class Engine:
             if len(times) <= window or count % every:
                 return False
             per_token = (times[-1] - times[0]) / window
-            return per_token > self.plain_ms(P + count, mode) / 1e3
+            return per_token > slack * self.plain_ms(P + count, mode) / 1e3
 
         return losing
 
-    def calibrate(self, positions=(64, 2048), steps=24) -> None:
+    def calibrate(self, positions=(64, 2048, 8192, 16384), steps=24, reps=3) -> None:
         """Time plain one-token steps (pipelined, as greedy_stream and sample_stream
-        run them; sampling adds ~1 ms a token) at a few positions, for plain_ms.
-        The ids are arbitrary: a step's cost does not depend on them beyond which
-        experts are read."""
+        run them) at a few positions up to max_len, for plain_ms: the median of
+        `reps` runs, greedy and sampled alternating. The ids are arbitrary: arange and real text give the
+        same step times (within 0.03 ms at 2K-16K)."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
-        mx = self.mx
+        mx, n = self.mx, steps + 8
+        positions = [p for p in positions if p + n < self.max_len]
         self.plain_points = {"greedy": [], "sample": []}
+        cache = self.model.make_cache(max(positions) + n + 1)
         ids = mx.arange(1000, 1000 + max(positions))[None] % self.model.vocab_size
-        for p in positions:
-            cache = self.model.make_cache(p + 2 * (steps + 8))
-            prefill(self.model, ids[:, :p], cache)
-            snap = self.model.snapshot(cache)
-            for mode in ("greedy", "sample"):
-                self.model.restore(cache, snap)
-                one = mx.array([[1000]])
-                stream = sp.sample_stream(self.model, one, sp.Sampling(), cache, n=steps + 8) if mode == "sample" else (
-                    sp.greedy_stream(self.model, one, cache, n=steps + 8))
-                for _ in range(8):  # warm up
-                    next(stream)
-                t0 = time.perf_counter()
-                for _ in range(steps):
-                    next(stream)
-                self.plain_points[mode].append((p, (time.perf_counter() - t0) / steps * 1e3))
-                stream.close()
+        a = 0
+        for p in positions:  # one cache: feed up to p, measure from a snapshot there, go on feeding
+            prefill(self.model, ids[:, a:p], cache)
+            snap, a = self.model.snapshot(cache), p
+            times = {"greedy": [], "sample": []}
+            for _ in range(reps):
+                for mode in times:
+                    self.model.restore(cache, snap)
+                    one = mx.array([[1000]])
+                    stream = sp.sample_stream(self.model, one, sp.Sampling(), cache, n=n) if mode == "sample" else (
+                        sp.greedy_stream(self.model, one, cache, n=n))
+                    for _ in range(8):  # warm up
+                        next(stream)
+                    t0 = time.perf_counter()
+                    for _ in range(steps):
+                        next(stream)
+                    times[mode].append((time.perf_counter() - t0) / steps * 1e3)
+                    stream.close()
+            for mode, ts in times.items():
+                self.plain_points[mode].append((p, statistics.median(ts)))
+            self.model.restore(cache, snap)
+        del cache
         mx.clear_cache()
 
     def plain_ms(self, position: int, mode: str = "greedy") -> float:

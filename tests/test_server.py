@@ -391,3 +391,40 @@ def test_a_tool_round_trip(server):
     answer = json.loads(_post(server + "/v1/messages", {**body, "messages": messages}).read())
     assert answer["stop_reason"] == "end_turn"
     assert "23" in answer["content"][-1]["text"] and "rain" in answer["content"][-1]["text"].lower()
+
+
+def test_assembler_tool_calls_after_thinking_first_and_twice(chat):
+    """Block indices run 0, 1, 2... with one start and one stop each, and no empty
+    text block: thinking then two calls; a call as the first output."""
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    call = lambda city: ([chat.special["<tool_call>"]] + enc(f"\n<function=get_weather>\n<parameter=city>\n{city}\n</parameter>\n</function>\n")
+                         + [chat.special["</tool_call>"]])
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    cases = [
+        (True, enc("I should check both.\n") + [chat.special["</think>"]] + enc("\n\n") + call("Paris") + enc("\n") + call("Rome") + enc("\n"),
+         ["thinking", "tool_use", "tool_use"]),
+        (False, call("Oslo") + enc("\n"), ["tool_use"]),
+        (False, call("Oslo") + enc("\nDone."), ["tool_use", "text"]),
+    ]
+    for thinking, ids, kinds in cases:
+        asm = Assembler(chat, thinking=thinking, tools=options["tools"])
+        events = _run(asm, ids)
+        assert [b["type"] for b in asm.content] == kinds
+        starts = [e[1]["index"] for e in events if e[0] == "content_block_start"]
+        stops = [e[1]["index"] for e in events if e[0] == "content_block_stop"]
+        assert starts == stops == list(range(len(kinds)))
+        assert all(b.get("text", "x") for b in asm.content)
+    assert [b["input"]["city"] for b in asm.content if b["type"] == "tool_use"] == ["Oslo"]
+
+
+def test_prefix_cache_evicts_turn_ends_before_chunk_snapshots(qwen4):
+    from breakaway.server import Engine
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    engine = Engine(qwen4, None, max_len=4096, snapshots=3, chunk=32)
+    for n in (40, 50, 70):  # one conversation growing: ends at 39, 49, 69; multiples 32, 64
+        list(engine.start(ids[:n], 1, 0.0, 0, 1.0, 0)[0])
+    assert [len(e.ids) for e in engine.entries] == [32, 64, 69]
+    engine = Engine(qwen4, None, max_len=4096, snapshots=0, chunk=32)
+    list(engine.start(ids[:40], 1, 0.0, 0, 1.0, 0)[0])
+    assert engine.entries == []
