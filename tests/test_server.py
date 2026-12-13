@@ -35,6 +35,36 @@ def test_requests_map_to_template_messages():
     assert options == {"enable_thinking": False}
 
 
+def test_mid_conversation_system_messages_join_the_user_turn():
+    """Claude Code sends role "system" messages inside messages; the template takes
+    a system message only first, so their text joins a user turn: the one before
+    it, or after an assistant turn the next one (after any tool results)."""
+    chat, _ = to_chat({"messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "system", "content": [{"type": "text", "text": "Be terse."}]},
+        {"role": "assistant", "content": "Hello."},
+        {"role": "system", "content": "Now in French."},
+        {"role": "user", "content": "bye"},
+    ]})
+    assert chat == [
+        {"role": "user", "content": "hi\n\nBe terse."},
+        {"role": "assistant", "content": "Hello."},
+        {"role": "user", "content": "Now in French.\n\nbye"},
+    ]
+    call = {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "42"}
+    chat, _ = to_chat({"messages": [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": [call]},
+        {"role": "system", "content": "Keep going."},
+        {"role": "user", "content": [result]},
+    ]})
+    assert chat[2:] == [{"role": "tool", "tool_call_id": "t1", "content": "42"}, {"role": "user", "content": "Keep going."}]
+    chat, _ = to_chat({"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "content": "ok"},
+                                    {"role": "system", "content": "Last."}]})
+    assert chat[-1] == {"role": "user", "content": "Last."}
+
+
 @pytest.mark.parametrize("body", [
     {"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": {}}], "tool_choice": {"type": "any"}},
     {"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "web_search_20260318", "name": "web_search"}]},

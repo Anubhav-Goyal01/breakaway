@@ -20,6 +20,7 @@ exact_short_calls, the output equals plain greedy decoding token for token;
 without it, the two-token call rounds differently and a near tie can go the other way.
 """
 
+import time
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -126,6 +127,8 @@ class Stats:
     # The head's pending row (see feed) once the stream is closed: what feeding the
     # tokens after the last one yielded pairs with that token.
     pending: object = None
+    # When a list: (time.perf_counter(), accepted) appended as each round's result is read.
+    round_log: list | None = None
 
     @property
     def acceptance(self) -> float:
@@ -291,6 +294,8 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
             nxt = round_(cur.bonus, cur.hidden, mx.concatenate([cur.d, cur.bonus], axis=1), keys)
         mx.eval(cur.wait)  # the one wait per round
         ok, d_val, r_val, b_val = cur.read()
+        if stats.round_log is not None:
+            stats.round_log.append((time.perf_counter(), ok))
         stats.rounds += 1
         if ok:
             stats.accepted += 1

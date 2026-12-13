@@ -27,9 +27,9 @@ of it, or with none, to the least recently used, so an unrelated request (a
 client's side request) leaves the other slot's conversation warm. Within a slot a
 snapshot is lost once its tokens are rewritten.
 
-Speculation is watched live: when its tokens come slower than calibrated plain
-steps, decoding goes plain; when plain steps, timed live, come slower than
-speculation's tokens did, it goes back (Engine.start).
+With --fallback (off by default), speculation is watched live: when its tokens
+come slower than calibrated plain steps, decoding goes plain; when plain steps,
+timed live, come slower than speculation's tokens did, it goes back (Engine.start).
 
 --log FILE appends one JSON line of numbers per request (prompt size, cache hit,
 time to first token, tokens per second, acceptance, switches, tool calls that did
@@ -111,16 +111,28 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise RequestError("messages: expected a non-empty list")
-    chat = []
+    chat, held = [], []  # held: system text waiting for the next user turn
     if body.get("system"):
         chat.append({"role": "system", "content": _text(body["system"], "system")})
     for i, m in enumerate(messages):
         if not isinstance(m, dict):
             raise RequestError(f"messages.{i}: expected an object")
         role, content = m.get("role"), m.get("content")
+        if role == "system":
+            # Mid-conversation operator instructions (Claude Code sends them). The
+            # template takes a system message only first, so its text joins a user
+            # turn: the one it follows, or after an assistant turn the next one.
+            text = _text(content, f"messages.{i}")
+            if chat and chat[-1]["role"] == "user":
+                chat[-1] = {**chat[-1], "content": chat[-1]["content"] + "\n\n" + text}
+            else:
+                held.append(text)
+            continue
         if role not in ("user", "assistant"):
-            raise RequestError(f"messages.{i}.role: expected user or assistant")
+            raise RequestError(f"messages.{i}.role: expected user, assistant or system")
         if isinstance(content, str):
+            if role == "user" and held:
+                content, held = "\n\n".join(held + [content]), []
             chat.append({"role": role, "content": content})
             continue
         if not isinstance(content, list):
@@ -144,8 +156,9 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
                 raise RequestError(f"{where}: block type {kind} is not supported in a {role} message")
         if role == "user":
             chat += results  # results answer the calls just before; text the user adds comes after
-            if text or not results:
-                chat.append({"role": "user", "content": "".join(text)})
+            if text or held or not results:
+                chat.append({"role": "user", "content": "\n\n".join(held + ["".join(text)] if text or not results else held)})
+                held = []
             continue
         msg = {"role": "assistant", "content": "".join(text)}
         if reasoning:
@@ -153,6 +166,8 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
         if calls:
             msg["tool_calls"] = calls
         chat.append(msg)
+    if held:  # system text after the last user turn
+        chat.append({"role": "user", "content": "\n\n".join(held)})
     if chat[-1]["role"] not in ("user", "tool"):
         raise RequestError("the last message must be a user message (prefilling the assistant is not supported)")
     tools = _tools(body)
@@ -400,13 +415,18 @@ class _Slot:
 class Engine:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
-    def __init__(self, model, head=None, max_len=65536, snapshots=16, chunk=None, slots=2):
+    def __init__(self, model, head=None, max_len=65536, snapshots=16, chunk=None, slots=2, fallback=False):
         import mlx.core as mx
 
         from breakaway.engine import PREFILL_CHUNK
 
         self.mx, self.model, self.head = mx, model, head
         self.max_len, self.keep, self.chunk = max_len, snapshots, chunk or PREFILL_CHUNK
+        # Off by default: judged by wall time, it misfired in all 13 Claude Code
+        # requests where it fired (each switched back at its first check; each
+        # request starts after the GPU idled while a tool ran) and stuck in plain
+        # for 3,680 tokens of one reply (requests-session.jsonl).
+        self.fallback = fallback
         self.slots = [self._new_slot() for _ in range(max(slots, 1))]
         self.slot, self.clock, self.last = self.slots[0], 0, {}
         inf = [(0, float("inf"))]  # speculation never loses until calibrate()
@@ -517,7 +537,7 @@ class Engine:
 
         if not self.head:
             return plain(last, n, seed), hit
-        self.stats = stats = sp.Stats()
+        self.stats = stats = sp.Stats(round_log=[])
 
         def spec(prompt, n, seed, pending=None, fed=None):
             if sampling:
@@ -549,6 +569,8 @@ class Engine:
             fed = (trace["logits"], trace["hidden"][-1])
             return spec(None, n - done, seed + len(stats.switches), fed=fed), losing
 
+        if not self.fallback:
+            return spec(last, n, seed, pending), hit
         return sp.switching(spec(last, n, seed, pending), losing, to_plain, to_spec, stats), hit
 
     def _losing(self, P: int, mode: str, window: int = 64, every: int = 16, slack: float = 1.0, checks: int = 1):
@@ -656,8 +678,8 @@ def load_engine(args) -> Engine:
         from breakaway.models.qwen4.mtp import load_mtp
 
         head = load_mtp(model, Path(args.mtp), bits=4)
-    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots)
-    if head:
+    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots, fallback=args.fallback)
+    if head and args.fallback:
         engine.calibrate()
     return engine
 
@@ -689,9 +711,21 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
                 info = dict(engine.last)
                 if engine.head is not None:
                     st = engine.stats
-                    info.update(rounds=st.rounds, accepted=st.accepted, fell_back_at=st.fell_back_at, switches=st.switches)
+                    info.update(rounds=st.rounds, accepted=st.accepted, fell_back_at=st.fell_back_at, switches=st.switches,
+                                **_round_times(st.round_log))
                 job.events.put(("info", info))
             job.events.put(("end", None))
+
+
+def _round_times(log) -> dict:
+    """Median round time (ms) after an accepted and after a rejected round."""
+    pairs = list(zip(log or [], (log or [])[1:]))
+    out = {}
+    for key, want in (("round_after_ok_ms", True), ("round_after_miss_ms", False)):
+        ts = [t1 - t0 for (t0, prev), (t1, _) in pairs if prev == want]
+        if ts:
+            out[key] = round(statistics.median(ts) * 1e3, 2)
+    return out
 
 
 # ---- HTTP ---------------------------------------------------------------------------------
@@ -926,6 +960,7 @@ def main(argv=None):
     p.add_argument("--snapshots", type=int, default=16, help="prompt snapshots kept for the prefix cache (Qwen4: 64.6 MB each)")
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
+    p.add_argument("--fallback", action="store_true", help="switch between speculative and plain decoding by measured time (experimental)")
     p.add_argument("--slots", type=int, default=2, help="cache slots (each holds one conversation's prefix cache)")
     p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)

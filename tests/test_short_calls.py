@@ -244,7 +244,7 @@ def test_server_falls_back_to_plain_decoding_where_guesses_miss(exact, mtp_head,
     from breakaway.speculative import greedy_stream
 
     ids = _story_ids(qwen4_path)
-    engine = Engine(exact, mtp_head, max_len=4096)
+    engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
     engine.calibrate()
     stream, _ = engine.start(ids, 200, 0.0, 0, 1.0, 0)
     got = list(stream)
@@ -310,7 +310,7 @@ def test_server_goes_back_to_speculation_after_a_stall(exact, mtp_head):
     from breakaway.speculative import greedy_stream
 
     ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
-    engine = Engine(exact, mtp_head, max_len=4096)
+    engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
     engine.calibrate()
     stream, _ = engine.start(ids, 400, 0.0, 0, 1.0, 0)
     got = []
