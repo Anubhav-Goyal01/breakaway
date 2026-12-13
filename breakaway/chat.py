@@ -104,6 +104,15 @@ class ChatFormat:
         flush()
         return ids
 
+    @property
+    def think_close(self) -> tuple:
+        """Ids fed to end thinking that ran past its budget: Qwen's documented
+        early-exit text, then "</think>". Nothing after it: the chat template
+        writes an answer straight after "</think>" (reasoning + '</think>' +
+        content), so what follows is the model's own."""
+        text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+        return (*self._literal.encode(text, add_special_tokens=False).ids, self.special["</think>"])
+
     def decode(self, ids) -> str:
         return self.tokenizer.decode(list(ids), skip_special_tokens=False)
 

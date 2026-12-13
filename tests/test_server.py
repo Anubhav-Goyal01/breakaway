@@ -519,3 +519,73 @@ def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
         list(s)
         s.close()
         assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
+
+
+def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat):
+    """thinking.budget_tokens: after that many thinking tokens the server feeds
+    Qwen's early-exit text and "</think>" itself, and the model answers. Which
+    answer is not pinned: right after the forced close the first answer token is a
+    near-tie (top four within ~1 logit), and prefill vs decode of the same text
+    alone moves logits by up to 4.6 there (budget-logits.log), so token identity
+    with any reference tests rounding. Engine.resume's state is tested below."""
+    budget = 48
+    body = {"model": "qwen4", "max_tokens": 160, "temperature": 0, "thinking": {"type": "enabled", "budget_tokens": budget},
+            "messages": [{"role": "user", "content": "Is 391 a prime number? Think it through."}]}
+    reply = json.loads(_post(server + "/v1/messages", body).read())
+    blocks = reply["content"]
+    assert [b["type"] for b in blocks[:2]] == ["thinking", "text"], blocks
+    assert chat.think_close[-1] == chat.special["</think>"]
+    assert blocks[0]["thinking"].endswith("give the solution based on the thinking directly now.")  # the block is trimmed
+    assert blocks[1]["text"].strip() and not blocks[1]["text"].lstrip().startswith(".")
+    answer_tokens = reply["usage"]["output_tokens"] - budget - len(chat.think_close)
+    assert answer_tokens >= 1
+
+
+def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head):
+    """Engine.resume after a closed stream, fed the tokens the stream would have
+    produced next, gives exactly the uninterrupted greedy continuation: the cache
+    and the head were left at the last yielded token, and the fed tokens land
+    after it. With nothing extra fed it simply goes on."""
+    from breakaway.server import Engine
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
+    engine = Engine(qwen4, head, max_len=4096)
+    # 90 tokens: greedy's top-2 margin is 0.125 at token 98 and 0.0 at 100 (margin98.log),
+    # where the order of rounds alone can flip the pick; up to 90 nothing after the cut is that close.
+    N = 90
+    s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+    whole = list(s)
+    s.close()
+    for fed in (0, 1, 7):
+        s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+        got = []
+        for t in s:
+            got.append(t)
+            if len(got) == 40:
+                break
+        s.close()
+        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, 0.0, 0, 1.0, 0)
+        assert tail is not None
+        assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
+
+
+def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatch):
+    """--think-budget bounds a request's own thinking.budget_tokens: a client
+    sending 31,999 does not lift the cap."""
+    import breakaway.server as srv
+
+
+    class FakeServer:
+        think_budget = 6144
+
+    def budget(req, cap):
+        h = srv.Handler.__new__(srv.Handler)
+        h.server = FakeServer()
+        FakeServer.think_budget = cap
+        return h._think_budget(req)
+
+    assert budget(31999, 6144) == 6144
+    assert budget(1024, 6144) == 1024
+    assert budget(None, 6144) == 6144
+    assert budget(2048, 0) == 2048
+    assert budget(None, 0) is None

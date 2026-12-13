@@ -179,6 +179,11 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
     if thinking.get("type") == "disabled":
         options["enable_thinking"] = False
     else:
+        budget = thinking.get("budget_tokens")
+        if budget is not None:
+            if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
+                raise RequestError("thinking.budget_tokens: expected a positive integer")
+            options["budget_tokens"] = budget
         config = body.get("output_config") or {}
         effort = config.get("effort") if isinstance(config, dict) else None
         if effort is not None:
@@ -368,6 +373,12 @@ class Job:
     top_k: int
     top_p: float
     seed: int
+    # Thinking budget: after `think_budget` tokens with no "</think>" (think_end),
+    # `think_close` (text ending in "</think>") is fed and the reply goes on from
+    # there: Qwen's documented way to cap thinking. None: no budget.
+    think_budget: int | None = None
+    think_end: int | None = None
+    think_close: tuple = ()
     events: queue.Queue = field(default_factory=queue.Queue)
     cancel: threading.Event = field(default_factory=threading.Event)
 
@@ -407,6 +418,7 @@ class Engine:
         # request starts after the GPU idled while a tool ran) and stuck in plain
         # for 3,680 tokens of one reply (requests-session.jsonl).
         self.fallback, self.route_after = fallback, route_after
+        self.keep_windows = False  # _divergence: keep the tokens around the split (--log-divergence)
         self.slots = [self._new_slot() for _ in range(max(slots, 1))]
         self.slot, self.clock, self.last = self.slots[0], 0, {}
         # Until calibrate(): a round costs one plain step, so speculation never loses.
@@ -434,7 +446,10 @@ class Engine:
         match: a Claude Code subagent shares the conversation's system prompt (4K
         tokens) and then diverges, and in the conversation's slot it rewrote 16K
         of it, so the conversation's next turn started cold (requests-long.jsonl).
-        In the other slot it rereads the shared start instead."""
+        In the other slot it rereads the shared start instead. Only when that
+        costs little: the other slot's match is within route_after of the best's.
+        A rewind (a conversation cut back from 50K to 30K) also loses more than
+        route_after, but nothing else holds its 30K start, so it stays."""
         P = len(ids)
 
         def match(slot):
@@ -446,9 +461,26 @@ class Engine:
             held = max((len(e.ids) for e in slot.entries), default=0)
             scored.append((m, -(held - m), slot.used, slot))
         best = max(scored, key=lambda x: x[:3])
-        if best[0] == 0 or -best[1] > self.route_after:
-            best = min(scored, key=lambda x: x[2])
+        lru = min(scored, key=lambda x: x[2])
+        if best[0] == 0 or (-best[1] > self.route_after and best[0] - lru[0] <= self.route_after):
+            best = lru
         return best[3]
+
+    def _divergence(self, ids: list, window: int = 24) -> dict:
+        """Where ids leave the longest prompt the chosen slot has held (its longest
+        snapshot): the index of the first differing token, and when keep_windows is
+        set, the tokens around it on both sides, to see what a client changed (a
+        compacted Claude Code prompt shared no cached start at all)."""
+        longest = max((e.ids for e in self.entries), key=len, default=())
+        if not longest:
+            return {}
+        n = min(len(ids), len(longest))
+        d = next((i for i in range(n) if ids[i] != longest[i]), n)
+        out = {"diverge_at": d, "diverge_of": len(longest)}
+        if self.keep_windows and d < len(longest):
+            out["diverge_window"] = {"at": max(d - window, 0), "new": list(ids[max(d - window, 0) : d + window]),
+                                     "held": list(longest[max(d - window, 0) : d + window])}
+        return out
 
     def _evict(self) -> None:
         """Down to `keep` snapshots in the current slot: first the ends of earlier
@@ -480,6 +512,7 @@ class Engine:
         self.clock += 1
         self.slot.used = self.clock
         held = max((len(e.ids) for e in self.entries), default=0)
+        div = self._divergence(ids)  # before this slot's snapshots past the match go
         start = self.empty
         for e in sorted(self.entries, key=lambda e: -len(e.ids)):
             if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids:
@@ -498,7 +531,7 @@ class Engine:
         # rows, so the kept ones are always one path, shortest first).
         path = tuple(ids[:hit])
         self.slot.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
-        self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": held - hit}
+        self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": held - hit, **div}
         # Feed up to the last token in pieces ending at multiples of the chunk, and
         # keep a snapshot after each: prompts sharing a long start (a system prompt,
         # a document) reuse it even when they differ before the end.
@@ -512,7 +545,35 @@ class Engine:
             self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending))
             a = b
         self._evict()
-        last = x[:, P - 1 :]
+        return self._stream(P, x[:, P - 1 :], n, temperature, top_k, top_p, seed, pending), hit
+
+    def resume(self, position: int, tokens: list, n: int, temperature: float, top_k: int, top_p: float, seed: int):
+        """A stream that goes on from where the last one was closed: the cache (and
+        the head) hold everything before its last yielded token, tokens[0]; the
+        rest of tokens are fed after it, then decoding goes on from the last.
+        position: the length of the text so far, tokens included. The worker uses
+        it to close thinking that ran over its budget without rereading the
+        thinking. None when the head may be behind (a fallback stream switched)."""
+        from breakaway import speculative as sp
+        from breakaway.engine import prefill
+
+        if self.head and (self.fallback or self.stats.switches or self.stats.pending is None):
+            return None
+        x = self.mx.array(tokens)[None]
+        pending = None
+        if x.shape[1] > 1:
+            if self.head:
+                _, pending = sp.feed(self.model, self.head, x[:, :-1], self.cache, self.head_cache, self.stats.pending, self.chunk)
+            else:
+                prefill(self.model, x[:, :-1], self.cache, self.chunk)
+        elif self.head:
+            pending = self.stats.pending
+        return self._stream(position, x[:, -1:], n, temperature, top_k, top_p, seed, pending)
+
+    def _stream(self, P: int, last, n: int, temperature: float, top_k: int, top_p: float, seed: int, pending):
+        from breakaway import speculative as sp
+
+        mx = self.mx
         sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
         mode = "sample" if sampling else "greedy"
 
@@ -522,7 +583,7 @@ class Engine:
             return sp.greedy_stream(self.model, prompt, self.cache, n=n, trace=trace)
 
         if not self.head:
-            return plain(last, n, seed), hit
+            return plain(last, n, seed)
         self.stats = stats = sp.Stats(round_log=[])
 
         def spec(prompt, n, seed, pending=None, fed=None):
@@ -561,8 +622,8 @@ class Engine:
 
         self.gains = gains  # round_gain at each fallback (the request log)
         if not self.fallback:
-            return spec(last, n, seed, pending), hit
-        return sp.switching(spec(last, n, seed, pending), judge[0], to_plain, to_spec, stats, limit=64), hit
+            return spec(last, n, seed, pending)
+        return sp.switching(spec(last, n, seed, pending), judge[0], to_plain, to_spec, stats, limit=64)
 
     def _losing(self, position: int, mode: str, stats, window: int = 64, every: int = 16, margin: float = 0.05):
         """losing() for switching: every `every` rounds, once `window` rounds have
@@ -690,6 +751,7 @@ def load_engine(args) -> Engine:
         head = load_mtp(model, Path(args.mtp), bits=4)
     engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots, fallback=args.fallback,
                     route_after=args.route_after)
+    engine.keep_windows = getattr(args, "log_divergence", False)
     if head and args.fallback:
         engine.calibrate()
         r0 = {m: [(p, round(r, 3)) for p, r in pts] for m, pts in engine.r0_points.items()}
@@ -708,29 +770,76 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
     ready["event"].set()
     while True:
         job = jobs.get()
-        stream = None
+        stream, out, think, logs = None, [], {}, []
         try:
             stream, hit = engine.start(job.ids, job.n, job.temperature, job.top_k, job.top_p, job.seed)
             job.events.put(("start", hit))
-            for t in stream:
-                job.events.put(("token", t))
-                if t in eos or job.cancel.is_set():
+            thinking = job.think_budget is not None
+            while stream is not None:
+                cut = False
+                for t in stream:
+                    job.events.put(("token", t))
+                    out.append(t)
+                    if t in eos or job.cancel.is_set():
+                        break
+                    if thinking and t == job.think_end:
+                        thinking = False
+                        think["think_tokens"] = len(out)
+                    elif thinking and len(out) >= job.think_budget:
+                        cut = True
+                        break
+                if not cut:
                     break
+                # Over budget: close the thinking ourselves and answer from there. The
+                # closed stream leaves the cache at the last thinking token: feed the
+                # closing text into it and go on (Engine.resume), no rereading.
+                stream.close()
+                logs.append(_stats_of(engine))
+                stream = None
+                thinking = False
+                think.update(think_tokens=len(out), think_cut=True)
+                for t in job.think_close:
+                    job.events.put(("token", t))
+                out.extend(job.think_close)
+                left = job.n - len(out)
+                if left < 1 or job.cancel.is_set():
+                    break
+                t0 = time.perf_counter()
+                stream = engine.resume(len(job.ids) + len(out), [out[-len(job.think_close) - 1], *job.think_close], left,
+                                       job.temperature, job.top_k, job.top_p, job.seed + 1)
+                if stream is None:  # the live cache can't be trusted: reread from the last snapshot
+                    stream, hit2 = engine.start(job.ids + out, left, job.temperature, job.top_k, job.top_p, job.seed + 1)
+                    think["think_resume_hit"] = hit2
+                think["think_resume_s"] = round(time.perf_counter() - t0, 3)
         except Exception as e:  # noqa: BLE001 - reported to the request
             job.events.put(("error", e))
         finally:
             if stream is not None:
                 stream.close()  # rolls back rounds queued past the last token
+                logs.append(_stats_of(engine))
+            if logs:
                 info = dict(engine.last)
+                info.update(think)
                 mx = engine.mx  # MLX's memory after the request, GB: in use, peak since start, freed buffers kept
                 info.update(active_gb=round(mx.get_active_memory() / 1e9, 2), peak_gb=round(mx.get_peak_memory() / 1e9, 2),
                             cache_gb=round(mx.get_cache_memory() / 1e9, 2))
                 if engine.head is not None:
-                    st = engine.stats
-                    info.update(rounds=st.rounds, accepted=st.accepted, fell_back_at=st.fell_back_at, switches=st.switches,
-                                gains=getattr(engine, "gains", []), **_round_times(st.round_log))
+                    info.update(rounds=sum(x["rounds"] for x in logs), accepted=sum(x["accepted"] for x in logs),
+                                fell_back_at=logs[0]["fell_back_at"], switches=sum((x["switches"] for x in logs), []),
+                                gains=sum((x["gains"] for x in logs), []),
+                                **_round_times(sum((x["round_log"] for x in logs), [])))
                 job.events.put(("info", info))
             job.events.put(("end", None))
+
+
+def _stats_of(engine) -> dict:
+    """The speculation counters of the stream just closed (a reply cut at its
+    thinking budget runs two streams)."""
+    st = getattr(engine, "stats", None) if engine.head is not None else None
+    if st is None:
+        return {}
+    return dict(rounds=st.rounds, accepted=st.accepted, fell_back_at=st.fell_back_at, switches=list(st.switches),
+                gains=list(getattr(engine, "gains", [])), round_log=list(st.round_log or []))
 
 
 def _round_times(log) -> dict:
@@ -834,6 +943,13 @@ class Handler(BaseHTTPRequestHandler):
         except jinja2.TemplateError as e:  # the template's raise_exception: a request it cannot render
             raise RequestError(f"chat template: {e}") from None
 
+    def _think_budget(self, requested):
+        """Thinking tokens before the server closes the thinking: the smaller of the
+        request's thinking.budget_tokens and --think-budget (0: no server cap)."""
+        cap = getattr(self.server, "think_budget", 0) or None
+        given = [b for b in (requested, cap) if b]
+        return min(given) if given else None
+
     def _messages(self, body: dict) -> None:
         chat_format = self.server.chat
         chat, options = to_chat(body)
@@ -852,6 +968,7 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError("temperature, top_k and top_p must be numbers") from None
         if temperature < 0 or top_k < 0 or not 0 < top_p <= 1:
             raise RequestError("expected temperature >= 0, top_k >= 0 and 0 < top_p <= 1")
+        budget = options.pop("budget_tokens", None)
         ids = self._encode(chat, options)
         self.stats.update(model=body.get("model"), prompt=len(ids), max_tokens=max_tokens, stream=bool(body.get("stream")),
                           tools=len(options.get("tools") or []), thinking=options.get("enable_thinking"))
@@ -860,9 +977,13 @@ class Handler(BaseHTTPRequestHandler):
             # The Anthropic API's wording: Claude Code recognizes it and compacts.
             raise RequestError(f"prompt is too long: {len(ids) + 2} tokens > {self.server.max_len} maximum")
         n = min(max_tokens, room)
-        job = Job(ids, n, temperature, top_k, top_p, secrets.randbits(31))
-        self.server.jobs.put(job)
         thinking = ids[-1] == chat_format.special.get("<think>")
+        budget = self._think_budget(budget)
+        job = Job(ids, n, temperature, top_k, top_p, secrets.randbits(31))
+        if thinking and budget:
+            job.think_budget, job.think_end, job.think_close = budget, chat_format.special["</think>"], chat_format.think_close
+        self.stats["think_budget"] = job.think_budget
+        self.server.jobs.put(job)
         asm = Assembler(chat_format, thinking, stops, options.get("tools"))
         message = {
             "id": "msg_" + secrets.token_hex(12), "type": "message", "role": "assistant", "content": [],
@@ -903,6 +1024,9 @@ class Handler(BaseHTTPRequestHandler):
                     send("error", {"type": "error", "error": {"type": "api_error", "message": str(value)}})
                     return
                 elif kind == "info":
+                    w = value.pop("diverge_window", None)
+                    if w:
+                        value["diverge_window"] = {"at": w["at"], "new": chat_format.decode(w["new"]), "held": chat_format.decode(w["held"])}
                     self.stats.update(value)
                 else:  # end
                     break
@@ -961,6 +1085,7 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
     server.daemon_threads = True
     server.chat, server.jobs, server.max_len = chat, jobs, args.max_len
     server.model_name, server.verbose = Path(args.model_dir).name, args.verbose
+    server.think_budget = getattr(args, "think_budget", 0)
     log = getattr(args, "log", None)
     server.log, server.log_lock = (open(log, "a") if log else None), threading.Lock()
     return server
@@ -977,6 +1102,12 @@ def main(argv=None):
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--fallback", action="store_true", help="go plain where speculation loses (judged by acceptance; experimental)")
+    p.add_argument("--log-divergence", action="store_true",
+                   help="with --log: also record the prompt's tokens around where it leaves the longest cached prompt "
+                        "(prompt content: for debugging the prefix cache)")
+    p.add_argument("--think-budget", type=int, default=6144,
+                   help="thinking tokens after which the server closes the thinking itself and the model answers "
+                        "(a request's thinking.budget_tokens overrides it; 0: no budget)")
     p.add_argument("--route-after", type=int, default=8192,
                    help="send a request to the least recently used slot when the best one would lose more cached tokens than this")
     p.add_argument("--slots", type=int, default=2, help="cache slots (each holds one conversation's prefix cache)")
