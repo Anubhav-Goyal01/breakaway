@@ -110,7 +110,8 @@ class ChatFormat:
         early-exit text, then "</think>". Nothing after it: the chat template
         writes an answer straight after "</think>" (reasoning + '</think>' +
         content), so what follows is the model's own."""
-        text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+        # No newline before "</think>": the template trims reasoning before writing it.
+        text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now."
         return (*self._literal.encode(text, add_special_tokens=False).ids, self.special["</think>"])
 
     def decode(self, ids) -> str:

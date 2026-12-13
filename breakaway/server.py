@@ -106,9 +106,10 @@ def _tool_result_text(b: dict, where: str) -> str:
     return ("Error: " + text) if b.get("is_error") else text
 
 
-def to_chat(body: dict) -> tuple[list[dict], dict]:
+def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], dict]:
     """The request's conversation as chat-template messages, and template options
-    (the tools among them)."""
+    (the tools among them). default_effort (an API effort): used when thinking is
+    on and the request names no output_config.effort (Claude Code names none)."""
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise RequestError("messages: expected a non-empty list")
@@ -186,6 +187,7 @@ def to_chat(body: dict) -> tuple[list[dict], dict]:
             options["budget_tokens"] = budget
         config = body.get("output_config") or {}
         effort = config.get("effort") if isinstance(config, dict) else None
+        effort = default_effort if effort is None else effort
         if effort is not None:
             if effort not in EFFORTS:
                 raise RequestError(f"output_config.effort: expected one of {', '.join(EFFORTS)}")
@@ -379,6 +381,7 @@ class Job:
     think_budget: int | None = None
     think_end: int | None = None
     think_close: tuple = ()
+    pin: int | None = None  # Engine.start's pin: where the system prompt and tools end
     events: queue.Queue = field(default_factory=queue.Queue)
     cancel: threading.Event = field(default_factory=threading.Event)
 
@@ -389,6 +392,7 @@ class _Entry:
     main: object
     head: object
     pending: object
+    pinned: bool = False  # the end of the system prompt and tools: never evicted
 
 
 @dataclass(eq=False)  # compared by identity (its fields hold arrays)
@@ -401,12 +405,14 @@ class _Slot:
     empty: _Entry
     entries: list = field(default_factory=list)
     used: int = 0  # when it last served a request (Engine.clock)
+    max_len: int = 0  # positions its cache holds
 
 
 class Engine:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
-    def __init__(self, model, head=None, max_len=65536, snapshots=16, chunk=None, slots=2, fallback=False, route_after=8192):
+    def __init__(self, model, head=None, max_len=65536, snapshots=8, chunk=None, slots=2, fallback=False, route_after=8192,
+                 slot_lens=None):
         import mlx.core as mx
 
         from breakaway.engine import PREFILL_CHUNK
@@ -419,17 +425,22 @@ class Engine:
         # for 3,680 tokens of one reply (requests-session.jsonl).
         self.fallback, self.route_after = fallback, route_after
         self.keep_windows = False  # _divergence: keep the tokens around the split (--log-divergence)
-        self.slots = [self._new_slot() for _ in range(max(slots, 1))]
+        # slot_lens: each slot's length, for slots of different sizes (one long for the
+        # conversation, a short one for side requests and subagents); else `slots`
+        # slots of max_len. max_len becomes the longest.
+        lens = list(slot_lens) if slot_lens else [max_len] * max(slots, 1)
+        self.max_len = max(lens)
+        self.slots = [self._new_slot(n) for n in lens]
         self.slot, self.clock, self.last = self.slots[0], 0, {}
         # Until calibrate(): a round costs one plain step, so speculation never loses.
         self.plain_points = {"greedy": [(0, float("nan"))], "sample": [(0, float("nan"))]}
         self.r0_points = {"greedy": [(0, 1.0)], "sample": [(0, 1.0)]}
 
-    def _new_slot(self) -> _Slot:
-        cache = self.model.make_cache(self.max_len)
-        head_cache = self.head.make_cache(self.max_len) if self.head else None
+    def _new_slot(self, n: int) -> _Slot:
+        cache = self.model.make_cache(n)
+        head_cache = self.head.make_cache(n) if self.head else None
         empty = _Entry((), self.model.snapshot(cache), self.head.snapshot(head_cache) if self.head else None, None)
-        return _Slot(cache, head_cache, empty)
+        return _Slot(cache, head_cache, empty, max_len=n)
 
     # The slot serving the current request.
     cache = property(lambda self: self.slot.cache)
@@ -437,7 +448,7 @@ class Engine:
     empty = property(lambda self: self.slot.empty)
     entries = property(lambda self: self.slot.entries)
 
-    def _choose(self, ids: list) -> _Slot:
+    def _choose(self, ids: list, need: int = 0) -> _Slot:
         """The slot whose snapshots hold the longest start of ids; on a tie, the one
         that loses fewest cached tokens to it, then the most recently used. With no
         start held anywhere, the least recently used slot: an unrelated request (a
@@ -446,6 +457,9 @@ class Engine:
         match: a Claude Code subagent shares the conversation's system prompt (4K
         tokens) and then diverges, and in the conversation's slot it rewrote 16K
         of it, so the conversation's next turn started cold (requests-long.jsonl).
+        Only slots of at least `need` positions (prompt and reply) are considered:
+        with slots of different lengths a request goes to a short one only if it
+        fits; the longest always fits (the request was checked against it).
         In the other slot it rereads the shared start instead. Only when that
         costs little: the other slot's match is within route_after of the best's.
         A rewind (a conversation cut back from 50K to 30K) also loses more than
@@ -457,11 +471,16 @@ class Engine:
 
         scored = []
         for slot in self.slots:
+            if slot.max_len < need:  # too short for this prompt and its reply
+                continue
             m = match(slot)
             held = max((len(e.ids) for e in slot.entries), default=0)
             scored.append((m, -(held - m), slot.used, slot))
         best = max(scored, key=lambda x: x[:3])
-        lru = min(scored, key=lambda x: x[2])
+        # The other place to go: the shortest slot that fits, then the least recently
+        # used (equal slots: just the LRU), so with a long and a short slot an
+        # unrelated request takes the short one and the conversation stays warm.
+        lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
         if best[0] == 0 or (-best[1] > self.route_after and best[0] - lru[0] <= self.route_after):
             best = lru
         return best[3]
@@ -494,12 +513,16 @@ class Engine:
         shares only the system prompt and tools (10.6K), matched nothing
         (requests-long3.jsonl, requests 1 and 36)."""
         entries = self.slot.entries
-        while len(entries) > max(self.keep, 0):
-            ends = [e for e in entries[:-1] if len(e.ids) % self.chunk]
-            if ends or len(entries) < 3:
-                entries.remove(ends[0] if ends else entries[0])
+        while len([e for e in entries if not e.pinned]) > max(self.keep, 0):
+            ends = [e for e in entries[:-1] if len(e.ids) % self.chunk and not e.pinned]
+            if ends:
+                entries.remove(ends[0])
                 continue
-            i = min(range(1, len(entries) - 1), key=lambda i: len(entries[i + 1].ids) - len(entries[i - 1].ids))
+            free = [i for i in range(len(entries)) if not entries[i].pinned]
+            if len(free) < 3:
+                del entries[free[0]]
+                continue
+            i = min(free[1:-1], key=lambda i: len(entries[i + 1].ids) - len(entries[i - 1].ids))
             del entries[i]
 
     def _head_snapshot(self):
@@ -510,15 +533,16 @@ class Engine:
         if self.head:
             self.head.restore(self.head_cache, e.head)
 
-    def start(self, ids: list, n: int, temperature: float, top_k: int, top_p: float, seed: int):
+    def start(self, ids: list, n: int, temperature: float, top_k: int, top_p: float, seed: int, pin: int | None = None):
         """A token stream for the reply to ids, and how many prompt tokens came from
-        the prefix cache."""
+        the prefix cache. pin: a position to keep a snapshot at for good (the end
+        of the system prompt and tools, which a client's later prompts share)."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
         mx, P = self.mx, len(ids)
         x = mx.array(ids)[None]
-        self.slot = self._choose(ids)
+        self.slot = self._choose(ids, P + n + 2)  # a speculative round may feed two tokens past the last
         self.clock += 1
         self.slot.used = self.clock
         held = max((len(e.ids) for e in self.entries), default=0)
@@ -546,13 +570,15 @@ class Engine:
         # keep a snapshot after each: prompts sharing a long start (a system prompt,
         # a document) reuse it even when they differ before the end.
         ends = list(range((hit // self.chunk + 1) * self.chunk, P - 1, self.chunk)) + [P - 1]
+        if pin is not None and hit < pin < P - 1 and pin not in ends:
+            ends = sorted(ends + [pin])
         a = hit
         for b in ends if hit < P - 1 else []:
             if self.head:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
             else:
                 prefill(self.model, x[:, a:b], self.cache, self.chunk)
-            self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending))
+            self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin))
             a = b
         self._evict()
         return self._stream(P, x[:, P - 1 :], n, temperature, top_k, top_p, seed, pending), hit
@@ -760,7 +786,7 @@ def load_engine(args) -> Engine:
 
         head = load_mtp(model, Path(args.mtp), bits=4)
     engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots, fallback=args.fallback,
-                    route_after=args.route_after)
+                    route_after=args.route_after, slot_lens=args.slot_lens)
     engine.keep_windows = getattr(args, "log_divergence", False)
     if head and args.fallback:
         engine.calibrate()
@@ -782,7 +808,7 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
         job = jobs.get()
         stream, out, think, logs = None, [], {}, []
         try:
-            stream, hit = engine.start(job.ids, job.n, job.temperature, job.top_k, job.top_p, job.seed)
+            stream, hit = engine.start(job.ids, job.n, job.temperature, job.top_k, job.top_p, job.seed, pin=job.pin)
             job.events.put(("start", hit))
             thinking = job.think_budget is not None
             while stream is not None:
@@ -925,7 +951,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise RequestError("expected a JSON object")
             if path == "/v1/messages/count_tokens":
-                chat, options = to_chat(body)
+                chat, options = to_chat(body, getattr(self.server, "default_effort", None))
                 self._json(200, {"input_tokens": len(self._encode(chat, options))})
             elif path == "/v1/messages":
                 self._messages(body)
@@ -962,7 +988,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _messages(self, body: dict) -> None:
         chat_format = self.server.chat
-        chat, options = to_chat(body)
+        chat, options = to_chat(body, getattr(self.server, "default_effort", None))
         max_tokens = body.get("max_tokens")
         if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
             raise RequestError("max_tokens: expected a positive integer")
@@ -990,6 +1016,9 @@ class Handler(BaseHTTPRequestHandler):
         thinking = ids[-1] == chat_format.special.get("<think>")
         budget = self._think_budget(budget)
         job = Job(ids, n, temperature, top_k, top_p, secrets.randbits(31))
+        # The system prompt and tools end where the second turn starts.
+        starts = [i for i, t in enumerate(ids[:65536]) if t == chat_format.special.get("<|im_start|>")][:2]
+        job.pin = starts[1] if len(starts) == 2 else None
         if thinking and budget:
             job.think_budget, job.think_end, job.think_close = budget, chat_format.special["</think>"], chat_format.think_close
         self.stats["think_budget"] = job.think_budget
@@ -1096,6 +1125,7 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
     server.chat, server.jobs, server.max_len = chat, jobs, args.max_len
     server.model_name, server.verbose = Path(args.model_dir).name, args.verbose
     server.think_budget = getattr(args, "think_budget", 0)
+    server.default_effort = getattr(args, "default_effort", None)
     log = getattr(args, "log", None)
     server.log, server.log_lock = (open(log, "a") if log else None), threading.Lock()
     return server
@@ -1108,21 +1138,33 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--max-len", type=int, default=65536, help="context length, in tokens (the quality bar checks to 64K)")
-    p.add_argument("--snapshots", type=int, default=16, help="prompt snapshots kept for the prefix cache (Qwen4: 64.6 MB each)")
+    # 8, not 16: snapshots are ~99 MB each with the head's (mem-ab3.log), and with two slots
+    # deep 16 each put MLX past its gc line (0.95 x the recommended working set, 38.19 GB on
+    # a 48 GB M5 Pro), where every step allocates fresh buffers: 22.8 vs 20.5 ms a round.
+    p.add_argument("--snapshots", type=int, default=8,
+                   help="prompt snapshots kept per cache slot (Qwen4 with its head: ~99 MB each), "
+                        "beside one pinned at the end of the system prompt and tools")
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--fallback", action="store_true", help="go plain where speculation loses (judged by acceptance; experimental)")
     p.add_argument("--log-divergence", action="store_true",
                    help="with --log: also record the prompt's tokens around where it leaves the longest cached prompt "
                         "(prompt content: for debugging the prefix cache)")
+    p.add_argument("--default-effort", choices=list(EFFORTS), default=None,
+                   help="reasoning effort for requests that name none (the chat template's own default is high)")
     p.add_argument("--think-budget", type=int, default=6144,
                    help="thinking tokens after which the server closes the thinking itself and the model answers "
                         "(a request's thinking.budget_tokens overrides it; 0: no budget)")
     p.add_argument("--route-after", type=int, default=8192,
                    help="send a request to the least recently used slot when the best one would lose more cached tokens than this")
     p.add_argument("--slots", type=int, default=2, help="cache slots (each holds one conversation's prefix cache)")
+    p.add_argument("--slot-lens", type=lambda v: [int(x) for x in v.split(",")], default=None,
+                   help="slots of these lengths instead (e.g. 98304,24576: a long one for the conversation, a short one "
+                        "for side requests and subagents); --max-len becomes the longest")
     p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)
+    if args.slot_lens:
+        args.max_len = max(args.slot_lens)  # requests are checked against the longest slot
     t0 = time.perf_counter()
     server = serve(args)
     print(f"breakaway: serving {args.model_dir} on http://{args.host}:{args.port} (ready in {time.perf_counter() - t0:.1f}s)", flush=True)

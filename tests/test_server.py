@@ -511,7 +511,7 @@ def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
     from breakaway.server import Engine
 
     ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
-    engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256)
+    engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=16)  # routing, not eviction: keep every chunk snapshot
     main, sub = ids[:900], ids[:128] + ids[1500:1700]
     late = ids[:960] + ids[2000:2100]  # leaves the conversation at 960 (a chunk multiple): loses 39 cached tokens
     for prompt, want_hit, want_slot in ((main, 0, 0), (sub, 0, 1), (ids[:1000], 899, 0), (late, 960, 0)):
@@ -610,3 +610,74 @@ def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
     list(s)
     s.close()
     assert 700 - hit <= 2 * 1499 // 5 and hit > 0, (hit, lens)
+
+
+def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
+    """--slot-lens: a long slot for the conversation, a short one for side
+    requests. A request goes to the short slot only if its prompt and reply fit
+    there; a longer one stays in the long slot even when it is unrelated."""
+    from breakaway.server import Engine
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    engine = Engine(qwen4, head, chunk=64, slot_lens=[2048, 512])
+    assert engine.max_len == 2048 and [s.max_len for s in engine.slots] == [2048, 512]
+    # The conversation; an unrelated short request; another (the short slot again,
+    # not the conversation's); the conversation goes on, still warm.
+    for prompt, n, want_slot in ((ids[:1200], 4, 0), (ids[1300:1600], 4, 1), (ids[1600:2000], 4, 1), (ids[:1250], 4, 0)):
+        s, _ = engine.start(prompt, n, 0.0, 0, 1.0, 0)
+        list(s)
+        s.close()
+        assert engine.last["slot"] == want_slot, (len(prompt), engine.last)
+    assert engine.last["hit"] == 1199
+    # Fits the prompt but not prompt + reply: stays long.
+    s, _ = engine.start(ids[1300:1700], 200, 0.0, 0, 1.0, 0)
+    list(s)
+    s.close()
+    assert engine.last["slot"] == 0
+
+
+def test_default_effort_applies_only_when_the_request_names_none():
+    """--default-effort: a request without output_config.effort (Claude Code's)
+    gets it; one that names an effort keeps its own; thinking off stays off."""
+    msgs = [{"role": "user", "content": "x"}]
+    assert to_chat({"messages": msgs}, "low")[1] == {"reasoning_effort": "low"}
+    assert to_chat({"messages": msgs, "output_config": {"effort": "max"}}, "low")[1] == {"reasoning_effort": "xhigh"}
+    assert to_chat({"messages": msgs, "thinking": {"type": "disabled"}}, "low")[1] == {"enable_thinking": False}
+    assert to_chat({"messages": msgs})[1] == {}
+
+
+def test_a_pinned_snapshot_at_the_system_prompt_end_is_kept(qwen4, head):
+    """start(pin=...) keeps a snapshot exactly at the end of the system prompt and
+    tools, outside the eviction count: a later prompt sharing just that start (a
+    compacted Claude Code conversation) restores all of it, not the chunk
+    multiple below."""
+    from breakaway.server import Engine
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    engine = Engine(qwen4, head, max_len=4096, snapshots=3, chunk=64, slots=1)
+    s, _ = engine.start(ids[:1500], 2, 0.0, 0, 1.0, 0, pin=301)
+    list(s)
+    s.close()
+    lens = [len(e.ids) for e in engine.entries]
+    assert 301 in lens and len([n for n in lens if n != 301]) == 3, lens
+    s, hit = engine.start(ids[:301] + ids[2000:2200], 2, 0.0, 0, 1.0, 0, pin=301)
+    list(s)
+    s.close()
+    assert hit == 301
+
+
+def test_a_rewind_stays_in_its_slot(qwen4, head):
+    """A conversation cut back (a rewind, an edited earlier turn) loses more than
+    route_after cached tokens, but the other slot holds none of its start: moving
+    would reread all of it, so it stays and reuses the start it has."""
+    from breakaway.server import Engine
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=32)  # routing, not eviction
+    side = ids[1000:1100]  # an unrelated request (another start): takes the other slot
+    # The conversation is the most recent: the other slot is the least recently used.
+    for prompt, want_hit, want_slot in ((ids[:1500], 0, 0), (side, 0, 1), (ids[:1510], 1499, 0), (ids[:900] + ids[2000:2050], 896, 0)):
+        s, hit = engine.start(prompt, 4, 0.0, 0, 1.0, 0)
+        list(s)
+        s.close()
+        assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
