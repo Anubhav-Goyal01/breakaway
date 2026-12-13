@@ -589,3 +589,24 @@ def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatc
     assert budget(None, 6144) == 6144
     assert budget(2048, 0) == 2048
     assert budget(None, 0) is None
+
+
+def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
+    """A long prompt makes more chunk snapshots than a slot keeps; the ones kept
+    stay spread over it, the shortest included, so a later prompt that shares only
+    its start (a compacted conversation: the same system prompt and tools) still
+    finds a snapshot near where they part, not none."""
+    from breakaway.server import Engine
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    engine = Engine(qwen4, head, max_len=4096, snapshots=6, chunk=64, slots=1)
+    s, _ = engine.start(ids[:1500], 2, 0.0, 0, 1.0, 0)
+    list(s)
+    s.close()
+    lens = sorted(len(e.ids) for e in engine.entries)
+    assert len(lens) == 6 and lens[0] == 64 and lens[-1] == 1499, lens
+    assert max(b - a for a, b in zip(lens, lens[1:])) <= 2 * 1499 // 5, lens  # spread, not bunched at the end
+    s, hit = engine.start(ids[:700] + ids[2000:2100], 2, 0.0, 0, 1.0, 0)
+    list(s)
+    s.close()
+    assert 700 - hit <= 2 * 1499 // 5 and hit > 0, (hit, lens)

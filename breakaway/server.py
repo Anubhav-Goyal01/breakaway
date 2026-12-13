@@ -484,13 +484,23 @@ class Engine:
 
     def _evict(self) -> None:
         """Down to `keep` snapshots in the current slot: first the ends of earlier
-        prompts (a later prompt extends them, and its end is kept), oldest first,
-        then the shortest. Snapshots at chunk multiples outlive turn ends: they are
-        what a new conversation with the same system prompt or document reuses."""
+        prompts (a later prompt extends them, and its end is kept), oldest first;
+        then, of the chunk snapshots, the one whose neighbours are closest, so the
+        rest stay evenly spread over the conversation, the shortest and the longest
+        always kept. Snapshots at chunk multiples outlive turn ends: they are what a
+        new conversation with the same system prompt or document reuses. Dropping
+        the shortest instead lost the system prompt's: a cold 48.7K prompt made 24,
+        the 8 shortest (2K-16K) went, and Claude Code's compacted prompt, which
+        shares only the system prompt and tools (10.6K), matched nothing
+        (requests-long3.jsonl, requests 1 and 36)."""
         entries = self.slot.entries
         while len(entries) > max(self.keep, 0):
             ends = [e for e in entries[:-1] if len(e.ids) % self.chunk]
-            entries.remove(ends[0] if ends else entries[0])
+            if ends or len(entries) < 3:
+                entries.remove(ends[0] if ends else entries[0])
+                continue
+            i = min(range(1, len(entries) - 1), key=lambda i: len(entries[i + 1].ids) - len(entries[i - 1].ids))
+            del entries[i]
 
     def _head_snapshot(self):
         return self.head.snapshot(self.head_cache) if self.head else None
