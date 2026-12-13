@@ -45,7 +45,9 @@ def qwen4(pair):
 @pytest.fixture(scope="session")
 def qwen4_with(pair, qwen4_path):
     """Another instance of our model with other options, on the same weights (no
-    second copy in memory). Usage: qwen4_with(compile_decode=False)."""
+    second copy in memory), stacked as the served model is: load() does not stack
+    shared weights, so the instance takes the main one's stacked buffers, which its
+    parameters are views of. Usage: qwen4_with(compile_decode=False)."""
     from mlx.utils import tree_flatten
 
     from breakaway.load import load
@@ -57,9 +59,9 @@ def qwen4_with(pair, qwen4_path):
         key = tuple(sorted(options.items()))
         if key not in built:
             weights = dict(tree_flatten(pair[1].parameters()))
-            built[key] = load(
-                qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options), map_host=False
-            )
+            model = load(qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options), map_host=False)
+            model.share_stacks(pair[1])
+            built[key] = model
         return built[key]
 
     return make

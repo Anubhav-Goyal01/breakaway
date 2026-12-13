@@ -19,6 +19,8 @@ dev = [
     "pytest>=8",
     # Reference implementation for parity tests only (Qwen4 support, ml-explore/mlx-lm#2140).
     "mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17",
+    # The official client, to check the server against it (test_server.py).
+    "anthropic>=2.20.0",
 ]
 
 [build-system]

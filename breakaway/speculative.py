@@ -121,34 +121,63 @@ class Stats:
     rounds: int = 0
     accepted: int = 0  # rounds whose guess matched
     tokens: list = field(default_factory=list)
-    fell_back_at: int | None = None  # with_fallback: the round after which decoding went plain
+    fell_back_at: int | None = None  # with_fallback: the round after which decoding first went plain
+    switches: list = field(default_factory=list)  # switching: (round, tokens emitted) at each switch
+    # The head's pending row (see feed) once the stream is closed: what feeding the
+    # tokens after the last one yielded pairs with that token.
+    pending: object = None
 
     @property
     def acceptance(self) -> float:
         return self.accepted / self.rounds if self.rounds else 0.0
 
 
-def greedy_stream(model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None):
+def _forward(model, tokens, cache, trace):
+    """model.forward; with a trace (see greedy_stream), also the hidden states."""
+    if trace is None:
+        return model.forward(tokens, cache)
+    logits, hidden = model.forward(tokens, cache, with_hidden=True)
+    trace["hidden"].append(hidden)
+    trace["logits"] = logits
+    return logits
+
+
+def greedy_stream(
+    model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None, trace: dict | None = None
+):
     """Plain greedy decoding, pipelined (the next step is queued before the host
     reads this one): yields the tokens after `prompt` (1, P), n of them or until
     closed. Ending at n, the cache holds the prompt and every token but the last;
-    closed before that, it holds the last one too (its step was already queued)."""
+    closed before that, it holds the last one too (its step was already queued).
+
+    trace: a dict this fills for going on speculatively after a close (Engine):
+    "tokens" yielded, "hidden" the main model's hidden state for each token fed
+    (the prompt's, then every yielded one the cache holds), "logits" those of the
+    last token fed."""
     cache = cache or model.make_cache()
+    if trace is not None:
+        trace.update(tokens=[], hidden=[], logits=None)
     last = None
     for s in range(0, prompt.shape[1], chunk):
-        last = model.forward(prompt[:, s : s + chunk], cache)
+        last = _forward(model, prompt[:, s : s + chunk], cache, trace)
         mx.eval(last)
     y = mx.argmax(last[:, -1], axis=-1)[:, None]
     emitted = 0
     while n is None or emitted < n:
         if n is not None and emitted + 1 == n:  # the last token: nothing to queue
-            yield y.item()
+            yield _traced(y.item(), trace)
             return
-        nxt = mx.argmax(model.forward(y, cache)[:, -1], axis=-1)[:, None]
+        nxt = mx.argmax(_forward(model, y, cache, trace)[:, -1], axis=-1)[:, None]
         mx.async_eval(nxt)
-        yield y.item()
+        yield _traced(y.item(), trace)
         emitted += 1
         y = nxt
+
+
+def _traced(t: int, trace) -> int:
+    if trace is not None:
+        trace["tokens"].append(t)
+    return t
 
 
 def greedy(model, prompt: mx.array, n: int, cache=None, chunk: int = PREFILL_CHUNK) -> list[int]:
@@ -158,26 +187,28 @@ def greedy(model, prompt: mx.array, n: int, cache=None, chunk: int = PREFILL_CHU
 
 def sample_stream(
     model, prompt: mx.array, sampling: Sampling = Sampling(), cache=None, chunk: int = PREFILL_CHUNK, seed=0,
-    n: int | None = None,
+    n: int | None = None, trace: dict | None = None,
 ):
     """Plain sampling, pipelined: yields the tokens after `prompt` (1, P), n of them
-    or until closed. The cache afterwards as in greedy_stream."""
+    or until closed. The cache afterwards, and `trace`, as in greedy_stream."""
     cache = cache or model.make_cache()
+    if trace is not None:
+        trace.update(tokens=[], hidden=[], logits=None)
     key = mx.random.key(seed)
     for s in range(0, prompt.shape[1], chunk):
-        last = model.forward(prompt[:, s : s + chunk], cache)
+        last = _forward(model, prompt[:, s : s + chunk], cache, trace)
         mx.eval(last)
     key, k = mx.random.split(key)
     y = draw_candidate(*candidates(last[:, -1], sampling), k)[:, None]
     emitted = 0
     while n is None or emitted < n:
         if n is not None and emitted + 1 == n:
-            yield y.item()
+            yield _traced(y.item(), trace)
             return
         key, k = mx.random.split(key)
-        nxt = draw_candidate(*candidates(model.forward(y, cache)[:, -1], sampling), k)[:, None]
+        nxt = draw_candidate(*candidates(_forward(model, y, cache, trace)[:, -1], sampling), k)[:, None]
         mx.async_eval(nxt)
-        yield y.item()
+        yield _traced(y.item(), trace)
         emitted += 1
         y = nxt
 
@@ -231,6 +262,7 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
     (the last is fed by the next call)."""
     if n is not None and n < 1:
         return
+    stats.pending = pending
     if n == 1:
         yield t.item()
         return
@@ -262,6 +294,7 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         stats.rounds += 1
         if ok:
             stats.accepted += 1
+            stats.pending = cur.hidden[:, :1]
             try:
                 yield d_val
             except GeneratorExit:
@@ -271,6 +304,7 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
             if n is not None and emitted == n:  # nxt was not built
                 model.keep(cache, 1)
                 return
+            stats.pending = cur.hidden[:, 1:]
             try:
                 yield b_val
             except GeneratorExit:
@@ -286,6 +320,7 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
                 keys = next_keys()
             undo(mark, keep=True)
             mark = None
+            stats.pending = cur.hidden[:, :1]
             yield r_val
             emitted += 1
             if n is not None and emitted == n:
@@ -306,15 +341,17 @@ class _Round:
 
 def speculative_greedy_stream(
     model, head, prompt: mx.array, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK,
-    stats: "Stats | None" = None, n: int | None = None, pending=None,
+    stats: "Stats | None" = None, n: int | None = None, pending=None, fed=None,
 ):
     """Greedy speculative decoding: yields the tokens after `prompt` (1, P), n of
     them or until closed. `pending`: the head's pending row from an earlier feed
-    when the caches already hold tokens (see feed). Counts rounds in `stats`."""
+    when the caches already hold tokens (see feed). fed: (logits, pending) of a
+    prompt already fed, as feed returns them, instead of a prompt (prompt None).
+    Counts rounds in `stats`; once closed, stats.pending is the head's pending row."""
     cache = cache or model.make_cache()
     head_cache = head_cache or head.make_cache(cache.max_len)
     stats = stats if stats is not None else Stats()
-    logits, pending = feed(model, head, prompt, cache, head_cache, pending, chunk)
+    logits, pending = fed or feed(model, head, prompt, cache, head_cache, pending, chunk)
     t = mx.argmax(logits[:, -1], axis=-1)[:, None]
 
     def round_(t, pending_h, pending_ids, keys):
@@ -342,7 +379,7 @@ def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_c
 
 def speculative_sample_stream(
     model, head, prompt: mx.array, sampling: Sampling = Sampling(), cache=None, head_cache=None,
-    chunk: int = PREFILL_CHUNK, seed=0, stats: "Stats | None" = None, n: int | None = None, pending=None,
+    chunk: int = PREFILL_CHUNK, seed=0, stats: "Stats | None" = None, n: int | None = None, pending=None, fed=None,
 ):
     """Speculative sampling with one guess per round: yields the tokens after
     `prompt` (1, P), each distributed exactly as plain sampling's, n of them or
@@ -350,12 +387,12 @@ def speculative_sample_stream(
     after t and after d; accept_or_resample decides; on acceptance a bonus token is
     drawn from p after d. Each round draws its keys from one split of the seed's
     key, whichever way the round goes, so a seed gives the same tokens however the
-    rounds are pipelined. `pending` and `stats` as in speculative_greedy_stream."""
+    rounds are pipelined. `pending`, `fed` and `stats` as in speculative_greedy_stream."""
     cache = cache or model.make_cache()
     head_cache = head_cache or head.make_cache(cache.max_len)
     stats = stats if stats is not None else Stats()
     key = mx.random.key(seed)
-    logits, pending = feed(model, head, prompt, cache, head_cache, pending, chunk)
+    logits, pending = fed or feed(model, head, prompt, cache, head_cache, pending, chunk)
     key, k = mx.random.split(key)
     t = draw_candidate(*candidates(logits[:, -1], sampling), k)[:, None]
     dense = not (sampling.top_k and sampling.top_k < logits.shape[-1])
@@ -400,24 +437,46 @@ def speculative_sample(
 def with_fallback(spec, plain, losing, stats: "Stats | None" = None):
     """Yield from the speculative stream `spec` until losing() says it is slower than
     plain decoding would be (asked after every token), then close it and continue
-    with plain(last_token, tokens_yielded) for the rest. Closing leaves the cache
-    holding every token yielded but the last, so plain(last, k) feeds that one and
-    goes on as if it had decoded from there (test_short_calls checks the
-    continuation). The switch is one way; `stats.fell_back_at` records the round.
+    with plain(last_token, tokens_yielded) for the rest, one way (switching, both
+    ways). Closing leaves the cache holding every token yielded but the last, so
+    plain(last, k) feeds that one and goes on as if it had decoded from there
+    (test_short_calls checks the continuation). `stats.fell_back_at` records the round.
 
     Whether speculation pays depends on the text (acceptance on a story prompt 0.55,
     on the eval text 0.89) and on the context (a round costs 1.81 plain steps at 36
     tokens, 1.63 at 2,116, sampling), so it is only known while decoding."""
-    last, emitted = None, 0
+    return switching(spec, losing, lambda last, k: (plain(last, k), None), stats=stats)
+
+
+def switching(spec, losing, to_plain, to_spec=None, stats: "Stats | None" = None, limit: int = 8):
+    """with_fallback both ways. `spec` runs while losing() (asked after every token)
+    says no; then it is closed and to_plain(last, k) -> (stream, regained) goes on
+    from its last token (k tokens yielded so far), while regained() says no; then
+    to_spec(last, k) -> (stream, losing), and so on. Each check None: that stream
+    runs to the end. After `limit` switches the current stream runs to the end.
+    stats: fell_back_at, the round of the first switch to plain; switches, (round,
+    tokens yielded) at each."""
+    cur, check, speculating, emitted, switches = spec, losing, True, 0, 0
     try:
-        for t in spec:
-            yield t
-            last, emitted = t, emitted + 1
-            if losing():
-                spec.close()
-                if stats is not None:
-                    stats.fell_back_at = stats.rounds
-                yield from plain(last, emitted)
+        while True:
+            for t in cur:
+                yield t
+                emitted += 1
+                if check is not None and check():
+                    break
+            else:
                 return
+            cur.close()
+            switches += 1
+            if stats is not None:
+                if speculating and stats.fell_back_at is None:
+                    stats.fell_back_at = stats.rounds
+                stats.switches.append((stats.rounds, emitted))
+            cur, check = (to_plain if speculating else to_spec)(t, emitted)
+            speculating = not speculating
+            if switches >= limit or (not speculating and to_spec is None):
+                check = None
     finally:
-        spec.close()
+        close = getattr(cur, "close", None)
+        if close is not None:
+            close()

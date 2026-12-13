@@ -428,3 +428,44 @@ def test_prefix_cache_evicts_turn_ends_before_chunk_snapshots(qwen4):
     engine = Engine(qwen4, None, max_len=4096, snapshots=0, chunk=32)
     list(engine.start(ids[:40], 1, 0.0, 0, 1.0, 0)[0])
     assert engine.entries == []
+
+
+@pytest.mark.parametrize("slots", [2, 1])
+def test_a_side_request_leaves_the_conversation_warm(qwen4, head, slots):
+    """A conversation turn, an unrelated request (a client's side request), the
+    conversation's next turn: with two cache slots the side request takes the
+    other slot and the next turn restores the first turn's prompt; with one, the
+    side request rewrote it and the turn starts cold."""
+    from breakaway.server import Engine
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    engine = Engine(qwen4, head, max_len=4096, slots=slots)
+    for prompt, want_hit, want_slot in ((ids[:300], 0, 0), (ids[1000:1200], 0, 1), (ids[:450], 299, 0)):
+        s, hit = engine.start(prompt, 8, 0.0, 0, 1.0, 0)
+        list(s)
+        s.close()
+        if slots == 2:
+            assert (hit, engine.last["slot"]) == (want_hit, want_slot)
+    if slots == 1:
+        assert hit == 0
+
+
+def test_official_client_streams_text_and_tool_use(server):
+    """The anthropic SDK's stream helper reads our events into a message: text,
+    then a tool call with its input, stop reason tool_use."""
+    anthropic = pytest.importorskip("anthropic")
+
+    client = anthropic.Anthropic(base_url=server, api_key="unused", max_retries=0)
+    off = {"type": "disabled"}
+    with client.messages.stream(model="local", max_tokens=32, thinking=off, extra_body={"temperature": 0},
+                                messages=[{"role": "user", "content": "Say hello."}]) as s:
+        text = "".join(s.text_stream)
+        msg = s.get_final_message()
+    assert text and msg.content[-1].type == "text" and msg.content[-1].text == text.strip()
+    assert msg.usage.output_tokens > 0
+
+    with client.messages.stream(model="local", max_tokens=200, thinking=off, extra_body={"temperature": 0}, tools=[WEATHER],
+                                messages=[{"role": "user", "content": "What is the weather in Paris right now?"}]) as s:
+        msg = s.get_final_message()
+    calls = [b for b in msg.content if b.type == "tool_use"]
+    assert msg.stop_reason == "tool_use" and calls[0].name == "get_weather" and calls[0].input == {"city": "Paris"}

@@ -3,7 +3,7 @@
     POST /v1/messages                  text and thinking blocks, streamed (SSE) or not
     POST /v1/messages/count_tokens
 
-    python -m breakaway.server MODEL_DIR [--mtp MTP_FILE] [--port 8080] [--max-len 32768]
+    python -m breakaway.server MODEL_DIR [--mtp MTP_FILE] [--port 8080] [--max-len 65536]
 
 Requests queue and run one at a time on a single worker thread that owns the
 model: MLX evaluates an array only on the thread whose stream built it (0.32.5:
@@ -21,9 +21,19 @@ snapshot of both caches (and the head's pending row) at every multiple of 2,048
 tokens and at the end. A later prompt that starts with a kept one restores the
 longest and feeds only the rest. A follow-up turn hits at
 the previous prompt, not after the reply: the template re-renders assistant turns
-(trimmed), so the reply's tokens need not match what was generated. There is one
-cache, so a snapshot is lost once its tokens are rewritten (a request that hits
-an earlier one, or none).
+(trimmed), so the reply's tokens need not match what was generated. There are
+two cache slots (--slots): a request goes to the slot holding the longest start
+of it, or with none, to the least recently used, so an unrelated request (a
+client's side request) leaves the other slot's conversation warm. Within a slot a
+snapshot is lost once its tokens are rewritten.
+
+Speculation is watched live: when its tokens come slower than calibrated plain
+steps, decoding goes plain; when plain steps, timed live, come slower than
+speculation's tokens did, it goes back (Engine.start).
+
+--log FILE appends one JSON line of numbers per request (prompt size, cache hit,
+time to first token, tokens per second, acceptance, switches, tool calls that did
+not parse, status); never bodies or headers.
 """
 
 import argparse
@@ -201,6 +211,7 @@ class Assembler:
         }
         self.call = None  # ids of a tool call being read
         self.tool_uses = 0
+        self.bad_calls = 0  # tool calls that did not parse (left as text)
         self.kind = "thinking" if thinking else "text"
         self.content, self.index = [], None  # finished blocks; index of the open one
         self.stop_sequence = None
@@ -270,6 +281,7 @@ class Assembler:
         that does not parse as a call to one of the request's tools stays text."""
         call = parse_tool_call(text, self.tools)
         if call is None:
+            self.bad_calls += 1
             return self._emit("<tool_call>" + text + "</tool_call>") + self._close()
         name, args = call
         i = len(self.content)
@@ -352,31 +364,95 @@ class _Entry:
     pending: object
 
 
-class Engine:
-    """The model, its caches and the prefix cache. Used only from the worker thread."""
+class _Clock:
+    """Times of the last `window` tokens (each tick() is one token)."""
 
-    def __init__(self, model, head=None, max_len=32768, snapshots=16, chunk=None):
+    def __init__(self, window: int):
+        self.window, self.times, self.count = window, [], 0
+
+    def tick(self, every: int) -> bool:
+        """Note a token; whether a check is due (the window is full, every `every` tokens)."""
+        self.times.append(time.perf_counter())
+        del self.times[: -self.window - 1]
+        self.count += 1
+        return len(self.times) > self.window and not self.count % every
+
+    def per_token(self, trimmed: bool = False) -> float:
+        """Seconds per token over the window; trimmed: without its longest gap."""
+        t = self.times
+        if not trimmed:
+            return (t[-1] - t[0]) / self.window
+        return (t[-1] - t[0] - max(b - a for a, b in zip(t, t[1:]))) / (self.window - 1)
+
+
+@dataclass(eq=False)  # compared by identity (its fields hold arrays)
+class _Slot:
+    """One physical cache pair and the snapshots taken in it (snapshots copy no
+    positional rows, so they restore only into the cache they were taken from)."""
+
+    cache: object
+    head_cache: object
+    empty: _Entry
+    entries: list = field(default_factory=list)
+    used: int = 0  # when it last served a request (Engine.clock)
+
+
+class Engine:
+    """The model, its cache slots and their prefix caches. Used only from the worker thread."""
+
+    def __init__(self, model, head=None, max_len=65536, snapshots=16, chunk=None, slots=2):
         import mlx.core as mx
 
         from breakaway.engine import PREFILL_CHUNK
 
         self.mx, self.model, self.head = mx, model, head
         self.max_len, self.keep, self.chunk = max_len, snapshots, chunk or PREFILL_CHUNK
-        self.cache = self.model.make_cache(max_len)
-        self.head_cache = self.head.make_cache(max_len) if self.head else None
-        self.empty = _Entry((), self.model.snapshot(self.cache), self._head_snapshot(), None)
-        self.entries: list[_Entry] = []
+        self.slots = [self._new_slot() for _ in range(max(slots, 1))]
+        self.slot, self.clock, self.last = self.slots[0], 0, {}
         inf = [(0, float("inf"))]  # speculation never loses until calibrate()
         self.plain_points = {"greedy": inf, "sample": inf}
 
+    def _new_slot(self) -> _Slot:
+        cache = self.model.make_cache(self.max_len)
+        head_cache = self.head.make_cache(self.max_len) if self.head else None
+        empty = _Entry((), self.model.snapshot(cache), self.head.snapshot(head_cache) if self.head else None, None)
+        return _Slot(cache, head_cache, empty)
+
+    # The slot serving the current request.
+    cache = property(lambda self: self.slot.cache)
+    head_cache = property(lambda self: self.slot.head_cache)
+    empty = property(lambda self: self.slot.empty)
+    entries = property(lambda self: self.slot.entries)
+
+    def _choose(self, ids: list) -> _Slot:
+        """The slot whose snapshots hold the longest start of ids; on a tie, the one
+        that loses fewest cached tokens to it, then the most recently used. With no
+        start held anywhere, the least recently used slot: an unrelated request (a
+        client's side request) leaves the other slot's conversation warm."""
+        P = len(ids)
+
+        def match(slot):
+            return max((len(e.ids) for e in slot.entries if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids), default=0)
+
+        scored = []
+        for slot in self.slots:
+            m = match(slot)
+            held = max((len(e.ids) for e in slot.entries), default=0)
+            scored.append((m, -(held - m), slot.used, slot))
+        best = max(scored, key=lambda x: x[:3])
+        if best[0] == 0:
+            best = min(scored, key=lambda x: x[2])
+        return best[3]
+
     def _evict(self) -> None:
-        """Down to `keep` snapshots: first the ends of earlier prompts (a later
-        prompt extends them, and its end is kept), oldest first, then the shortest.
-        Snapshots at chunk multiples outlive turn ends: they are what a new
-        conversation with the same system prompt or document reuses."""
-        while len(self.entries) > max(self.keep, 0):
-            ends = [e for e in self.entries[:-1] if len(e.ids) % self.chunk]
-            self.entries.remove(ends[0] if ends else self.entries[0])
+        """Down to `keep` snapshots in the current slot: first the ends of earlier
+        prompts (a later prompt extends them, and its end is kept), oldest first,
+        then the shortest. Snapshots at chunk multiples outlive turn ends: they are
+        what a new conversation with the same system prompt or document reuses."""
+        entries = self.slot.entries
+        while len(entries) > max(self.keep, 0):
+            ends = [e for e in entries[:-1] if len(e.ids) % self.chunk]
+            entries.remove(ends[0] if ends else entries[0])
 
     def _head_snapshot(self):
         return self.head.snapshot(self.head_cache) if self.head else None
@@ -394,6 +470,10 @@ class Engine:
 
         mx, P = self.mx, len(ids)
         x = mx.array(ids)[None]
+        self.slot = self._choose(ids)
+        self.clock += 1
+        self.slot.used = self.clock
+        held = max((len(e.ids) for e in self.entries), default=0)
         start = self.empty
         for e in sorted(self.entries, key=lambda e: -len(e.ids)):
             if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids:
@@ -411,7 +491,8 @@ class Engine:
         # prompt: only snapshots of a start of it stay valid (snapshots copy no
         # rows, so the kept ones are always one path, shortest first).
         path = tuple(ids[:hit])
-        self.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
+        self.slot.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
+        self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": held - hit}
         # Feed up to the last token in pieces ending at multiples of the chunk, and
         # keep a snapshot after each: prompts sharing a long start (a system prompt,
         # a document) reuse it even when they differ before the end.
@@ -427,45 +508,86 @@ class Engine:
         self._evict()
         last = x[:, P - 1 :]
         sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
+        mode = "sample" if sampling else "greedy"
 
-        def plain(prompt, n, seed):
+        def plain(prompt, n, seed, trace=None):
             if sampling:
-                return sp.sample_stream(self.model, prompt, sampling, self.cache, seed=seed, n=n)
-            return sp.greedy_stream(self.model, prompt, self.cache, n=n)
+                return sp.sample_stream(self.model, prompt, sampling, self.cache, seed=seed, n=n, trace=trace)
+            return sp.greedy_stream(self.model, prompt, self.cache, n=n, trace=trace)
 
         if not self.head:
             return plain(last, n, seed), hit
         self.stats = stats = sp.Stats()
-        if sampling:
-            spec = sp.speculative_sample_stream(
-                self.model, self.head, last, sampling, self.cache, self.head_cache, seed=seed, stats=stats, n=n, pending=pending
+
+        def spec(prompt, n, seed, pending=None, fed=None):
+            if sampling:
+                return sp.speculative_sample_stream(
+                    self.model, self.head, prompt, sampling, self.cache, self.head_cache, seed=seed, stats=stats, n=n,
+                    pending=pending, fed=fed,
+                )
+            return sp.speculative_greedy_stream(
+                self.model, self.head, prompt, self.cache, self.head_cache, stats=stats, n=n, pending=pending, fed=fed
             )
-        else:
-            spec = sp.speculative_greedy_stream(self.model, self.head, last, self.cache, self.head_cache, stats=stats, n=n, pending=pending)
-        rest = lambda t, done: plain(mx.array([[t]]), n - done, seed + 1)
-        return sp.with_fallback(spec, rest, self._losing(P, "sample" if sampling else "greedy"), stats), hit
+
+        trace, at = {}, {}
+        losing = self._losing(P, mode)
+
+        def to_plain(t, done):
+            # The head is left as the closed stream left it; its pending row pairs with t.
+            at.update(t=t, pending=stats.pending, spec_ms=losing.spec_ms)
+            return plain(mx.array([[t]]), n - done, seed + len(stats.switches), trace), self._regained(at["spec_ms"])
+
+        def to_spec(t, done):
+            # The plain stream fed t0 (the last speculative token) and every token it
+            # yielded; the head gets their rows now, from the hidden states it kept.
+            ids = mx.array([[at["t"], *trace["tokens"]]])
+            hidden = mx.concatenate([at["pending"], *trace["hidden"][:-1]], axis=1)
+            for a in range(0, ids.shape[1], self.chunk):
+                mx.eval(self.head.forward(ids[:, a : a + self.chunk], self.head_cache, inputs=(hidden[:, a : a + self.chunk],)))
+            nonlocal losing
+            losing = self._losing(P + done, mode)
+            fed = (trace["logits"], trace["hidden"][-1])
+            return spec(None, n - done, seed + len(stats.switches), fed=fed), losing
+
+        return sp.switching(spec(last, n, seed, pending), losing, to_plain, to_spec, stats), hit
 
     def _losing(self, P: int, mode: str, window: int = 64, every: int = 16, slack: float = 1.0, checks: int = 1):
-        """losing() for with_fallback: whether the last `window` tokens took longer
+        """losing() for switching: whether the last `window` tokens took longer
         than `slack` times a plain step at this position (plain_ms), at `checks`
         checks in a row. Two in a row cut wrong fallbacks on winning text but let a
         losing prompt lose ~10 rounds longer (fallback-ab-checks2.log). Where
         speculation loses it loses by ~13% (short-context-ab.log), where it wins it
-        wins by 10% or more."""
-        times, count, slow = [], 0, 0
+        wins by 10% or more. When it says yes, losing.spec_ms is what regained
+        compares plain steps with: speculation's time per token (without the
+        window's longest gap) at the last check that passed, else at this one. Not
+        the window that failed: after a 2 s stall the GPU runs slow for a while, and
+        that window read 12.9 ms per token where speculation had run at 10.9
+        (stall-debug.log)."""
+        clock, slow, passed = _Clock(window), 0, None
 
         def losing() -> bool:
-            nonlocal count, slow
-            times.append(time.perf_counter())
-            del times[: -window - 1]
-            count += 1
-            if len(times) <= window or count % every:
+            nonlocal slow, passed
+            if not clock.tick(every):
                 return False
-            per_token = (times[-1] - times[0]) / window
-            slow = slow + 1 if per_token > slack * self.plain_ms(P + count, mode) / 1e3 else 0
-            return slow >= checks
+            slow = slow + 1 if clock.per_token() > slack * self.plain_ms(P + clock.count, mode) / 1e3 else 0
+            if slow < checks:
+                if not slow:
+                    passed = clock.per_token(trimmed=True) * 1e3
+                return False
+            losing.spec_ms = passed if passed is not None else clock.per_token(trimmed=True) * 1e3
+            return True
 
+        losing.spec_ms = None
         return losing
+
+    def _regained(self, spec_ms: float, window: int = 64, every: int = 16):
+        """regained() for switching, after falling back: whether plain steps, timed
+        live over the last `window` tokens (without the longest gap), now take
+        longer than speculation's tokens did when it fell back (spec_ms). plain_ms
+        is calibrated at load; this catches the machine having slowed since (other
+        work on the GPU, heat), and a fallback set off by a stall."""
+        clock = _Clock(window)
+        return lambda: clock.tick(every) and clock.per_token(trimmed=True) * 1e3 > spec_ms
 
     def calibrate(self, positions=(64, 2048, 8192, 16384), steps=24, reps=3) -> None:
         """Time plain one-token steps (pipelined, as greedy_stream and sample_stream
@@ -534,7 +656,7 @@ def load_engine(args) -> Engine:
         from breakaway.models.qwen4.mtp import load_mtp
 
         head = load_mtp(model, Path(args.mtp), bits=4)
-    engine = Engine(model, head, args.max_len, args.snapshots)
+    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots)
     if head:
         engine.calibrate()
     return engine
@@ -564,6 +686,11 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
         finally:
             if stream is not None:
                 stream.close()  # rolls back rounds queued past the last token
+                info = dict(engine.last)
+                if engine.head is not None:
+                    st = engine.stats
+                    info.update(rounds=st.rounds, accepted=st.accepted, fell_back_at=st.fell_back_at, switches=st.switches)
+                job.events.put(("info", info))
             job.events.put(("end", None))
 
 
@@ -595,9 +722,31 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status: int, kind: str, message: str) -> None:
         self._json(status, {"type": "error", "error": {"type": kind, "message": message}, "request_id": self.request_id})
 
+    def _record(self, **fields) -> None:
+        """One line of numbers per request to --log (never bodies or headers)."""
+        if self.server.log is None:
+            return
+        line = json.dumps({"t": round(time.time(), 3), "path": self.path.split("?")[0], **fields})
+        with self.server.log_lock:
+            self.server.log.write(line + "\n")
+            self.server.log.flush()
+
+    def do_HEAD(self):
+        self._record(method="HEAD", status=200)
+        self.send_response(200)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        self.request_id = "req_" + secrets.token_hex(12)
+        self._record(method="GET", status=404)
+        self._error(404, "not_found_error", f"no route for GET {self.path.split('?')[0]}")
+
     def do_POST(self):
         self.request_id, self.wrote_headers = "req_" + secrets.token_hex(12), False
+        self.t0, self.stats = time.perf_counter(), {}
         path = self.path.split("?")[0].rstrip("/")
+        status = 200
         try:
             length = int(self.headers.get("content-length") or 0)
             try:
@@ -614,13 +763,18 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise RequestError(f"no route for POST {path}", 404, "not_found_error")
         except RequestError as e:
+            status = e.status
+            self.stats["error"] = str(e)[:200]
             self._error(e.status, e.kind, str(e))
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            status = "disconnected"
         except Exception as e:  # noqa: BLE001 - a bug of ours: still answer in the API's error shape
-            if self.wrote_headers:
-                return
-            self._error(500, "api_error", f"{type(e).__name__}: {e}")
+            status = 500
+            self.stats["error"] = f"{type(e).__name__}: {e}"[:200]
+            if not self.wrote_headers:
+                self._error(500, "api_error", f"{type(e).__name__}: {e}")
+        finally:
+            self._record(method="POST", status=status, seconds=round(time.perf_counter() - self.t0, 3), **self.stats)
 
     def _encode(self, chat, options) -> list:
         import jinja2
@@ -649,9 +803,12 @@ class Handler(BaseHTTPRequestHandler):
         if temperature < 0 or top_k < 0 or not 0 < top_p <= 1:
             raise RequestError("expected temperature >= 0, top_k >= 0 and 0 < top_p <= 1")
         ids = self._encode(chat, options)
+        self.stats.update(model=body.get("model"), prompt=len(ids), max_tokens=max_tokens, stream=bool(body.get("stream")),
+                          tools=len(options.get("tools") or []), thinking=options.get("enable_thinking"))
         room = self.server.max_len - len(ids) - 2  # a speculative round may feed two tokens past the last
         if room < 1:
-            raise RequestError(f"prompt is too long: {len(ids)} tokens, the context holds {self.server.max_len}")
+            # The Anthropic API's wording: Claude Code recognizes it and compacts.
+            raise RequestError(f"prompt is too long: {len(ids) + 2} tokens > {self.server.max_len} maximum")
         n = min(max_tokens, room)
         job = Job(ids, n, temperature, top_k, top_p, secrets.randbits(31))
         self.server.jobs.put(job)
@@ -665,15 +822,19 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         send = self._stream_start() if stream else (lambda name, data: None)
         try:
-            stop_reason, out, started = None, 0, False
+            stop_reason, out, started, first = None, 0, False, None
             while True:
                 kind, value = job.events.get()
                 if kind == "start":
+                    self.stats.update(hit=value, queued=round(time.perf_counter() - self.t0, 3))
                     message["usage"]["input_tokens"] = len(ids) - value
                     message["usage"]["cache_read_input_tokens"] = value
                     send("message_start", {"type": "message_start", "message": message})
                     started = True
                 elif kind == "token":
+                    if first is None:
+                        first = time.perf_counter()
+                        self.stats["ttft"] = round(first - self.t0, 3)
                     if stop_reason:
                         continue
                     out += 1
@@ -691,6 +852,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise RequestError(f"{type(value).__name__}: {value}", 500, "api_error")
                     send("error", {"type": "error", "error": {"type": "api_error", "message": str(value)}})
                     return
+                elif kind == "info":
+                    self.stats.update(value)
                 else:  # end
                     break
             stop_reason = stop_reason or ("max_tokens" if n == max_tokens else "model_context_window_exceeded")
@@ -698,6 +861,9 @@ class Handler(BaseHTTPRequestHandler):
                 send(*ev)
             message.update(content=asm.content, stop_reason=stop_reason, stop_sequence=asm.stop_sequence)
             message["usage"]["output_tokens"] = out
+            self.stats.update(out=out, stop=stop_reason, tool_uses=asm.tool_uses, bad_calls=asm.bad_calls)
+            if out > 1 and first is not None:
+                self.stats["tok_s"] = round((out - 1) / max(time.perf_counter() - first, 1e-9), 1)
             if stream:
                 send("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": asm.stop_sequence},
                                        "usage": {"output_tokens": out}})
@@ -745,6 +911,8 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
     server.daemon_threads = True
     server.chat, server.jobs, server.max_len = chat, jobs, args.max_len
     server.model_name, server.verbose = Path(args.model_dir).name, args.verbose
+    log = getattr(args, "log", None)
+    server.log, server.log_lock = (open(log, "a") if log else None), threading.Lock()
     return server
 
 
@@ -754,10 +922,12 @@ def main(argv=None):
     p.add_argument("--mtp", help="the model's draft head (Qwen4: mtp.* tensors), for speculative decoding")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--max-len", type=int, default=32768, help="context length, in tokens")
+    p.add_argument("--max-len", type=int, default=65536, help="context length, in tokens (the quality bar checks to 64K)")
     p.add_argument("--snapshots", type=int, default=16, help="prompt snapshots kept for the prefix cache (Qwen4: 64.6 MB each)")
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
+    p.add_argument("--slots", type=int, default=2, help="cache slots (each holds one conversation's prefix cache)")
+    p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)
     t0 = time.perf_counter()
     server = serve(args)

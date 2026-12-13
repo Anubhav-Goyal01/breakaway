@@ -472,7 +472,7 @@ class SharedExpert(nn.Module):
         self.down_proj = QLinear(width, c.hidden_size, *q)
 
 
-# Calls of up to this many tokens use the stacked shared-expert product
+# Calls of up to this many rows (tokens, over the whole batch) use the stacked shared-expert product
 # (MoE.stack). Measured at Qwen4's shapes (2,048 in; 512, 512 and 1 out): stacked
 # equals separate bit for bit at 1 to 3 rows; from 4 to 16 (and 32 on) MLX's
 # kernel choice for the 1,025-wide product gives other last bits.
@@ -576,7 +576,7 @@ class MoE(nn.Module):
 
         s = self.shared_expert
         stacked = self.__dict__.get("_shared_in")
-        if stacked is not None and x.shape[1] <= _STACKED_ROWS and not one_row_at_a_time():
+        if stacked is not None and x.size // x.shape[-1] <= _STACKED_ROWS and not one_row_at_a_time():
             # gate, up and the shared expert's gate row in one product (stack).
             # Up to _STACKED_ROWS rows, where it is bit for bit the separate products.
             w = s.gate_proj.weight.shape[0]
@@ -846,6 +846,29 @@ class Qwen4(Runtime, nn.Module):
                 # The originals are free now; MLX would keep them in its buffer
                 # cache (measured: 6.8 GB held after loading).
                 mx.clear_cache()
+
+    def share_stacks(self, other: "Qwen4") -> None:
+        """Run stacked on another instance's stacked buffers (MoE.stack), when this
+        one was loaded on that one's parameters (load(..., weights=...) does not
+        stack shared weights; stacking them would copy them a second time). Checks
+        that every parameter it reads stacked is a view of them."""
+        if not (self.options.use_kernels and self.options.stack_projections):
+            return
+        for mine, theirs in zip(self.model.layers, other.model.layers):
+            a, b = mine.mlp, theirs.mlp
+            for dst, src, attr, parts in (
+                (a.switch_mlp, b.switch_mlp, "_gate_up", [b.switch_mlp.gate_proj, b.switch_mlp.up_proj]),
+                (a, b, "_shared_in", [b.shared_expert.gate_proj, b.shared_expert.up_proj, b.shared_expert_gate]),
+            ):
+                stacked = src.__dict__.get(attr)
+                if stacked is None:
+                    raise ValueError(f"the other instance is not stacked ({attr})")
+                mine_parts = [dst.gate_proj, dst.up_proj] if attr == "_gate_up" else [
+                    dst.shared_expert.gate_proj, dst.shared_expert.up_proj, dst.shared_expert_gate]
+                for m, o in zip(mine_parts, parts):
+                    if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
+                        raise ValueError(f"not loaded on the other instance's parameters ({attr})")
+                object.__setattr__(dst, attr, stacked)
 
     def new_states(self, capacity: int) -> list[LayerState]:
         layers = []

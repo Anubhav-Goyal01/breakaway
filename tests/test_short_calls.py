@@ -17,7 +17,11 @@ from .reference import DATA
 
 @pytest.fixture(scope="module")
 def exact(qwen4_with):
-    return qwen4_with(exact_short_calls=True)
+    """Stacked, as the served model runs (conftest.qwen4_with)."""
+    model = qwen4_with(exact_short_calls=True)
+    mlp = model.model.layers[0].mlp
+    assert "_gate_up" in mlp.switch_mlp.__dict__ and "_shared_in" in mlp.__dict__
+    return model
 
 
 @pytest.fixture(scope="module")
@@ -292,3 +296,32 @@ def test_short_calls_are_row_by_row(exact, ids, position):
         exact.restore(cache, snap)
         apart = mx.concatenate([exact.forward(x[:, i : i + 1], cache) for i in range(S)], axis=1)
         assert mx.array_equal(together, apart).item(), S
+
+
+def test_server_goes_back_to_speculation_after_a_stall(exact, mtp_head):
+    """A 2 s stall (the client, the machine) in a run where speculation wins sets
+    off the fallback; timed live, plain steps are slower than speculation's tokens
+    were, so the stream goes back to speculating, and still gives plain greedy's
+    tokens: the plain stretch's tokens reach the head from the hidden states kept."""
+    import time
+
+    from breakaway.engine import prefill
+    from breakaway.server import Engine
+    from breakaway.speculative import greedy_stream
+
+    ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
+    engine = Engine(exact, mtp_head, max_len=4096)
+    engine.calibrate()
+    stream, _ = engine.start(ids, 400, 0.0, 0, 1.0, 0)
+    got = []
+    for i, t in enumerate(stream):
+        got.append(t)
+        if i == 100:
+            time.sleep(2)
+    stats = engine.stats
+    assert stats.fell_back_at is not None and len(stats.switches) >= 2, stats.switches
+    back_at = stats.switches[1][1]
+    assert back_at < 300 and stats.rounds > stats.switches[1][0]  # speculated again, for a while
+    cache = exact.make_cache(4096)
+    prefill(exact, mx.array(ids[:-1])[None], cache)
+    assert got == list(greedy_stream(exact, mx.array(ids[-1:])[None], cache, n=400))

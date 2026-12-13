@@ -150,3 +150,53 @@ def test_with_fallback_switches_once_speculation_loses():
         got.append(t)
     assert closed and stats.fell_back_at == 28 and len(asked) == 28
     assert got[:28] == [1000 + r for r in range(1, 29)] and got[28:] == list(range(28, 40))
+
+
+def test_switching_goes_back_and_forth_up_to_the_limit():
+    """switching: spec until losing(), plain until regained(), spec again; each
+    switch passes on the last token and the count so far; after `limit` switches
+    the stream runs to the end, never asked again."""
+    from breakaway import speculative as sp
+
+    stats = sp.Stats()
+    calls, closed = [], []
+
+    def stream(base, total):
+        def gen():
+            try:
+                for i in range(total):
+                    stats.rounds += 1
+                    yield base + i
+            finally:
+                closed.append(base)
+        return gen()
+
+    def every(k):  # a check that says yes every k-th time it is asked
+        asked = []
+        return lambda: asked.append(1) or len(asked) % k == 0
+
+    def to_plain(last, done):
+        calls.append(("plain", last, done))
+        return stream(2000 + done, 100), every(5)
+
+    def to_spec(last, done):
+        calls.append(("spec", last, done))
+        return stream(1000 + done, 100), every(4)
+
+    got = list(sp.switching(stream(1000, 100), every(4), to_plain, to_spec, stats, limit=3))
+    assert calls == [("plain", 1003, 4), ("spec", 2008, 9), ("plain", 1012, 13)]
+    assert got[:4] == [1000, 1001, 1002, 1003] and got[4:9] == list(range(2004, 2009))
+    assert got[9:13] == list(range(1009, 1013)) and got[13:] == list(range(2013, 2113))
+    assert stats.fell_back_at == 4 and [k for _, k in stats.switches] == [4, 9, 13]
+    assert closed == [1000, 2004, 1009, 2013]
+
+
+def test_clock_trims_the_longest_gap():
+    from breakaway.server import _Clock
+
+    c = _Clock(4)
+    c.times = [0.0, 0.01, 0.02, 2.02, 2.03]  # one 2 s stall in four gaps
+    assert abs(c.per_token() - 2.03 / 4) < 1e-9
+    assert abs(c.per_token(trimmed=True) - 0.01) < 1e-9
+    c = _Clock(2)
+    assert [c.tick(every=2) for _ in range(5)] == [False, False, False, True, False]
