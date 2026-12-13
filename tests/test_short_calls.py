@@ -235,23 +235,85 @@ def _story_ids(qwen4_path):
     return chat.encode([{"role": "user", "content": "Write a long story about a lighthouse keeper and a storm."}], enable_thinking=False)
 
 
+def _greedy_after(model, ids, n):
+    from breakaway.engine import prefill
+    from breakaway.speculative import greedy_stream
+
+    cache = model.make_cache(4096)
+    prefill(model, mx.array(ids[:-1])[None], cache)
+    return list(greedy_stream(model, mx.array(ids[-1:])[None], cache, n=n))
+
+
 def test_server_falls_back_to_plain_decoding_where_guesses_miss(exact, mtp_head, qwen4_path):
     """On a story prompt the head's guesses are accepted about half the time and
-    speculation is slower than plain steps: the server's stream switches to plain
-    greedy and still gives plain greedy's tokens (fed with the same call boundaries)."""
-    from breakaway.engine import prefill
+    speculation is slower than plain steps: the server's stream goes plain for
+    256 tokens, tries speculation again, goes plain for 512, and still gives plain
+    greedy's tokens (fed with the same call boundaries)."""
     from breakaway.server import Engine
-    from breakaway.speculative import greedy_stream
 
     ids = _story_ids(qwen4_path)
     engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
     engine.calibrate()
-    stream, _ = engine.start(ids, 200, 0.0, 0, 1.0, 0)
+    stream, _ = engine.start(ids, 1100, 0.0, 0, 1.0, 0)
     got = list(stream)
-    assert engine.stats.fell_back_at is not None
-    cache = exact.make_cache(4096)
-    prefill(exact, mx.array(ids[:-1])[None], cache)
-    assert got == list(greedy_stream(exact, mx.array(ids[-1:])[None], cache, n=200))
+    at = [k for _, k in engine.stats.switches]
+    assert len(at) >= 3 and at[1] - at[0] == 256 and (len(at) == 3 or at[3] - at[2] == 512), at
+    assert got == _greedy_after(exact, ids, 1100)
+
+
+@pytest.fixture(scope="module")
+def calibrated(exact, mtp_head):
+    from breakaway.server import Engine
+
+    engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
+    engine.calibrate()
+    return engine
+
+
+def test_a_stall_or_an_idle_gpu_does_not_set_off_the_fallback(calibrated, exact):
+    """A 2 s stall in a run where speculation wins, and a request that starts after
+    the GPU sat idle (a client's tool running), keep speculating: the verdict reads
+    acceptance and the rounds' own times, which slow down together with plain steps."""
+    import time
+
+    ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
+    stream, _ = calibrated.start(ids, 400, 0.0, 0, 1.0, 0)
+    got = []
+    for i, t in enumerate(stream):
+        got.append(t)
+        if i == 100:
+            time.sleep(2)
+    assert calibrated.stats.switches == []
+    assert got == _greedy_after(exact, ids, 400)
+    time.sleep(5)
+    stream, _ = calibrated.start(ids, 300, 0.0, 0, 1.0, 0)
+    assert list(stream) == got[:300] and calibrated.stats.switches == []
+
+
+def test_a_stall_right_after_going_back_to_speculation(calibrated, exact):
+    """Speculation made to lose at first (r0 inflated), then judged as calibrated:
+    after 256 plain tokens it speculates again, a 2 s stall lands right after it
+    does, and it keeps speculating; the tokens are plain greedy's throughout."""
+    import time
+
+    ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
+    true_r0 = calibrated.r0_points
+    calibrated.r0_points = {m: [(p, 3 * r) for p, r in pts] for m, pts in true_r0.items()}
+    try:
+        stream, _ = calibrated.start(ids, 700, 0.0, 0, 1.0, 0)
+        got, stalled = [], False
+        for t in stream:
+            got.append(t)
+            switches = calibrated.stats.switches
+            if len(switches) == 1:
+                calibrated.r0_points = true_r0
+            if len(switches) == 2 and not stalled:
+                time.sleep(2)
+                stalled = True
+    finally:
+        calibrated.r0_points = true_r0
+    assert stalled and len(calibrated.stats.switches) == 2, calibrated.stats.switches
+    assert got == _greedy_after(exact, ids, 700)
 
 
 def test_server_path_keeps_the_head_aligned(exact, mtp_head):
@@ -296,32 +358,3 @@ def test_short_calls_are_row_by_row(exact, ids, position):
         exact.restore(cache, snap)
         apart = mx.concatenate([exact.forward(x[:, i : i + 1], cache) for i in range(S)], axis=1)
         assert mx.array_equal(together, apart).item(), S
-
-
-def test_server_goes_back_to_speculation_after_a_stall(exact, mtp_head):
-    """A 2 s stall (the client, the machine) in a run where speculation wins sets
-    off the fallback; timed live, plain steps are slower than speculation's tokens
-    were, so the stream goes back to speculating, and still gives plain greedy's
-    tokens: the plain stretch's tokens reach the head from the hidden states kept."""
-    import time
-
-    from breakaway.engine import prefill
-    from breakaway.server import Engine
-    from breakaway.speculative import greedy_stream
-
-    ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
-    engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
-    engine.calibrate()
-    stream, _ = engine.start(ids, 400, 0.0, 0, 1.0, 0)
-    got = []
-    for i, t in enumerate(stream):
-        got.append(t)
-        if i == 100:
-            time.sleep(2)
-    stats = engine.stats
-    assert stats.fell_back_at is not None and len(stats.switches) >= 2, stats.switches
-    back_at = stats.switches[1][1]
-    assert back_at < 300 and stats.rounds > stats.switches[1][0]  # speculated again, for a while
-    cache = exact.make_cache(4096)
-    prefill(exact, mx.array(ids[:-1])[None], cache)
-    assert got == list(greedy_stream(exact, mx.array(ids[-1:])[None], cache, n=400))

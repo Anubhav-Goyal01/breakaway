@@ -20,6 +20,7 @@ exact_short_calls, the output equals plain greedy decoding token for token;
 without it, the two-token call rounds differently and a near tie can go the other way.
 """
 
+import statistics
 import time
 from dataclasses import dataclass, field
 
@@ -127,7 +128,8 @@ class Stats:
     # The head's pending row (see feed) once the stream is closed: what feeding the
     # tokens after the last one yielded pairs with that token.
     pending: object = None
-    # When a list: (time.perf_counter(), accepted) appended as each round's result is read.
+    # When a list: (time.perf_counter(), accepted) appended as each round's result
+    # is read (round_gain reads it).
     round_log: list | None = None
 
     @property
@@ -491,3 +493,25 @@ def switching(spec, losing, to_plain, to_spec=None, stats: "Stats | None" = None
         close = getattr(cur, "close", None)
         if close is not None:
             close()
+
+
+def round_gain(log: list, r0: float) -> float:
+    """Speculation's speed over plain decoding's, from rounds as Stats.round_log
+    records them: (1 + a) / (r0 + (1 - a) * p). a: the share of rounds accepted
+    (each gives two tokens, a rejected one gives one); r0: a round after an
+    acceptance, in plain steps (calibrated: Engine.calibrate); p: the extra a round
+    costs after a rejection (the host rebuilds it while the GPU waits), in plain
+    steps, measured here. Both times are medians over the rounds and the plain step
+    is read off them (median round after an acceptance / r0), so what slows the
+    whole machine (the GPU clocking down while a client's tool ran, a stall, other
+    work) slows both sides alike and leaves the verdict alone."""
+    rounds = list(zip(log, log[1:]))
+    a = sum(ok for _, (_, ok) in rounds) / len(rounds)
+    after_ok = [t1 - t0 for (t0, prev), (t1, _) in rounds if prev]
+    if not after_ok:  # nothing accepted to time a round by: at least r0 per token
+        return 1 / r0
+    after_miss = [t1 - t0 for (t0, prev), (t1, _) in rounds if not prev]
+    A = statistics.median(after_ok)
+    R = statistics.median(after_miss) if after_miss else A
+    p = max(R - A, 0.0) / (A / r0)
+    return (1 + a) / (r0 + (1 - a) * p)

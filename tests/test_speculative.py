@@ -191,12 +191,28 @@ def test_switching_goes_back_and_forth_up_to_the_limit():
     assert closed == [1000, 2004, 1009, 2013]
 
 
-def test_clock_trims_the_longest_gap():
-    from breakaway.server import _Clock
+def test_round_gain_reads_acceptance_not_the_clock():
+    """round_gain: (1 + a) / (r0 + (1 - a) * p). Slowing every round alike (the
+    GPU clocked down after an idle) or one round by 2 s (a stall) leaves it alone."""
+    from breakaway.speculative import round_gain
 
-    c = _Clock(4)
-    c.times = [0.0, 0.01, 0.02, 2.02, 2.03]  # one 2 s stall in four gaps
-    assert abs(c.per_token() - 2.03 / 4) < 1e-9
-    assert abs(c.per_token(trimmed=True) - 0.01) < 1e-9
-    c = _Clock(2)
-    assert [c.tick(every=2) for _ in range(5)] == [False, False, False, True, False]
+    def log(times, oks):
+        t, out = 0.0, [(0.0, True)]
+        for dt, ok in zip(times, oks):
+            t += dt
+            out.append((t, ok))
+        return out
+
+    oks = [i % 10 != 9 for i in range(64)]  # 6 rejected: a = 58 / 64
+    # after an acceptance 20 ms, after a rejection 24 ms; r0 1.6: a plain step 12.5 ms, p 0.32
+    times = [0.024 if not prev else 0.020 for prev in [True] + oks[:-1]]
+    a = 58 / 64
+    want = (1 + a) / (1.6 + (1 - a) * 0.32)
+    assert abs(round_gain(log(times, oks), 1.6) - want) < 1e-9
+    assert abs(round_gain(log([t * 1.3 for t in times], oks), 1.6) - want) < 1e-9
+    stalled = list(times)
+    stalled[30] += 2.0
+    assert abs(round_gain(log(stalled, oks), 1.6) - want) < 1e-9
+    half = [i % 2 == 0 for i in range(64)]  # a = 0.5: below break-even at r0 1.6
+    assert round_gain(log([0.02] * 64, half), 1.6) < 1
+    assert abs(round_gain(log([0.02] * 64, [False] * 64), 1.6) - 1 / 1.6) < 1e-9
