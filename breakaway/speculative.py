@@ -325,6 +325,12 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
                 keys = next_keys()
             undo(mark, keep=True)
             mark = None
+            # Drop the discarded round before building its replacement: its graph
+            # still takes the cache arrays as inputs, and an array with a second
+            # reference is copied, not written in place (MLX donates only at
+            # use_count 1), so each KV write after a reject copied the whole buffer:
+            # +8.2 ms per such round at 32K, -11% tok/s on a story (reject-ab.log).
+            nxt = None
             stats.pending = cur.hidden[:, :1]
             yield r_val
             emitted += 1
