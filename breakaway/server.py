@@ -395,7 +395,7 @@ class _Slot:
 class Engine:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
-    def __init__(self, model, head=None, max_len=65536, snapshots=16, chunk=None, slots=2, fallback=False):
+    def __init__(self, model, head=None, max_len=65536, snapshots=16, chunk=None, slots=2, fallback=False, route_after=8192):
         import mlx.core as mx
 
         from breakaway.engine import PREFILL_CHUNK
@@ -406,7 +406,7 @@ class Engine:
         # requests where it fired (each switched back at its first check; each
         # request starts after the GPU idled while a tool ran) and stuck in plain
         # for 3,680 tokens of one reply (requests-session.jsonl).
-        self.fallback = fallback
+        self.fallback, self.route_after = fallback, route_after
         self.slots = [self._new_slot() for _ in range(max(slots, 1))]
         self.slot, self.clock, self.last = self.slots[0], 0, {}
         # Until calibrate(): a round costs one plain step, so speculation never loses.
@@ -429,7 +429,12 @@ class Engine:
         """The slot whose snapshots hold the longest start of ids; on a tie, the one
         that loses fewest cached tokens to it, then the most recently used. With no
         start held anywhere, the least recently used slot: an unrelated request (a
-        client's side request) leaves the other slot's conversation warm."""
+        client's side request) leaves the other slot's conversation warm. The same
+        when the best slot would lose more than route_after cached tokens past the
+        match: a Claude Code subagent shares the conversation's system prompt (4K
+        tokens) and then diverges, and in the conversation's slot it rewrote 16K
+        of it, so the conversation's next turn started cold (requests-long.jsonl).
+        In the other slot it rereads the shared start instead."""
         P = len(ids)
 
         def match(slot):
@@ -441,7 +446,7 @@ class Engine:
             held = max((len(e.ids) for e in slot.entries), default=0)
             scored.append((m, -(held - m), slot.used, slot))
         best = max(scored, key=lambda x: x[:3])
-        if best[0] == 0:
+        if best[0] == 0 or -best[1] > self.route_after:
             best = min(scored, key=lambda x: x[2])
         return best[3]
 
@@ -683,7 +688,8 @@ def load_engine(args) -> Engine:
         from breakaway.models.qwen4.mtp import load_mtp
 
         head = load_mtp(model, Path(args.mtp), bits=4)
-    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots, fallback=args.fallback)
+    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots, fallback=args.fallback,
+                    route_after=args.route_after)
     if head and args.fallback:
         engine.calibrate()
         r0 = {m: [(p, round(r, 3)) for p, r in pts] for m, pts in engine.r0_points.items()}
@@ -716,6 +722,9 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
             if stream is not None:
                 stream.close()  # rolls back rounds queued past the last token
                 info = dict(engine.last)
+                mx = engine.mx  # MLX's memory after the request, GB: in use, peak since start, freed buffers kept
+                info.update(active_gb=round(mx.get_active_memory() / 1e9, 2), peak_gb=round(mx.get_peak_memory() / 1e9, 2),
+                            cache_gb=round(mx.get_cache_memory() / 1e9, 2))
                 if engine.head is not None:
                     st = engine.stats
                     info.update(rounds=st.rounds, accepted=st.accepted, fell_back_at=st.fell_back_at, switches=st.switches,
@@ -968,6 +977,8 @@ def main(argv=None):
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--fallback", action="store_true", help="go plain where speculation loses (judged by acceptance; experimental)")
+    p.add_argument("--route-after", type=int, default=8192,
+                   help="send a request to the least recently used slot when the best one would lose more cached tokens than this")
     p.add_argument("--slots", type=int, default=2, help="cache slots (each holds one conversation's prefix cache)")
     p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)

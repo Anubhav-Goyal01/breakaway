@@ -499,3 +499,23 @@ def test_official_client_streams_text_and_tool_use(server):
         msg = s.get_final_message()
     calls = [b for b in msg.content if b.type == "tool_use"]
     assert msg.stop_reason == "tool_use" and calls[0].name == "get_weather" and calls[0].input == {"city": "Paris"}
+
+
+def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
+    """A request that shares only the conversation's start (a subagent: the same
+    system prompt, then its own task) would lose the conversation's cache past the
+    shared start in its slot: it goes to the other slot, rereads the start there
+    (here cold: hit 0),
+    and the conversation's next turn is still warm. Below route_after, a request
+    that diverges late stays in the slot."""
+    from breakaway.server import Engine
+
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256)
+    main, sub = ids[:900], ids[:128] + ids[1500:1700]
+    late = ids[:960] + ids[2000:2100]  # leaves the conversation at 960 (a chunk multiple): loses 39 cached tokens
+    for prompt, want_hit, want_slot in ((main, 0, 0), (sub, 0, 1), (ids[:1000], 899, 0), (late, 960, 0)):
+        s, hit = engine.start(prompt, 4, 0.0, 0, 1.0, 0)
+        list(s)
+        s.close()
+        assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
