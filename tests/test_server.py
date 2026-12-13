@@ -681,3 +681,44 @@ def test_a_rewind_stays_in_its_slot(qwen4, head):
         list(s)
         s.close()
         assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
+
+
+def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4, head, monkeypatch):
+    """long4's pattern, scaled down (requests-long4.jsonl: the conversation at 65-72K,
+    a subagent from 9.8K to 42.7K, then the conversation again). With slots of equal
+    length the subagent never leaves its own slot; when the rows of both pass
+    held_cap, the conversation's slot gives back rows down to its longest snapshot
+    that fits, keeps its pin, and the conversation's next turn starts from there
+    and decodes what a cold engine does."""
+    from breakaway.server import Engine
+
+    for m in (qwen4, head):  # rows come in grow_by steps: small ones, so a 4K slot grows and shrinks
+        monkeypatch.setattr(m, "grow_by", 256)
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    other = ids[::-1]  # the subagent's own text after the shared start
+    main = ids[:2250]
+    sub = [ids[:64] + other[:236], ids[:64] + other[:636], ids[:64] + other[:1266]]
+    engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=8, held_cap=3072)
+
+    def run(prompt, eng=engine, n=4):
+        s, hit = eng.start(prompt, n, 0.0, 0, 1.0, 0, pin=301 if prompt[:301] == ids[:301] else None, reserve=n)
+        out = list(s)
+        s.close()
+        return hit, out
+
+    run(main)
+    assert engine.slots[0].cache.capacity == 2304
+    for prompt in sub:
+        run(prompt)
+        assert engine.last["slot"] == 1, engine.last
+    cut = engine.last["truncated"]
+    assert [c["slot"] for c in cut] == [0] and cut[0]["rows_from"] == 2304 and cut[0]["rows_to"] <= 3072 - 1536, cut
+    assert engine.slots[0].cache.capacity + engine.slots[1].cache.capacity <= 3072
+    kept = sorted(len(e.ids) for e in engine.slots[0].entries)
+    assert 301 in kept and max(kept) == cut[0]["tokens"] <= 1536, kept
+
+    back = main + other[1500:1550]  # the conversation's next turn
+    hit, out = run(back, n=8)
+    assert (engine.last["slot"], hit) == (0, cut[0]["tokens"]), engine.last
+    cold = Engine(qwen4, head, max_len=4096, chunk=64, snapshots=8, slots=1)
+    assert out == run(back, cold, n=8)[1]

@@ -348,6 +348,26 @@ class Runtime:
         for key in [k for k in steps if k[0] != new]:
             del steps[key]
 
+    def shrink(self, cache: Cache, length: int) -> None:
+        """Give back the positional rows past `length` (rounded up to grow_by): each
+        field is copied to a buffer of the new size, one at a time, and the old one
+        released, so at most one extra field is alive. The cache must be at or before
+        `length` (restore it first). Compiled steps are left alone: they are keyed by
+        capacity and another cache of the old size may still use them."""
+        if cache.position > length:
+            raise ValueError(f"cache is at {cache.position}, past {length}: restore it before shrinking")
+        new = max(self.grow_by, -(-length // self.grow_by) * self.grow_by)
+        if new >= cache.capacity:
+            return
+        for obj, name, axis in cache._positional:
+            a = getattr(obj, name)
+            index = [slice(None)] * a.ndim
+            index[axis] = slice(0, new)
+            b = mx.contiguous(a[tuple(index)])
+            mx.eval(b)
+            del a
+            setattr(obj, name, b)
+
     def forward(
         self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = ()
     ):
