@@ -913,3 +913,21 @@ def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
     stream, hit = engine.start(ids, 8, 0.0, 0, 1.0, 0)  # the engine is still usable
     assert next(stream) is not None
     stream.close()
+
+
+def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_path, monkeypatch):
+    from breakaway import server as srv_mod
+
+    engine = _FakeEngine(chat.tokenizer.encode("Hello there.", add_special_tokens=False).ids, chat.special["<|im_end|>"])
+    srv, url = _fake_server(qwen4_path, engine)
+
+    def broken(self):
+        raise RuntimeError("assembler bug")
+
+    monkeypatch.setattr(srv_mod.Assembler, "finish", broken)
+    try:
+        events = _events(_post(url + "/v1/messages", {**SHORT, "stream": True}))
+        assert events[0]["type"] == "message_start" and events[-1]["type"] == "error"
+        assert "assembler bug" in events[-1]["error"]["message"]
+    finally:
+        srv.shutdown()

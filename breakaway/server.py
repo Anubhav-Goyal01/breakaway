@@ -1121,7 +1121,7 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "not_found_error", f"no route for GET {self.path.split('?')[0]}")
 
     def do_POST(self):
-        self.request_id, self.wrote_headers = "req_" + secrets.token_hex(12), False
+        self.request_id, self.wrote_headers, self.sse = "req_" + secrets.token_hex(12), False, False
         self.t0, self.stats = time.perf_counter(), {}
         path = self.path.split("?")[0].rstrip("/")
         status = 200
@@ -1151,6 +1151,12 @@ class Handler(BaseHTTPRequestHandler):
             self.stats["error"] = f"{type(e).__name__}: {e}"[:200]
             if not self.wrote_headers:
                 self._error(500, "api_error", f"{type(e).__name__}: {e}")
+            elif getattr(self, "sse", False):  # mid-stream: end it with the API's error event, not a bare close
+                try:
+                    self.wfile.write(_sse("error", {"type": "error", "error": {"type": "api_error", "message": f"{type(e).__name__}: {e}"}}))
+                    self.wfile.flush()
+                except OSError:
+                    pass
         finally:
             self._record(method="POST", status=status, seconds=round(time.perf_counter() - self.t0, 3), **self.stats)
 
@@ -1302,7 +1308,7 @@ class Handler(BaseHTTPRequestHandler):
         def send(name, data):
             nonlocal opened
             if not opened:
-                self.wrote_headers = True
+                self.wrote_headers = self.sse = True
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.send_header("cache-control", "no-cache")
