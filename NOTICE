@@ -1,0 +1,40 @@
+breakaway
+Copyright (c) 2026 Anubhav Goyal. Licensed under the MIT License (see LICENSE).
+
+This project contains code ported from, or written to match, the following works.
+
+MLX (https://github.com/ml-explore/mlx), v0.32.5
+  Copyright (c) 2023 Apple Inc. MIT License.
+  breakaway/kernels/router.py: MLX's softmax_single_row and matmul thread layouts.
+  breakaway/kernels/streams.py: MLX's rms_single_row kernel (rms_norm.metal).
+  breakaway/kernels/moe_tail.py: MLX's Sigmoid (unary_ops.h) and reduction order.
+
+mlx-lm (https://github.com/ml-explore/mlx-lm), commit 7b35ab5
+  Copyright (c) 2023 Apple Inc. MIT License.
+  breakaway/kernels/indexed_attention.py: port of kernels/sparse_attention.py.
+  breakaway/kernels/delta_rule.py: ported from kernels/gated_delta.py.
+  mlx-lm is also the reference the test suite checks against (not shipped).
+
+Qwen4 (https://huggingface.co/Qwen/Qwen4-35B-A3B), revision c93e56b8
+  Copyright Alibaba Cloud. Apache License 2.0.
+  breakaway/models/qwen4/ngram.py: n-gram hash constants matching Qwen's original code.
+  breakaway/chat.py: the chat encoding follows Qwen's encoding_qwen4.py and chat template.
+  tools/fetch_mtp.py downloads the model's mtp.* tensors from Qwen's repository; the downloaded
+  weights remain under Qwen's Apache License 2.0.
+
+MIT License (MLX, mlx-lm):
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+  and associated documentation files (the "Software"), to deal in the Software without
+  restriction, including without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+  Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+  BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
