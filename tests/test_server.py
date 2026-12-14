@@ -401,6 +401,32 @@ def test_tool_calls_parse_by_the_schema():
     assert parse_tool_call("not a call", tools) is None
 
 
+def test_tool_calls_parse_without_the_format_newlines():
+    """Newlines after the tags and before </parameter> are optional; one leading and one
+    trailing newline of a value are dropped, the rest kept (vLLM's qwen3_coder reading)."""
+    from breakaway.server import parse_tool_call
+
+    tools = {"get_weather": {"city": "string", "days": "integer"}}
+    want = ("get_weather", {"city": "Paris", "days": 3})
+    for text in ["<function=get_weather><parameter=city>Paris</parameter><parameter=days>3</parameter></function>",
+                 "<function=get_weather>\n<parameter=city>Paris\n</parameter>\n<parameter=days>\n3</parameter>\n</function>",
+                 "\n<function=get_weather>\r\n<parameter=city>\r\nParis\r\n</parameter><parameter=days>3</parameter></function>\n"]:
+        assert parse_tool_call(text, tools) == want, text
+    text = "<function=get_weather><parameter=city>\n\n  Paris\n\n</parameter></function>"
+    assert parse_tool_call(text, tools) == ("get_weather", {"city": "\n  Paris\n"})
+
+
+def test_a_call_missing_a_required_parameter_is_counted(chat):
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    tools = [{**WEATHER, "input_schema": {**WEATHER["input_schema"], "required": ["city", "days"]}}]
+    _, options = to_chat({"tools": tools, "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    _run(asm, [chat.special["<tool_call>"]] + enc("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n")
+         + [chat.special["</tool_call>"]])
+    assert asm.tool_uses == 1 and asm.bad_calls == 1 and asm.missing_required == 1
+    assert asm.content[0]["input"] == {"city": "Paris"}
+
+
 def test_assembler_turns_tool_calls_into_tool_use_blocks(chat):
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
     ids = enc("Let me check.\n\n") + [chat.special["<tool_call>"]]

@@ -247,9 +247,15 @@ class Assembler:
             t["function"]["name"]: {k: v.get("type") for k, v in (t["function"]["parameters"].get("properties") or {}).items() if isinstance(v, dict)}
             for t in tools
         }
+        # name -> the parameters its schema requires; a call missing one is counted as bad
+        self.required = {} if not tools else {
+            t["function"]["name"]: [k for k in t["function"]["parameters"].get("required") or [] if isinstance(k, str)]
+            for t in tools
+        }
         self.call = None  # ids of a tool call being read
         self.tool_uses = 0
-        self.bad_calls = 0  # tool calls that did not parse (left as text)
+        self.bad_calls = 0  # tool calls that did not parse (left as text) or miss a required parameter
+        self.missing_required = 0  # of those: calls sent on as tool_use with a required parameter missing
         self.kind = "thinking" if thinking else "text"
         self.content, self.index = [], None  # finished blocks; index of the open one
         self.stop_sequence = None
@@ -322,6 +328,11 @@ class Assembler:
             self.bad_calls += 1
             return self._emit("<tool_call>" + text + "</tool_call>") + self._close()
         name, args = call
+        if any(k not in args for k in self.required.get(name, ())):
+            # Sent on all the same: the client answers with a tool error the model can act on,
+            # which beats leaving the call as text. Counted, so --log shows it.
+            self.bad_calls += 1
+            self.missing_required += 1
         i = len(self.content)
         block = {"type": "tool_use", "id": "toolu_" + secrets.token_hex(12), "name": name, "input": args}
         self.content.append(block)
@@ -349,8 +360,16 @@ class Assembler:
         return ev + self._close()
 
 
-_FUNCTION = re.compile(r"\s*<function=(.*?)>\r?\n(.*?)</function>\s*", re.DOTALL)
-_PARAMETER = re.compile(r"<parameter=(.*?)>\r?\n(.*?)\r?\n</parameter>", re.DOTALL)
+# Newlines around names and values are optional (models drop them now and then); one
+# leading and one trailing newline of a value are the format's, the rest is the value's
+# (as vLLM's qwen3_coder parser reads it).
+_FUNCTION = re.compile(r"\s*<function=([^>\n]*)>(.*?)</function>\s*", re.DOTALL)
+_PARAMETER = re.compile(r"<parameter=([^>\n]*)>(.*?)</parameter>", re.DOTALL)
+
+
+def _strip_newline(v: str) -> str:
+    v = v[2:] if v.startswith("\r\n") else v[1:] if v.startswith("\n") else v
+    return v[:-2] if v.endswith("\r\n") else v[:-1] if v.endswith("\n") else v
 
 
 def parse_tool_call(text: str, tools: dict):
@@ -366,17 +385,19 @@ def parse_tool_call(text: str, tools: dict):
     whose schema type is not string is read as JSON when it parses. None if the
     text is not a call to one of `tools`."""
     m = _FUNCTION.fullmatch(text)
-    if m is None or m.group(1) not in tools:
+    name = m.group(1).strip() if m else None
+    if name not in (tools or {}):
         return None
-    types, args = tools[m.group(1)], {}
+    types, args = tools[name], {}
     for key, value in _PARAMETER.findall(m.group(2)):
+        key, value = key.strip(), _strip_newline(value)
         if types.get(key) not in (None, "string"):
             try:
                 value = json.loads(value)
             except ValueError:
                 pass
         args[key] = value
-    return m.group(1), args
+    return name, args
 
 
 # ---- the worker ---------------------------------------------------------------------------
@@ -1186,7 +1207,8 @@ class Handler(BaseHTTPRequestHandler):
                 send(*ev)
             message.update(content=asm.content, stop_reason=stop_reason, stop_sequence=asm.stop_sequence)
             message["usage"]["output_tokens"] = out
-            self.stats.update(out=out, stop=stop_reason, tool_uses=asm.tool_uses, bad_calls=asm.bad_calls)
+            self.stats.update(out=out, stop=stop_reason, tool_uses=asm.tool_uses, bad_calls=asm.bad_calls,
+                              missing_required=asm.missing_required)
             if out > 1 and first is not None:
                 self.stats["tok_s"] = round((out - 1) / max(time.perf_counter() - first, 1e-9), 1)
             if stream:
