@@ -12,7 +12,7 @@ import pytest
 
 from breakaway.engine import prefill
 
-from .reference import DATA
+from .reference import DATA, floor_dir
 
 
 @pytest.fixture(scope="module")
@@ -101,7 +101,7 @@ def batched_head(pair):
 
 
 @pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
-def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, text):
+def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, text, qwen4_path):
     """Without exact_short_calls, checking calls round differently from one-token
     calls. Speculative greedy may then leave plain greedy, but only where plain
     greedy's top two logits were within the frozen margin
@@ -109,7 +109,7 @@ def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, 
     from breakaway.speculative import greedy, speculative_greedy
 
     ours = pair[1]
-    allowed = json.loads((DATA / "guess_check_margin.json").read_text())["allowed_margin"]
+    allowed = json.loads((floor_dir(qwen4_path) / "guess_check_margin.json").read_text())["allowed_margin"]
     prompt = mx.array(json.loads((DATA / text).read_text())[:2116])[None]
     plain = greedy(ours, prompt, 128, ours.make_cache(8192))
     spec, _ = speculative_greedy(ours, batched_head, prompt, 128, ours.make_cache(8192))
@@ -128,7 +128,7 @@ def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, 
     assert margin <= allowed
 
 
-def test_checking_calls_flip_only_within_margin(qwen4):
+def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path):
     """Without exact_short_calls, a two-token checking call (keep_steps, as
     speculative decoding runs it) rounds differently from one-token calls. Teacher-
     forced on the frozen positions (data/guess_check_margin.json: 1,000 from 2,116,
@@ -136,7 +136,7 @@ def test_checking_calls_flip_only_within_margin(qwen4):
     top token differs from the one-token call's, the one-token call's top-1 minus
     top-2 logit must be within the allowed margin (2x the largest such margin of the
     reference against itself, kernels on vs off)."""
-    spec = json.loads((DATA / "guess_check_margin.json").read_text())
+    spec = json.loads((floor_dir(qwen4_path) / "guess_check_margin.json").read_text())
     ids = json.loads((DATA / "long_eval_ids.json").read_text())
     flipped = []
     for start, n in spec["windows"]:

@@ -23,6 +23,7 @@ sys.path.insert(0, str(REPO))
 
 from tests.reference import (  # noqa: E402
     DATA,
+    floor_dir,
     load_pair,
     quality,
     reference_step,
@@ -39,7 +40,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model_dir")
     args = p.parse_args()
-    out = DATA / "noise_floor.json"
+    out = floor_dir(args.model_dir) / "noise_floor.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         sys.exit(f"{out} exists; the floor is measured once")
 
@@ -65,6 +67,19 @@ def main():
         "floor": quality(kernels, plain, ids),
         "kernels_on_repeat": quality(kernels, again, ids),
     }
+    if out.parent != DATA:
+        # Another checkpoint: its bar is the main bar's frozen multiples (set 2026-12-11 by
+        # tools/calibrate_bar.py on the uniform 4-bit file) applied to its own floor.
+        m = json.loads((DATA / "noise_floor.json").read_text())["bar"]["multiples_of_floor"]
+        f = floor["floor"]
+        floor["bar"] = {
+            "top1_agreement_min": 1 - m["top1_disagreement"] * (1 - f["top1_agreement"]),
+            "perplexity_abs_diff_max": m["perplexity_abs_diff"] * f["perplexity_abs_diff"],
+            "kl_mean_max": m["kl_mean"] * f["kl_mean"],
+            "kl_p99_max": m["kl_p99"] * f["kl_p99"],
+            "multiples_of_floor": m,
+            "why": "tests/data/noise_floor.json's frozen multiples, applied to this checkpoint's floor",
+        }
     out.write_text(json.dumps(floor, indent=2) + "\n")
     print(json.dumps(floor, indent=2))
 

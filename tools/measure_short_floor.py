@@ -25,6 +25,7 @@ sys.path.insert(0, str(REPO))
 
 from tests.reference import (  # noqa: E402
     DATA,
+    floor_dir,
     load_pair,
     quality,
     reference_step,
@@ -40,7 +41,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model_dir")
     args = p.parse_args()
-    out = DATA / "noise_floor_short.json"
+    out = floor_dir(args.model_dir) / "noise_floor_short.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         sys.exit(f"{out} exists; the floor is measured once")
 

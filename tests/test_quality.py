@@ -18,6 +18,7 @@ import pytest
 
 from .reference import (
     DATA,
+    floor_dir,
     LONG_STEPS,
     LONG_WINDOWS,
     chunked_feed,
@@ -32,9 +33,9 @@ from .reference import (
 
 
 @pytest.mark.parametrize("chunk", [0, 512], ids=["prompt_in_one_call", "prompt_in_chunks_of_512"])
-def test_within_noise_floor(pair, chunk):
+def test_within_noise_floor(pair, chunk, qwen4_path):
     ref, ours, _ = pair
-    floor = json.loads((DATA / "noise_floor.json").read_text())
+    floor = json.loads((floor_dir(qwen4_path) / "noise_floor.json").read_text())
     raw = (DATA / "eval_ids.json").read_text()
     assert hashlib.sha256(raw.encode()).hexdigest() == floor["eval_ids_sha256"], "evaluation text changed"
     ids = mx.array(json.loads(raw))[None]
@@ -59,13 +60,13 @@ def test_within_noise_floor(pair, chunk):
     assert got["kl_p99"] <= limits["kl_p99"]
 
 
-def test_short_context_within_noise_floor(pair):
+def test_short_context_within_noise_floor(pair, qwen4_path):
     """Positions 100-399, below the indexer budget, where our compiled decode step
     rounds differently from the plain path (masked attention over a fixed number of
     rows instead of exactly the past tokens). Floor and bar frozen in
     data/noise_floor_short.json (tools/measure_short_floor.py)."""
     ref, ours, _ = pair
-    floor = json.loads((DATA / "noise_floor_short.json").read_text())
+    floor = json.loads((floor_dir(qwen4_path) / "noise_floor_short.json").read_text())
     raw = (DATA / "eval_ids.json").read_text()
     assert hashlib.sha256(raw.encode()).hexdigest() == floor["eval_ids_sha256"], "evaluation text changed"
     P, end = floor["prefill"], floor["end"]
@@ -91,7 +92,7 @@ def test_short_context_within_noise_floor(pair):
         assert q[k] <= limits[k], (k, q)
 
 
-def test_long_context_within_noise_floor(pair):
+def test_long_context_within_noise_floor(pair, qwen4_path):
     """Windows of 300 one-token steps at 8K, 16K, 32K and 64K of a code-heavy text,
     where the indexer's sparse selection and the cache's growth do the real work.
     The prompt pass goes through breakaway.engine.prefill (its default chunks, 2,048,
@@ -105,7 +106,7 @@ def test_long_context_within_noise_floor(pair):
     ref, ours, _ = pair
     # The default cap may not exceed what this test checks.
     assert ours.default_context <= LONG_WINDOWS[-1] + LONG_STEPS
-    floor = json.loads((DATA / "noise_floor_long.json").read_text())
+    floor = json.loads((floor_dir(qwen4_path) / "noise_floor_long.json").read_text())
     raw = (DATA / "long_eval_ids.json").read_text()
     assert hashlib.sha256(raw.encode()).hexdigest() == floor["long_eval_ids_sha256"], "evaluation text changed"
     assert tuple(floor["windows"]) == LONG_WINDOWS
@@ -144,7 +145,7 @@ def test_long_context_within_noise_floor(pair):
         assert d <= bar["perplexity_abs_diff_max_per_window"][str(P)], ("perplexity_abs_diff", P, ppl)
 
 
-def test_checking_guesses_within_noise_floor(pair):
+def test_checking_guesses_within_noise_floor(pair, qwen4_path):
     """Decoding as speculative decoding does without exact_short_calls: after the
     prompt, two tokens per call, keeping per-token state (the guess-checking call).
     Its rounding differs from one-token calls; it must still pass the same frozen
@@ -152,7 +153,7 @@ def test_checking_guesses_within_noise_floor(pair):
     from breakaway.engine import prefill
 
     ref, ours, _ = pair
-    floor = json.loads((DATA / "noise_floor.json").read_text())
+    floor = json.loads((floor_dir(qwen4_path) / "noise_floor.json").read_text())
     ids = mx.array(json.loads((DATA / "eval_ids.json").read_text()))[None]
     set_reference_kernels(ref, True)
     base = teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"])
@@ -167,7 +168,7 @@ def test_checking_guesses_within_noise_floor(pair):
     assert got["kl_mean"] <= bar["kl_mean_max"]
     assert got["kl_p99"] <= bar["kl_p99_max"]
 
-    long = json.loads((DATA / "noise_floor_long.json").read_text())
+    long = json.loads((floor_dir(qwen4_path) / "noise_floor_long.json").read_text())
     lids = mx.array(json.loads((DATA / "long_eval_ids.json").read_text()))[None]
     ref_cache = ref.make_cache()
     ref_call = lambda x: ref(x, cache=ref_cache)  # noqa: E731

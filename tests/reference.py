@@ -16,6 +16,22 @@ from mlx.utils import tree_flatten
 DATA = Path(__file__).parent / "data"
 
 
+def floor_dir(model_dir) -> Path:
+    """Where a checkpoint's frozen floors and limits live (noise_floor*.json,
+    part_limits.json, guess_check_margin.json). The uniform 4-bit file's are in
+    tests/data, as measured on 12-11; a file quantized otherwise has its own in
+    tests/data/floors/<its quantization's hash>, measured once by the same tools
+    (tools/measure_*), its bar the main bar's frozen multiples of its own floor."""
+    import hashlib
+
+    raw = json.loads((Path(model_dir) / "config.json").read_text())
+    q = raw.get("quantization") or {}
+    if all(not isinstance(v, (dict, bool)) for v in q.values()) and q.get("bits", 4) == 4 and q.get("group_size", 64) == 64:
+        return DATA
+    key = hashlib.sha256(json.dumps(q, sort_keys=True).encode()).hexdigest()[:12]
+    return DATA / "floors" / key
+
+
 def load_pair(model_dir):
     """The reference and our model, sharing one copy of the weights in memory.
 

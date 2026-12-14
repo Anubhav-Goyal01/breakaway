@@ -29,6 +29,7 @@ sys.path.insert(0, str(REPO))
 
 from tests.reference import (  # noqa: E402
     DATA,
+    floor_dir,
     LONG_STEPS,
     LONG_WINDOWS,
     chunked_feed,
@@ -56,7 +57,8 @@ def main():
         help="rewrite the bar from a new measurement that must equal the frozen floor exactly",
     )
     args = p.parse_args()
-    out = DATA / "noise_floor_long.json"
+    out = floor_dir(args.model_dir) / "noise_floor_long.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     frozen = json.loads(out.read_text()) if out.exists() else None
     if frozen and not args.refreeze:
         sys.exit(f"{out} exists; the floor is measured once (--refreeze REASON changes only the bar)")
