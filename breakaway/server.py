@@ -137,7 +137,7 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise RequestError("messages: expected a non-empty list")
-    chat, held = [], []  # held: system text waiting for the next user turn
+    chat = []
     if body.get("system"):
         chat.append({"role": "system", "content": _text(body["system"], "system")})
     for i, m in enumerate(messages):
@@ -145,20 +145,15 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
             raise RequestError(f"messages.{i}: expected an object")
         role, content = m.get("role"), m.get("content")
         if role == "system":
-            # Mid-conversation operator instructions (Claude Code sends them). The
-            # template takes a system message only first, so its text joins a user
-            # turn: the one it follows, or after an assistant turn the next one.
-            text = _text(content, f"messages.{i}")
-            if chat and chat[-1]["role"] == "user":
-                chat[-1] = {**chat[-1], "content": chat[-1]["content"] + "\n\n" + text}
-            else:
-                held.append(text)
+            # Mid-conversation operator instructions (Claude Code sends its environment
+            # block as messages[1]): a system turn of its own where it sits, as Qwen's
+            # encoder renders every system message (encoding_qwen4.py, the render loop)
+            # and as Ollama does. Folding it into a user turn changed the prompt.
+            chat.append({"role": "system", "content": _text(content, f"messages.{i}")})
             continue
         if role not in ("user", "assistant"):
             raise RequestError(f"messages.{i}.role: expected user, assistant or system")
         if isinstance(content, str):
-            if role == "user" and held:
-                content, held = "\n\n".join(held + [content]), []
             chat.append({"role": role, "content": content})
             continue
         if not isinstance(content, list):
@@ -184,9 +179,8 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
                 raise RequestError(f"{where}: block type {kind} is not supported in a {role} message")
         if role == "user":
             chat += results  # results answer the calls just before; text the user adds comes after
-            if text or held or not results:
-                chat.append({"role": "user", "content": "\n\n".join(held + ["".join(text)] if text or not results else held)})
-                held = []
+            if text or not results:
+                chat.append({"role": "user", "content": "".join(text)})
             continue
         msg = {"role": "assistant", "content": "".join(text)}
         if reasoning:
@@ -194,9 +188,7 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
         if calls:
             msg["tool_calls"] = calls
         chat.append(msg)
-    if held:  # system text after the last user turn
-        chat.append({"role": "user", "content": "\n\n".join(held)})
-    if chat[-1]["role"] not in ("user", "tool"):
+    if chat[-1]["role"] not in ("user", "tool", "system"):
         raise RequestError("the last message must be a user message (prefilling the assistant is not supported)")
     tools, ask = _tools(body)
     if ask:

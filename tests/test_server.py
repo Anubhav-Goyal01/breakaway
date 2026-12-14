@@ -35,10 +35,10 @@ def test_requests_map_to_template_messages():
     assert options == {"enable_thinking": False}
 
 
-def test_mid_conversation_system_messages_join_the_user_turn():
-    """Claude Code sends role "system" messages inside messages; the template takes
-    a system message only first, so their text joins a user turn: the one before
-    it, or after an assistant turn the next one (after any tool results)."""
+def test_mid_conversation_system_messages_are_their_own_turns():
+    """Claude Code sends role "system" messages inside messages. Each becomes a system
+    turn where it sits, as Qwen's encoder and Ollama render it, never text in a user
+    turn (render-diff-1a #1)."""
     chat, _ = to_chat({"messages": [
         {"role": "user", "content": "hi"},
         {"role": "system", "content": [{"type": "text", "text": "Be terse."}]},
@@ -47,9 +47,11 @@ def test_mid_conversation_system_messages_join_the_user_turn():
         {"role": "user", "content": "bye"},
     ]})
     assert chat == [
-        {"role": "user", "content": "hi\n\nBe terse."},
+        {"role": "user", "content": "hi"},
+        {"role": "system", "content": "Be terse."},
         {"role": "assistant", "content": "Hello."},
-        {"role": "user", "content": "Now in French.\n\nbye"},
+        {"role": "system", "content": "Now in French."},
+        {"role": "user", "content": "bye"},
     ]
     call = {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
     result = {"type": "tool_result", "tool_use_id": "t1", "content": "42"}
@@ -59,10 +61,25 @@ def test_mid_conversation_system_messages_join_the_user_turn():
         {"role": "system", "content": "Keep going."},
         {"role": "user", "content": [result]},
     ]})
-    assert chat[2:] == [{"role": "tool", "tool_call_id": "t1", "content": "42"}, {"role": "user", "content": "Keep going."}]
+    assert chat[2:] == [{"role": "system", "content": "Keep going."}, {"role": "tool", "tool_call_id": "t1", "content": "42"}]
     chat, _ = to_chat({"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "content": "ok"},
                                     {"role": "system", "content": "Last."}]})
-    assert chat[-1] == {"role": "user", "content": "Last."}
+    assert chat[-1] == {"role": "system", "content": "Last."}
+
+
+def test_a_mid_conversation_system_message_renders_as_qwen_and_ollama_render_it(chat):
+    """The rendered prompt has the message as its own <|im_start|>system turn, after
+    the first system turn (effort line, tools) and the request's system prompt, with
+    the user turn around it unchanged."""
+    messages, options = to_chat({"system": "Be brief.", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "system", "content": "# Environment\nmacOS"},
+        {"role": "assistant", "content": "Hello."},
+        {"role": "user", "content": "bye"},
+    ]})
+    text = chat.render(messages, options.pop("tools", None), **options)
+    assert "<|im_start|>user\nhi<|im_end|>\n<|im_start|>system\n# Environment\nmacOS<|im_end|>\n<|im_start|>assistant" in text
+    assert text.count("<|im_start|>system") == 3  # effort line, the system prompt, the mid-conversation one
 
 
 @pytest.mark.parametrize("body", [
@@ -126,6 +143,9 @@ CONVERSATIONS = [
     [{"role": "system", "content": "Be brief.\n\n"}, {"role": "user", "content": "  what is 2+2?\n"},
      {"role": "assistant", "content": "\n4 ", "reasoning_content": " simple "},
      {"role": "user", "content": [{"type": "text", "text": "and "}, {"type": "text", "text": "3+3?"}]}],
+    [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"},
+     {"role": "system", "content": "# Environment\nmacOS"}, {"role": "assistant", "content": "Hello."},
+     {"role": "user", "content": "bye"}],
 ]
 
 
