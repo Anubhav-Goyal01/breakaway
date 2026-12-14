@@ -1,0 +1,83 @@
+{
+  "about": "reference kernels off vs reference kernels on (base), teacher-forced in windows of 300 one-token steps starting at [8192, 16384, 32768, 65536] of tests/data/long_eval_ids.json, prompt pass in chunks of 2,048",
+  "long_eval_ids_sha256": "576b03d4d81855be896eb8d2bfe72f30882b84c99e23d15283bc14da81cedf75",
+  "windows": [
+    8192,
+    16384,
+    32768,
+    65536
+  ],
+  "steps": 300,
+  "mlx": "0.32.5",
+  "mlx_lm_commit": "7b35ab57159442082a64f0a8282ea61b4940cd17",
+  "floor": {
+    "positions": 1200,
+    "top1_agreement": 0.9658333659172058,
+    "perplexity_base": 1.9312114715576172,
+    "perplexity_other": 1.9333698749542236,
+    "perplexity_abs_diff": 0.0021584033966064453,
+    "kl_mean": 0.00684479670599103,
+    "kl_p99": 0.07195993512868881,
+    "kl_max": 0.5582661628723145
+  },
+  "floor_per_window": {
+    "8192": {
+      "positions": 300,
+      "top1_agreement": 0.9633333683013916,
+      "perplexity_base": 2.3024559020996094,
+      "perplexity_other": 2.3034024238586426,
+      "perplexity_abs_diff": 0.0009465217590332031,
+      "kl_mean": 0.011371234431862831,
+      "kl_p99": 0.07992538809776306,
+      "kl_max": 0.5582661628723145
+    },
+    "16384": {
+      "positions": 300,
+      "top1_agreement": 0.9600000381469727,
+      "perplexity_base": 1.8529990911483765,
+      "perplexity_other": 1.832813024520874,
+      "perplexity_abs_diff": 0.02018606662750244,
+      "kl_mean": 0.006737435236573219,
+      "kl_p99": 0.086971715092659,
+      "kl_max": 0.3152243494987488
+    },
+    "32768": {
+      "positions": 300,
+      "top1_agreement": 0.9500000476837158,
+      "perplexity_base": 2.7851200103759766,
+      "perplexity_other": 2.835287570953369,
+      "perplexity_abs_diff": 0.05016756057739258,
+      "kl_mean": 0.007624064572155476,
+      "kl_p99": 0.06337964534759521,
+      "kl_max": 0.08539362251758575
+    },
+    "65536": {
+      "positions": 300,
+      "top1_agreement": 0.9900000095367432,
+      "perplexity_base": 1.170601725578308,
+      "perplexity_other": 1.1672788858413696,
+      "perplexity_abs_diff": 0.0033228397369384766,
+      "kl_mean": 0.0016464514192193747,
+      "kl_p99": 0.030636360868811607,
+      "kl_max": 0.06755737215280533
+    }
+  },
+  "bar": {
+    "top1_agreement_min": 0.9487500488758087,
+    "perplexity_abs_diff_max_per_window": {
+      "8192": 0.0018930435180664062,
+      "16384": 0.04037213325500488,
+      "32768": 0.10033512115478516,
+      "65536": 0.006645679473876953
+    },
+    "kl_mean_max": 0.01368959341198206,
+    "kl_p99_max": 0.14391987025737762,
+    "multiples_of_floor": {
+      "top1_disagreement": 1.5,
+      "perplexity_abs_diff": 2,
+      "kl_mean": 2,
+      "kl_p99": 2
+    },
+    "why": "the main bar's multiples (tests/data/noise_floor.json): top-1 and KL on the pooled floor, perplexity on each window's floor (pooled perplexity cancels across windows)"
+  }
+}

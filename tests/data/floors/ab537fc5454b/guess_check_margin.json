@@ -1,0 +1,40 @@
+{
+  "about": "Two-token guess-checking calls (Runtime.forward(..., keep_steps=True), as speculative decoding runs them, without exact_short_calls) against one-token calls, teacher-forced on tests/data/long_eval_ids.json at `windows` ([start, positions]). Per position: whether the argmax differs, and the one-token call's top-1 minus top-2 logit (its margin). tests/test_short_calls.py asserts the largest flipped margin is within allowed_margin.",
+  "floor": {
+    "positions": 2600,
+    "max_abs_diff_median": 1.375,
+    "p99": 5.4541015625,
+    "max": 10.3125,
+    "flips": 80,
+    "flip_margins": [
+      0.375,
+      0.375,
+      0.375,
+      0.375,
+      0.375,
+      0.5,
+      0.5,
+      0.625,
+      0.75,
+      0.875
+    ],
+    "largest_margin_flipped": 0.875
+  },
+  "allowed_margin": 1.75,
+  "why": "2x the largest margin that flipped in this checkpoint's floor, the rule tests/data/guess_check_margin.json uses.",
+  "measured_on": "floor: 2026-12-14, margin_floor.py on this checkpoint (runs/2026-12-14/port/tonight.log)",
+  "windows": [
+    [
+      2116,
+      1000
+    ],
+    [
+      9000,
+      1000
+    ],
+    [
+      33000,
+      600
+    ]
+  ]
+}

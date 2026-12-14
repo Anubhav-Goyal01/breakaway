@@ -1,0 +1,31 @@
+{
+  "about": "reference kernels off vs reference kernels on (base), teacher-forced, prefill 100, scored positions 99-399 of tests/data/eval_ids.json",
+  "eval_ids_sha256": "d3c065e32ffb7e36e4692d874e0de8be305ef3831d1ea4eba89f911fbdf61e80",
+  "prefill": 100,
+  "end": 400,
+  "mlx": "0.32.5",
+  "mlx_lm_commit": "7b35ab57159442082a64f0a8282ea61b4940cd17",
+  "floor": {
+    "positions": 300,
+    "top1_agreement": 0.9700000286102295,
+    "perplexity_base": 5.547502517700195,
+    "perplexity_other": 5.479635715484619,
+    "perplexity_abs_diff": 0.06786680221557617,
+    "kl_mean": 0.017376214265823364,
+    "kl_p99": 0.14858093857765198,
+    "kl_max": 0.6731964349746704
+  },
+  "bar": {
+    "top1_agreement_min": 0.9550000429153442,
+    "perplexity_abs_diff_max": 0.13573360443115234,
+    "kl_mean_max": 0.03475242853164673,
+    "kl_p99_max": 0.29716187715530396,
+    "multiples_of_floor": {
+      "top1_disagreement": 1.5,
+      "perplexity_abs_diff": 2,
+      "kl_mean": 2,
+      "kl_p99": 2
+    },
+    "why": "the main bar's multiples (tests/data/noise_floor.json), applied to this floor"
+  }
+}

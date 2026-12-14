@@ -1,0 +1,41 @@
+{
+  "about": "reference kernels off vs reference kernels on (base), teacher-forced on tests/data/eval_ids.json",
+  "rule": "ours vs reference kernels on: top1_agreement >= floor, perplexity_abs_diff <= floor, kl_mean <= floor, kl_p99 <= floor",
+  "eval_ids_sha256": "d3c065e32ffb7e36e4692d874e0de8be305ef3831d1ea4eba89f911fbdf61e80",
+  "prefill": 2304,
+  "mlx": "0.32.5",
+  "mlx_lm_commit": "7b35ab57159442082a64f0a8282ea61b4940cd17",
+  "floor": {
+    "positions": 2559,
+    "top1_agreement": 0.9753810167312622,
+    "perplexity_base": 2.307342052459717,
+    "perplexity_other": 2.308858633041382,
+    "perplexity_abs_diff": 0.001516580581665039,
+    "kl_mean": 0.010836145840585232,
+    "kl_p99": 0.15069560706615448,
+    "kl_max": 0.7692664861679077
+  },
+  "kernels_on_repeat": {
+    "positions": 2559,
+    "top1_agreement": 1.0,
+    "perplexity_base": 2.307342052459717,
+    "perplexity_other": 2.307342052459717,
+    "perplexity_abs_diff": 0.0,
+    "kl_mean": 0.0,
+    "kl_p99": 0.0,
+    "kl_max": 0.0
+  },
+  "bar": {
+    "top1_agreement_min": 0.9630715250968933,
+    "perplexity_abs_diff_max": 0.003033161163330078,
+    "kl_mean_max": 0.021672291681170464,
+    "kl_p99_max": 0.30139121413230896,
+    "multiples_of_floor": {
+      "top1_disagreement": 1.5,
+      "perplexity_abs_diff": 2,
+      "kl_mean": 2,
+      "kl_p99": 2
+    },
+    "why": "tests/data/noise_floor.json's frozen multiples, applied to this checkpoint's floor"
+  }
+}
