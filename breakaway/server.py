@@ -66,6 +66,12 @@ class RequestError(Exception):
 # ---- requests -> chat messages ---------------------------------------------------------
 
 
+# What the model reads in place of an image or a document block (it reads text only): a
+# client that sends a screenshot or a PDF goes on, and the model can say what it cannot see.
+OMITTED = {"image": "[image omitted: this model reads text only]",
+           "document": "[document omitted: this model reads text only]"}
+
+
 def _text(content, where) -> str:
     if isinstance(content, str):
         return content
@@ -73,9 +79,13 @@ def _text(content, where) -> str:
         raise RequestError(f"{where}: expected a string or a list of content blocks")
     out = []
     for i, b in enumerate(content):
-        if not isinstance(b, dict) or b.get("type") != "text":
-            raise RequestError(f"{where}.{i}: only text blocks are supported here")
-        out.append(b.get("text", ""))
+        kind = b.get("type") if isinstance(b, dict) else None
+        if kind in OMITTED:
+            out.append(OMITTED[kind])
+        elif kind == "text":
+            out.append(b.get("text", ""))
+        else:
+            raise RequestError(f"{where}.{i}: only text, image and document blocks are supported here")
     return "".join(out)
 
 
@@ -147,6 +157,8 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
             kind, where = b.get("type") if isinstance(b, dict) else None, f"messages.{i}.content.{j}"
             if kind == "text":
                 text.append(b.get("text", ""))
+            elif kind in OMITTED and role == "user":
+                text.append(OMITTED[kind])
             elif kind == "thinking" and role == "assistant":
                 reasoning.append(b.get("thinking", ""))
             elif kind == "redacted_thinking" and role == "assistant":

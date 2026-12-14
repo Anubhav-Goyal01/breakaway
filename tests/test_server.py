@@ -71,7 +71,7 @@ def test_mid_conversation_system_messages_join_the_user_turn():
     {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "prefill"}]},
     {"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "huge"}},
     {"messages": []},
-    {"messages": [{"role": "user", "content": [{"type": "image", "source": {}}]}]},
+    {"messages": [{"role": "user", "content": [{"type": "audio", "source": {}}]}]},
     {"messages": ["hi"]},
     {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": 3}, {"role": "user", "content": "y"}]},
     {"messages": [{"role": "user", "content": "x"}], "thinking": "on"},
@@ -79,6 +79,25 @@ def test_mid_conversation_system_messages_join_the_user_turn():
 def test_unsupported_requests_are_refused(body):
     with pytest.raises(RequestError):
         to_chat(body)
+
+
+def test_images_and_documents_become_a_note_the_model_reads():
+    """A text-only model: an image or a document (in a user turn or a tool result) is
+    replaced by a line saying it was left out, not refused."""
+    img = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+    doc = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+    chat, _ = to_chat({"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this? "}, img]}]})
+    assert chat == [{"role": "user", "content": "what is this? [image omitted: this model reads text only]"}]
+    call = {"type": "tool_use", "id": "t1", "name": "read", "input": {}}
+    chat, _ = to_chat({"messages": [
+        {"role": "user", "content": "read it"},
+        {"role": "assistant", "content": [call]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [img, {"type": "text", "text": " and "}, doc]}]},
+    ]})
+    assert chat[-1] == {"role": "tool", "tool_call_id": "t1",
+                        "content": "[image omitted: this model reads text only] and [document omitted: this model reads text only]"}
+    with pytest.raises(RequestError):  # an image in the assistant's own turn is still not something it wrote
+        to_chat({"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": [img]}, {"role": "user", "content": "y"}]})
 
 
 @pytest.fixture(scope="module")
