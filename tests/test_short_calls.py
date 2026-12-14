@@ -90,6 +90,28 @@ def test_speculative_greedy_equals_greedy(exact, mtp_head, text):
     assert spec == plain
 
 
+def test_the_head_drafts_with_a_4bit_lm_head_only_when_the_main_one_has_more_bits(exact, mtp_head):
+    """load_mtp(draft_lm_head_bits=4): on a file whose lm_head has more bits, the head
+    scores guesses with a 4-bit copy of the same matrix (the main one dequantized and
+    quantized again, group 64), kept out of its parameters; the main model's lm_head
+    is untouched.
+    On a 4-bit file the head uses the main lm_head itself."""
+    from mlx.utils import tree_flatten
+
+    lm = exact.lm_head
+    draft = mtp_head.__dict__.get("_draft_lm_head")
+    names = {k for k, _ in tree_flatten(mtp_head.parameters())}
+    assert not any("draft" in k for k in names)
+    if lm.bits <= 4:
+        assert draft is None
+        return
+    assert draft is not None and draft.bits == 4 and draft.group_size == 64
+    full = mx.dequantize(lm.weight, lm.scales, lm.biases, group_size=lm.group_size, bits=lm.bits)
+    for got, want in zip((draft.weight, draft.scales, draft.biases), mx.quantize(full, group_size=64, bits=4)):
+        assert mx.array_equal(got, want).item()
+    assert lm.bits > 4 and exact.lm_head is lm
+
+
 @pytest.fixture(scope="module")
 def batched_head(pair):
     path = os.environ.get("BREAKAWAY_QWEN4_MTP")

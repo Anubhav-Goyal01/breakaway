@@ -77,7 +77,7 @@ class Qwen4MTP(Runtime, nn.Module):
         x = self.layers[0](x.reshape(*n.shape), ids, states[0], pos, n_blocks or 0)
         if last_logits_only():  # rows fed only to fill the head's cache: their scores are never read
             x = x[:, -1:]
-        return main.lm_head(self.hyper_connection_mixer(x))
+        return self.__dict__.get("_draft_lm_head", main.lm_head)(self.hyper_connection_mixer(x))
 
 
 def _with_bits(c, bits):
@@ -105,12 +105,22 @@ def read_mtp_tensors(path: str | Path) -> dict[str, mx.array]:
     return out
 
 
-def load_mtp(main: Qwen4, path: str | Path, bits: int = 4) -> Qwen4MTP:
+def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: int | None = 4) -> Qwen4MTP:
     """The MTP head for `main`, from mtp.* tensors at `path`: Qwen's bf16 ones,
     quantized here to `bits` (4 or 8, group 64), or ones stored quantized (a
     mixed-precision file's model-mtp.safetensors), kept as they are with the bits
     the main config.json gives its "mtp." layers. Strict: every head parameter
-    must be found."""
+    must be found.
+
+    draft_lm_head_bits: when the main lm_head is stored with more bits than this,
+    the head scores its guesses with a copy requantized to these bits (group 64),
+    kept outside its parameters; the main model keeps its own for every token it
+    emits, so speculation still emits exactly what the main model would. Only how
+    often a guess is accepted moves. Measured on the unsloth file (8-bit lm_head):
+    a round 0.9 ms shorter after an accepted guess and 1.6 ms after a rejected one
+    at 32K; expected acceptance, teacher-forced over 1,023 positions, sampled 0.837
+    -> 0.834 at 32K and 0.848 -> 0.842 at 3K, greedy 0.854 -> 0.846 and 0.838 ->
+    0.833 (runs/2026-12-15 expected-accept.log). None: always the main lm_head."""
     head = Qwen4MTP(main, bits)
     quant = {p: q for p, q in main.config.quantization if p.startswith("mtp.")}
     # block_inject is merged into input_mix_weight_down below: it must share its bits.
@@ -160,4 +170,13 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4) -> Qwen4MTP:
         raise ValueError(f"MTP weights have {len(extra)} unknown tensors: {sorted(extra)[:5]}")
     head.load_weights(list(out.items()), strict=True)
     mx.eval(head.parameters())
+    lm = main.lm_head
+    if draft_lm_head_bits is not None and lm.bits > draft_lm_head_bits:
+        w = mx.dequantize(lm.weight, lm.scales, lm.biases, group_size=lm.group_size, bits=lm.bits)
+        draft = QLinear(w.shape[1], w.shape[0], 64, draft_lm_head_bits)
+        draft.weight, draft.scales, draft.biases = mx.quantize(w, group_size=64, bits=draft_lm_head_bits)
+        mx.eval(draft.weight, draft.scales, draft.biases)
+        del w
+        mx.clear_cache()
+        object.__setattr__(head, "_draft_lm_head", draft)  # not a parameter: the strict load above is unchanged
     return head

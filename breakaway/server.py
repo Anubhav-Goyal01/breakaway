@@ -948,7 +948,7 @@ def load_engine(args) -> Engine:
     if args.mtp:
         from breakaway.models.qwen4.mtp import load_mtp
 
-        head = load_mtp(model, Path(args.mtp), bits=4)
+        head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
     engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots, fallback=args.fallback,
                     route_after=args.route_after, slot_lens=args.slot_lens, held_cap=args.held_cap or None)
     engine.keep_windows = getattr(args, "log_divergence", False)
@@ -1354,6 +1354,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("model_dir")
     p.add_argument("--mtp", help="the model's draft head (Qwen4: mtp.* tensors), for speculative decoding")
+    p.add_argument("--draft-lm-head-bits", type=int, default=4,
+                   help="the draft head scores its guesses with the main lm_head requantized to these bits when the "
+                        "main one has more (0: the main lm_head itself); emitted tokens always use the main lm_head")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--max-len", type=int, default=65536, help="context length, in tokens (the quality bar checks to 64K)")
