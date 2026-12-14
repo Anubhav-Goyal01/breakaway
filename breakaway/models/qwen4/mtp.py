@@ -110,7 +110,14 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4) -> Qwen4MTP:
     the main config.json gives its "mtp." layers. Strict: every head parameter
     must be found."""
     head = Qwen4MTP(main, bits)
-    set_quantization(head, {p: q for p, q in main.config.quantization if p.startswith("mtp.")}, prefix="mtp.")
+    quant = {p: q for p, q in main.config.quantization if p.startswith("mtp.")}
+    # block_inject is merged into input_mix_weight_down below: it must share its bits.
+    for p in [p for p in quant if p.endswith(".block_inject_weight")]:
+        down = p[: -len("block_inject_weight")] + "input_mix_weight_down"
+        if quant.get(down, quant[p]) != quant[p]:
+            raise ValueError(f"{p} and {down} differ in quantization; they are merged into one layer")
+        del quant[p]
+    set_quantization(head, quant, prefix="mtp.")
     w = {}
     for k, v in read_mtp_tensors(path).items():
         # Experts come stacked: gate_up_proj holds gate, then up.
