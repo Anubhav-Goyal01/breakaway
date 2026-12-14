@@ -713,6 +713,41 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
         assert m <= allowed, (fed, i, m)
 
 
+def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with):
+    """The same resume with exact_short_calls, where a checking call rounds as one-token
+    calls do: no near-tie allowance, the resumed run is the uninterrupted one token for
+    token. What the test above allows is the checking calls' rounding, nothing in the
+    resume itself. Fed 0, 1 and 3: feeds of 1, 2 and 4 tokens, the calls
+    exact_short_calls makes exact (a feed of 8 at this position is not:
+    Qwen4Options.exact_short_calls)."""
+    import os
+
+    from breakaway.models.qwen4.mtp import load_mtp
+    from breakaway.server import Engine
+
+    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
+    if not path:
+        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
+    exact = qwen4_with(exact_short_calls=True)
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
+    engine = Engine(exact, load_mtp(exact, Path(path), bits=4), max_len=4096)
+    N = 90
+    s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+    whole = list(s)
+    s.close()
+    for fed in (0, 1, 3):
+        s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+        got = []
+        for t in s:
+            got.append(t)
+            if len(got) == 40:
+                break
+        s.close()
+        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, 0.0, 0, 1.0, 0)
+        assert tail is not None
+        assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
+
+
 def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatch):
     """--think-budget bounds a request's own thinking.budget_tokens: a client
     sending 31,999 does not lift the cap."""
