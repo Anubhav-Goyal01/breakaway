@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import mlx.nn as nn
 
-from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, stack_in_place
+from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels import router, streams
@@ -494,7 +494,8 @@ class Experts(nn.Module):
     def stack(self) -> None:
         """Hold gate and up in one buffer (their parameters become views of it), so
         decoding reads both in one launch. Bit for bit the same products."""
-        object.__setattr__(self, "_gate_up", stack_in_place([self.gate_proj, self.up_proj]))
+        if same_quantization([self.gate_proj, self.up_proj]):
+            object.__setattr__(self, "_gate_up", stack_in_place([self.gate_proj, self.up_proj]))
 
     def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
         """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d). both: (B, S, 2k),
@@ -597,7 +598,8 @@ class MoE(nn.Module):
         expert's gate, up and gate row): fewer launches per token, same bits."""
         self.switch_mlp.stack()
         s = self.shared_expert
-        object.__setattr__(self, "_shared_in", stack_in_place([s.gate_proj, s.up_proj, self.shared_expert_gate]))
+        if same_quantization([s.gate_proj, s.up_proj, self.shared_expert_gate]):
+            object.__setattr__(self, "_shared_in", stack_in_place([s.gate_proj, s.up_proj, self.shared_expert_gate]))
 
 
 class NGramEmbedding(nn.Module):
@@ -861,6 +863,8 @@ class Qwen4(Runtime, nn.Module):
                 (a, b, "_shared_in", [b.shared_expert.gate_proj, b.shared_expert.up_proj, b.shared_expert_gate]),
             ):
                 stacked = src.__dict__.get(attr)
+                if stacked is None and not same_quantization(parts):
+                    continue  # never stacked: the layers differ in bits (MoE.stack)
                 if stacked is None:
                     raise ValueError(f"the other instance is not stacked ({attr})")
                 mine_parts = [dst.gate_proj, dst.up_proj] if attr == "_gate_up" else [

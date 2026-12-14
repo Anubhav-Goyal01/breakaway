@@ -10,12 +10,13 @@ from breakaway.runtime import MEMORY_RESERVE, available_memory
 from breakaway.tables import _DTYPES, drop_cached, map_tensor, read_ahead, safetensors_index
 
 
-def read_weights(path: Path, is_host_tensor=lambda name: False) -> dict[str, mx.array]:
-    """All tensors of all *.safetensors files. mx.load maps them lazily: nothing is read
-    yet. Host tables (`is_host_tensor`) are wrapped as memory maps of the file instead,
-    so they are never copied into memory (breakaway.tables)."""
+def read_weights(path: Path, is_host_tensor=lambda name: False, side_files=()) -> dict[str, mx.array]:
+    """All tensors of all *.safetensors files but `side_files` (files a checkpoint
+    ships beside the model, such as a draft head's). mx.load maps them lazily:
+    nothing is read yet. Host tables (`is_host_tensor`) are wrapped as memory maps of
+    the file instead, so they are never copied into memory (breakaway.tables)."""
     weights = {}
-    for file in sorted(path.glob("*.safetensors")):
+    for file in sorted(f for f in path.glob("*.safetensors") if f.name not in side_files):
         weights.update(mx.load(str(file)))
     return map_host_tables(path, weights, is_host_tensor)
 
@@ -58,7 +59,7 @@ def load(
     is_host = getattr(package, "is_host_tensor", lambda name: False) if map_host else (lambda name: False)
     shared = weights is not None
     if weights is None:
-        weights = read_weights(path, is_host)
+        weights = read_weights(path, is_host, getattr(package, "SIDE_FILES", ()))
     else:
         weights = map_host_tables(path, weights, is_host)
     if hasattr(package, "check_layout"):

@@ -17,8 +17,9 @@ guess t_{p+2}. Embedding and lm_head are the main model's.
 The head is a Runtime of its own: its cache grows per band and its one- and
 two-row calls are compiled like the main model's.
 
-Weights: the mtp.* tensors of Qwen's bf16 checkpoint (Qwen/Qwen4-35B-A3B), in one
-or more safetensors files; quantized here at load (group 64, 4 or 8 bits).
+Weights: the mtp.* tensors of Qwen's bf16 checkpoint (Qwen/Qwen4-35B-A3B), quantized
+here at load (group 64, 4 or 8 bits), or the already quantized mtp.* tensors a
+mixed-precision MLX file ships beside its model (model-mtp.safetensors).
 """
 
 from pathlib import Path
@@ -27,7 +28,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from breakaway.nn import Norm, QLinear
+from breakaway.nn import Norm, QLinear, set_quantization
 from breakaway.runtime import Runtime
 
 from .cache import AttentionState, LayerState
@@ -83,6 +84,13 @@ def _with_bits(c, bits):
     return replace(c, bits=bits)
 
 
+def _module(root, path: str):
+    m = root
+    for part in path.split("."):
+        m = m[int(part)] if part.isdigit() else getattr(m, part)
+    return m
+
+
 def read_mtp_tensors(path: str | Path) -> dict[str, mx.array]:
     """The mtp.* tensors (prefix removed) from a safetensors file or a directory of them."""
     path = Path(path)
@@ -96,9 +104,13 @@ def read_mtp_tensors(path: str | Path) -> dict[str, mx.array]:
 
 
 def load_mtp(main: Qwen4, path: str | Path, bits: int = 4) -> Qwen4MTP:
-    """The MTP head for `main`, from Qwen's bf16 mtp.* tensors at `path`, quantized
-    to `bits` (4 or 8, group 64). Strict: every head parameter must be found."""
+    """The MTP head for `main`, from mtp.* tensors at `path`: Qwen's bf16 ones,
+    quantized here to `bits` (4 or 8, group 64), or ones stored quantized (a
+    mixed-precision file's model-mtp.safetensors), kept as they are with the bits
+    the main config.json gives its "mtp." layers. Strict: every head parameter
+    must be found."""
     head = Qwen4MTP(main, bits)
+    set_quantization(head, {p: q for p, q in main.config.quantization if p.startswith("mtp.")}, prefix="mtp.")
     w = {}
     for k, v in read_mtp_tensors(path).items():
         # Experts come stacked: gate_up_proj holds gate, then up.
@@ -115,15 +127,20 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4) -> Qwen4MTP:
         w[k] = v
     # The block-inject projection is merged into the mix-down, after its rows (as
     # the main model's conversion does).
+    # Stored quantized: scales and biases go along, rows for rows (same bits, same groups).
     for k in [k for k in w if k.endswith("block_inject_weight.weight")]:
         p = k[: -len("block_inject_weight.weight")]
-        w[p + "input_mix_weight_down.weight"] = mx.concatenate([w[p + "input_mix_weight_down.weight"], w.pop(k)])
+        for name in ("weight", "scales", "biases"):
+            if p + "block_inject_weight." + name in w:
+                down = p + "input_mix_weight_down." + name
+                w[down] = mx.concatenate([w[down], w.pop(p + "block_inject_weight." + name)])
     params = dict(tree_flatten(head.parameters()))
     out = {}
     for k, v in w.items():
         base = k[: -len(".weight")]
-        if k.endswith(".weight") and base + ".scales" in params:
-            out[k], out[base + ".scales"], out[base + ".biases"] = mx.quantize(v, group_size=main.config.group_size, bits=bits)
+        if k.endswith(".weight") and base + ".scales" in params and base + ".scales" not in w:
+            m = _module(head, base)
+            out[k], out[base + ".scales"], out[base + ".biases"] = mx.quantize(v, group_size=m.group_size, bits=m.bits)
         elif k in params:
             out[k] = v.astype(params[k].dtype)
         else:

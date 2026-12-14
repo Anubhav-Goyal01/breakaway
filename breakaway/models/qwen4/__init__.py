@@ -6,6 +6,8 @@ from_file), build(config, options), check_layout(tensor names) and
 is_host_tensor(name).
 """
 
+from breakaway.nn import set_quantization
+
 from . import ngram
 from .config import Qwen4Config as Config
 from .model import Qwen4, Qwen4Options as Options
@@ -13,6 +15,11 @@ from .model import Qwen4, Qwen4Options as Options
 # Layouts whose norm weights hold w for a (1 + w) scale. This package expects the
 # scale itself (as in MLX conversions), so these are refused, not silently misread.
 _UNSUPPORTED_PREFIXES = ("model.language_model.", "language_model.")
+
+
+# Files a checkpoint may ship beside the model: the MTP draft head (load_mtp reads it)
+# and a vision tower this text-only package does not run.
+SIDE_FILES = ("model-mtp.safetensors", "model-vision.safetensors")
 
 
 def check_layout(names) -> None:
@@ -37,4 +44,7 @@ def build(config: Config, options: Options | None = None) -> Qwen4:
         layer_id - 1: ngram.table_rows(config.ngram_vocab_size_base, n_tables, i)
         for i, layer_id in enumerate(config.ple_layer_ids)
     }
-    return Qwen4(config, ple_rows, options)
+    model = Qwen4(config, ple_rows, options)
+    # Per-layer bits from the file (the draft head's "mtp." layers are its own: mtp.py)
+    set_quantization(model, {p: q for p, q in config.quantization if not p.startswith("mtp.")})
+    return model

@@ -28,6 +28,42 @@ def _packed(rows_shape: tuple, in_dims: int, group_size: int, bits: int) -> dict
     }
 
 
+def set_quantization(model: nn.Module, overrides: dict, prefix: str = "") -> int:
+    """Give the quantized layers named in `overrides` ({module path: (group_size,
+    bits)}, the checkpoint's per-tensor quantization) their own group size and bits:
+    their packed placeholders are made again in that shape (the weights load after).
+    prefix: the model's path in the checkpoint's names. Returns how many changed.
+    A path naming no quantized layer is an error, as is a quantized layer the file
+    stores unquantized (False): both mean the model and the file disagree."""
+    layers = {name: m for name, m in model.named_modules() if isinstance(m, (QLinear, QExperts, QEmbedding))}
+    changed = 0
+    for path, q in overrides.items():
+        if not path.startswith(prefix):
+            continue
+        m = layers.get(path[len(prefix):])
+        if m is None:
+            raise ValueError(f"quantization for {path}: no quantized layer by that name")
+        if q is None:
+            raise ValueError(f"{path}: stored unquantized, but the model quantizes it")
+        group_size, bits = q
+        if (group_size, bits) == (m.group_size, m.bits):
+            continue
+        rows, in_dims = m.weight.shape[:-1], m.weight.shape[-1] * 32 // m.bits
+        if in_dims * bits % 32 or in_dims % group_size:
+            raise ValueError(f"{path}: {in_dims} columns do not pack at {bits} bits, groups of {group_size}")
+        m.group_size, m.bits = group_size, bits
+        for name, value in _packed(tuple(rows), in_dims, group_size, bits).items():
+            setattr(m, name, value)
+        changed += 1
+    return changed
+
+
+def same_quantization(modules) -> bool:
+    """True when the layers share group size and bits: only then can one product
+    read them stacked (stack_in_place)."""
+    return len({(m.group_size, m.bits) for m in modules}) == 1
+
+
 class QLinear(nn.Module):
     """y = x @ W.T for a quantized W of shape (out_dims, in_dims). No bias term."""
 
@@ -60,6 +96,8 @@ def stack_in_place(modules: list, names=("weight", "scales", "biases")) -> tuple
     shapes and values; nothing copied twice). Returns the buffers. Lets one launch
     read several same-input projections (stacked outputs) while every parameter
     keeps its checkpoint name."""
+    if not same_quantization(modules):
+        raise ValueError("stack_in_place: the layers differ in group size or bits")
     out = []
     for name in names:
         parts = [getattr(m, name) for m in modules]

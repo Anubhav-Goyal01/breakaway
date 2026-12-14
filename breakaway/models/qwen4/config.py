@@ -58,9 +58,11 @@ class Qwen4Config:
     ngram_vocab_size_base: int
     ngram_seed: int
 
-    # Weight quantization
+    # Weight quantization: the default, and per layer where the file says otherwise
+    # (module path, (group_size, bits)), or None for a layer stored unquantized
     group_size: int
     bits: int
+    quantization: tuple = ()
 
     max_position_embeddings: int = 262144
 
@@ -84,5 +86,20 @@ class Qwen4Config:
             "ngram_seed": text.get("seed", 1234),
             "group_size": quant.get("group_size", 64),
             "bits": quant.get("bits", 4),
+            "quantization": _per_layer(quant),
         }
         return cls(**values)
+
+
+def _per_layer(quant: dict) -> tuple:
+    """config.json's per-layer quantization ({path: {group_size, bits, mode}} or
+    {path: false}, as mlx-lm writes mixed-precision files), sorted by path."""
+    out = []
+    for path, q in quant.items():
+        if isinstance(q, dict):
+            if q.get("mode", "affine") != "affine":
+                raise ValueError(f"{path}: quantization mode {q.get('mode')} is not supported (affine only)")
+            out.append((path, (int(q.get("group_size", quant.get("group_size", 64))), int(q["bits"]))))
+        elif q is False:
+            out.append((path, None))
+    return tuple(sorted(out))
