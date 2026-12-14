@@ -657,12 +657,32 @@ def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat
     assert answer_tokens >= 1
 
 
-def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head):
+def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path):
     """Engine.resume after a closed stream, fed the tokens the stream would have
     produced next, gives exactly the uninterrupted greedy continuation: the cache
     and the head were left at the last yielded token, and the fed tokens land
-    after it. With nothing extra fed it simply goes on."""
+    after it. With nothing extra fed it simply goes on.
+
+    Resuming regroups the checking rounds, and a checking call rounds differently
+    from one-token calls (test_short_calls). So, as there, the two may part only at
+    a near-tie: up to the first token that differs they are equal, and at it plain
+    greedy's top-1 minus top-2 logit is within this checkpoint's frozen margin
+    (floor_dir/guess_check_margin.json)."""
     from breakaway.server import Engine
+
+    from .reference import floor_dir
+
+    allowed = json.loads((floor_dir(qwen4_path) / "guess_check_margin.json").read_text())["allowed_margin"]
+
+    def margin_at(prompt, before):
+        """Plain greedy's top-2 margin at the token after prompt + before (one-token calls)."""
+        cache = qwen4.make_cache(4096)
+        for s in range(0, len(prompt), 512):
+            last = qwen4.forward(mx.array([prompt[s : s + 512]]), cache)
+        for t in before:
+            last = qwen4.forward(mx.array([[t]]), cache)
+        top2 = mx.topk(last[0, -1].astype(mx.float32), 2)
+        return (top2.max() - top2.min()).item()
 
     ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
     engine = Engine(qwen4, head, max_len=4096)
@@ -682,7 +702,15 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head):
         s.close()
         tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, 0.0, 0, 1.0, 0)
         assert tail is not None
-        assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
+        resumed = got + whole[40 : 40 + fed] + list(tail)
+        assert len(resumed) == len(whole), fed
+        i = next((i for i, (a, b) in enumerate(zip(whole, resumed)) if a != b), None)
+        if i is None:
+            continue
+        assert i >= 40 + fed, (fed, i)  # what was streamed and fed is never in question
+        m = margin_at(ids, whole[:i])
+        print(f"\nfed {fed}: first difference at token {i}, plain margin {m:.4f} (allowed {allowed})")
+        assert m <= allowed, (fed, i, m)
 
 
 def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatch):
