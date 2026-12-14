@@ -601,12 +601,13 @@ class Engine:
             self.head.restore(self.head_cache, e.head)
 
     def start(self, ids: list, n: int, temperature: float, top_k: int, top_p: float, seed: int, pin: int | None = None,
-              reserve: int | None = None):
+              reserve: int | None = None, cancel=None):
         """A token stream for the reply to ids, and how many prompt tokens came from
         the prefix cache. pin: a position to keep a snapshot at for good (the end
         of the system prompt and tools, which a client's later prompts share).
         reserve: reply rows to hold room for under held_cap (default n): a thinking
-        budget plus some answer, not a client's max_tokens."""
+        budget plus some answer, not a client's max_tokens. cancel: an Event checked
+        between prompt chunks; once set, prefill stops and the stream is None."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
@@ -647,6 +648,9 @@ class Engine:
             ends = sorted(ends + [pin])
         a = hit
         for b in ends if hit < P - 1 else []:
+            if cancel is not None and cancel.is_set():  # the client went away: keep the snapshots made so far
+                self._evict()
+                return None, hit
             if self.head:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
             else:
@@ -894,7 +898,7 @@ def _run_job(engine, job, eos: set) -> None:
             # the client's max_tokens (Claude Code asks 16K-32K; most replies are short).
             reserve = job.think_budget + 2048 if job.think_budget else None
             stream, hit = engine.start(job.ids, job.n, job.temperature, job.top_k, job.top_p, job.seed, pin=job.pin,
-                                       reserve=reserve)
+                                       reserve=reserve, cancel=job.cancel)
             job.events.put(("start", hit))
             thinking = job.think_budget is not None
             while stream is not None:
@@ -931,7 +935,7 @@ def _run_job(engine, job, eos: set) -> None:
                                        job.temperature, job.top_k, job.top_p, job.seed + 1)
                 if stream is None:  # the live cache can't be trusted: reread from the last snapshot
                     stream, hit2 = engine.start(job.ids + out, left, job.temperature, job.top_k, job.top_p, job.seed + 1,
-                                                reserve=2048)
+                                                reserve=2048, cancel=job.cancel)
                     think["think_resume_hit"] = hit2
                 think["think_resume_s"] = round(time.perf_counter() - t0, 3)
         except Exception as e:  # noqa: BLE001 - reported to the request

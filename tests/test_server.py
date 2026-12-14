@@ -796,3 +796,39 @@ def test_a_dead_worker_gets_an_error_not_a_hang(chat, qwen4_path):
         assert e.value.code == 500 and "worker stopped" in e.value.read().decode()
     finally:
         srv.shutdown()
+
+
+def test_a_client_gone_during_prefill_cancels_it_and_the_next_request_runs(chat, qwen4_path):
+    import socket
+    import time
+
+    engine = _FakeEngine(chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], hold=True)
+    srv, url = _fake_server(qwen4_path, engine)
+    try:
+        body = json.dumps(SHORT).encode()  # not streamed: nothing is written to the client until the reply is done
+        s = socket.create_connection(srv.server_address)
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n"
+                  b"content-length: %d\r\n\r\n%s" % (len(body), body))
+        time.sleep(0.5)  # the job is in its (held) prefill
+        s.close()
+        t0 = time.perf_counter()
+        reply = json.loads(_post(url + "/v1/messages", SHORT).read())
+        assert engine.cancelled == [True]  # the prefill saw the cancel, from the disconnect alone
+        assert reply["content"] == [{"type": "text", "text": "Hello."}]
+        assert time.perf_counter() - t0 < 5  # the disconnect is noticed within the handler's 1 s wait step
+    finally:
+        srv.shutdown()
+
+
+def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
+    from breakaway.server import Engine
+
+    engine = Engine(qwen4, head, 8192, chunk=256)
+    ids = chat.encode([{"role": "user", "content": "word " * 900}])
+    cancel = threading.Event()
+    cancel.set()
+    stream, hit = engine.start(ids, 8, 0.0, 0, 1.0, 0, cancel=cancel)
+    assert stream is None and hit == 0 and not engine.entries
+    stream, hit = engine.start(ids, 8, 0.0, 0, 1.0, 0)  # the engine is still usable
+    assert next(stream) is not None
+    stream.close()
