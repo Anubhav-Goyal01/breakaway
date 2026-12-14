@@ -909,10 +909,12 @@ class Qwen4(Runtime, nn.Module):
         gc.collect()
         return freed
 
-    def forward(self, tokens, cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = ()):
+    def forward(self, tokens, cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
+                last_logits: bool = False):
         if getattr(self, "_host_layers", None) and not inputs:
             inputs = self._host_inputs(tokens, cache)
-        return super().forward(tokens, cache, keep_steps=keep_steps, with_hidden=with_hidden, inputs=inputs)
+        return super().forward(tokens, cache, keep_steps=keep_steps, with_hidden=with_hidden, inputs=inputs,
+                               last_logits=last_logits)
 
     def _host_inputs(self, tokens, cache):
         """Waits for the tokens and the n-gram history (a host sync), then gathers."""
