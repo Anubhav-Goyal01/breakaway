@@ -13,11 +13,13 @@ with no renaming. Layer by layer:
 """
 
 import math
-from functools import partial
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
@@ -64,6 +66,11 @@ class Qwen4Options:
     # With use_kernels, projections that read the same input are stacked after
     # loading (MoE.stack): one launch instead of two or three, the same bits.
     stack_projections: bool = True
+    # The n-gram tables' rows gathered on the host (Qwen4.detach_host_tables) instead
+    # of by MLX from wrapped file maps: the 11.5 GB tables leave MLX's active memory
+    # and its gc line. Measured (64x2 slots at 60K, 16 snapshots, 3 interleaved pairs):
+    # 21.8 vs 22.9 ms a round, the same tokens. Needs a loaded file (load()).
+    host_gather: bool = True
 
 
 class GatedDeltaNet(nn.Module):
@@ -602,6 +609,14 @@ class MoE(nn.Module):
             object.__setattr__(self, "_shared_in", stack_in_place([s.gate_proj, s.up_proj, self.shared_expert_gate]))
 
 
+# Host gather (Qwen4Options.host_gather): rows of the n-gram tables gathered on the host
+# from numpy maps of the file and passed into the call as inputs, so MLX never wraps
+# the 11.5 GB tables (a wrapped buffer counts in MLX's active memory and against its
+# gc line: allocator.cpp make_buffer). (weight, scales, biases) uint8, each
+# (n_tables, B, S, bytes).
+_HOST_ROWS: ContextVar = ContextVar("host_rows", default=None)
+
+
 class NGramEmbedding(nn.Module):
     """Hashed bigram and trigram tables: (ngram_size - 1) * heads_per_ngram tables.
 
@@ -621,6 +636,8 @@ class NGramEmbedding(nn.Module):
         seed = ngram.layer_seed(c.ngram_seed, ple_index)
         self._mults = mx.array(ngram.multipliers(c.vocab_size, c.ngram_size, seed), dtype=mx.int64)
         self._rows = mx.array(table_rows, dtype=mx.int64)
+        self._np_mults = np.array(ngram.multipliers(c.vocab_size, c.ngram_size, seed), dtype=np.int64)
+        self._np_rows = np.array(table_rows, dtype=np.int64)
 
     def rows(self, ids: mx.array, st: PLEState) -> mx.array:
         """Row in each table for each new token: (B, S, n_tables)."""
@@ -649,8 +666,36 @@ class NGramEmbedding(nn.Module):
         return mx.concatenate(out, axis=-1)
 
     def __call__(self, ids: mx.array, st: PLEState) -> mx.array:
-        rows = self.rows(ids, st)
+        rows = self.rows(ids, st)  # also advances st.history
+        host = _HOST_ROWS.get()
+        if host is not None:
+            w, sc, b = host
+            t0 = self.ngram_embedding[0]
+            return mx.concatenate(
+                [mx.dequantize(w[i].view(mx.uint32), sc[i].view(mx.bfloat16), b[i].view(mx.bfloat16),
+                               group_size=t0.group_size, bits=t0.bits) for i in range(len(self.ngram_embedding))],
+                axis=-1)
         return mx.concatenate([t(rows[..., i]) for i, t in enumerate(self.ngram_embedding)], axis=-1)
+
+    def host_rows(self, ids: np.ndarray, past: np.ndarray) -> np.ndarray:
+        """rows() on the host, numpy int64 (same wrapping multiply, xor, floor mod)."""
+        B, S = ids.shape
+        n, eos = self.n, self.eos
+        h = np.concatenate([past, ids], axis=1).astype(np.int64)
+        tokens = [h[:, n - 1:]]
+        blocked = np.zeros((B, S), dtype=bool)
+        for s in range(1, n):
+            back = h[:, n - 1 - s: n - 1 - s + S]
+            tokens.append(np.where(blocked, eos, back))
+            blocked = blocked | (back == eos)
+        mults, sizes = self._np_mults, self._np_rows
+        with np.errstate(over="ignore"):
+            mixed = tokens[0] * mults[0]
+            out = []
+            for s in range(1, n):
+                mixed = np.bitwise_xor(mixed, tokens[s] * mults[s])
+                out.append(mixed[..., None] % sizes[(s - 1) * self.heads: s * self.heads])
+        return np.concatenate(out, axis=-1)
 
 
 class PLE(nn.Module):
@@ -814,14 +859,73 @@ class Qwen4(Runtime, nn.Module):
         self.model = Body(c, ple_table_rows, self.options)
         self.lm_head = QLinear(c.hidden_size, c.vocab_size, c.group_size, c.bits)
 
-    def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int | None = None) -> mx.array:
+    def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int | None = None, inputs=()) -> mx.array:
         """ids: (B, S) new tokens at positions pos.. pos + S - 1. Returns next-token
         scores (B, S, vocab). n_blocks: the compiled step's variant (decode_variant).
-        Callers outside this class use forward(), which owns the position."""
-        out = self.model(ids, cache, pos, n_blocks or 0)
+        Callers outside this class use forward(), which owns the position.
+        inputs: host-gathered n-gram rows (detach_host_tables)."""
+        mark = _HOST_ROWS.set(tuple(inputs) if inputs else None)
+        try:
+            out = self.model(ids, cache, pos, n_blocks or 0)
+        finally:
+            _HOST_ROWS.reset(mark)
         if returning_hidden():
             return self.lm_head(out[0]), out[1]
         return self.lm_head(out)
+
+    def detach_host_tables(self, path) -> int:
+        """Hand the n-gram tables to numpy maps of the file at `path` and drop the MLX
+        arrays that wrapped them (load() does it with Qwen4Options.host_gather).
+        Every later call gathers its rows on the host (forward). Returns the bytes
+        MLX no longer holds."""
+        from breakaway.tables import mapped_shape, safetensors_index
+        index = safetensors_index(path)
+        freed = 0
+        self._host_layers = []
+        for li, layer in enumerate(self.model.layers):
+            if not hasattr(layer, "ple"):
+                continue
+            e = layer.ple.ple_embedding
+            maps = {}
+            for f in ("weight", "scales", "biases"):
+                tabs = []
+                for i, q in enumerate(e.ngram_embedding):
+                    name = next(k for k in index if k.endswith(f".ple.ple_embedding.ngram_embedding.{i}.{f}")
+                                and f".layers.{li}." in k)
+                    entry = index[name]
+                    tabs.append(np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"],
+                                          shape=mapped_shape(entry)))
+                    freed += q[f].nbytes
+                    q.pop(f)
+                maps[f] = tabs
+            object.__setattr__(e, "_maps", maps)
+            self._host_layers.append(li)
+        if len(self._host_layers) != 1:
+            raise ValueError(f"host gather handles one n-gram layer; this model has {len(self._host_layers)}")
+        import gc
+
+        gc.collect()
+        return freed
+
+    def forward(self, tokens, cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = ()):
+        if getattr(self, "_host_layers", None) and not inputs:
+            inputs = self._host_inputs(tokens, cache)
+        return super().forward(tokens, cache, keep_steps=keep_steps, with_hidden=with_hidden, inputs=inputs)
+
+    def _host_inputs(self, tokens, cache):
+        """Waits for the tokens and the n-gram history (a host sync), then gathers."""
+        (li,) = self._host_layers
+        st = cache.states[li].ple
+        ids = np.array(tokens.astype(mx.int32)).astype(np.int64)
+        past = np.array(st.history).astype(np.int64)
+        e = self.model.layers[li].ple.ple_embedding
+        rows = e.host_rows(ids, past)  # (B, S, n_tables)
+        B, S, T = rows.shape
+        out = []
+        for f in ("weight", "scales", "biases"):
+            g = np.stack([e._maps[f][i][rows[..., i].reshape(-1)] for i in range(T)])
+            out.append(mx.array(g.reshape(T, B, S, -1)))
+        return tuple(out)
 
     # Engine machinery (forward, compiled one-token step, snapshots) is shared:
     # breakaway.runtime.Runtime. Qwen4 provides its states and its decode variants.

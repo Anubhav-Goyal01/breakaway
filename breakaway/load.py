@@ -77,6 +77,9 @@ def load(
         # this call read itself (shared ones would be held twice).
         if not shared and hasattr(model, "stack"):
             model.stack()
+        if map_host and host and getattr(model.options, "host_gather", False):
+            model.detach_host_tables(path)
+            mx.clear_cache()
     return model
 
 
