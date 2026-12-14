@@ -74,6 +74,14 @@ class Qwen4Options:
     host_gather: bool = True
 
 
+# Calls of up to this many rows use the stacked DeltaNet in-projections (GatedDeltaNet.stack).
+# Measured on the real weights of all 30 layers (2,048 in; 8,192, 4,096, 32 and 32 out): one
+# product over the stacked buffer equals the four separate ones bit for bit at 1 to 3 rows on
+# the uniform 4-bit file and 1 to 5 on the unsloth file (8-bit); past that MLX picks another
+# kernel for the wider product and the last bits move.
+_DN_STACKED_ROWS = 3
+
+
 class GatedDeltaNet(nn.Module):
     """Linear attention: a fixed-size state per head, updated once per token."""
 
@@ -100,12 +108,27 @@ class GatedDeltaNet(nn.Module):
         self.kernel = c.linear_conv_kernel_dim
         self.gate_act = mx.sigmoid if c.output_gate_type == "sigmoid" else nn.silu
 
+    def stack(self) -> None:
+        """qkv, z, b and a read the same input: one buffer, one product for short
+        calls (_DN_STACKED_ROWS), same bits. Parameters become views of it."""
+        parts = [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a]
+        if same_quantization(parts):
+            object.__setattr__(self, "_in", stack_in_place(parts))
+
     def __call__(self, x: mx.array, state: DeltaNetState) -> mx.array:
         B, S, _ = x.shape
-        mixed = self.in_proj_qkv(x)
-        z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
-        b = self.in_proj_b(x)
-        a = self.in_proj_a(x)
+        stacked = self.__dict__.get("_in")
+        if stacked is not None and x.size // x.shape[-1] <= _DN_STACKED_ROWS and not one_row_at_a_time():
+            p = self.in_proj_qkv
+            out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
+            at = [self.conv_dim, self.conv_dim + self.n_v * self.dv, self.conv_dim + self.n_v * self.dv + self.n_v]
+            mixed, z, b, a = mx.split(out, at, axis=-1)
+            z = z.reshape(B, S, self.n_v, self.dv)
+        else:
+            mixed = self.in_proj_qkv(x)
+            z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
+            b = self.in_proj_b(x)
+            a = self.in_proj_a(x)
 
         # Short causal convolution over time, one filter per channel. It needs the
         # last (kernel - 1) inputs of the previous call.
@@ -953,6 +976,8 @@ class Qwen4(Runtime, nn.Module):
         if self.options.use_kernels and self.options.stack_projections:
             for layer in self.model.layers:
                 layer.mlp.stack()
+                if layer.kind == "linear_attention":
+                    layer.linear_attn.stack()
                 # The originals are free now; MLX would keep them in its buffer
                 # cache (measured: 6.8 GB held after loading).
                 mx.clear_cache()
@@ -981,6 +1006,18 @@ class Qwen4(Runtime, nn.Module):
                     if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
                         raise ValueError(f"not loaded on the other instance's parameters ({attr})")
                 object.__setattr__(dst, attr, stacked)
+            if mine.kind == "linear_attention":
+                a, b = mine.linear_attn, theirs.linear_attn
+                parts = [b.in_proj_qkv, b.in_proj_z, b.in_proj_b, b.in_proj_a]
+                stacked = b.__dict__.get("_in")
+                if stacked is None and not same_quantization(parts):
+                    continue
+                if stacked is None:
+                    raise ValueError("the other instance is not stacked (_in)")
+                for m, o in zip([a.in_proj_qkv, a.in_proj_z, a.in_proj_b, a.in_proj_a], parts):
+                    if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
+                        raise ValueError("not loaded on the other instance's parameters (_in)")
+                object.__setattr__(a, "_in", stacked)
 
     def new_states(self, capacity: int) -> list[LayerState]:
         layers = []
