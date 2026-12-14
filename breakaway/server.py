@@ -42,7 +42,10 @@ import json
 import queue
 import re
 import secrets
+import select
+import socket
 import statistics
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -876,7 +879,16 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
     ready["event"].set()
     while True:
         job = jobs.get()
-        stream, out, think, logs = None, [], {}, []
+        try:
+            _run_job(engine, job, eos)
+        except Exception as e:  # noqa: BLE001 - _run_job has already ended the job (its finally); keep the worker alive
+            print(f"breakaway: worker error after a job ended: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+
+
+def _run_job(engine, job, eos: set) -> None:
+    """One job: its events, then ("info", ...) when there are numbers, and always ("end", None) last."""
+    stream, out, think, logs = None, [], {}, []
+    try:
         try:
             # Room held under the slots' row cap: the thinking budget and 2K of answer, not
             # the client's max_tokens (Claude Code asks 16K-32K; most replies are short).
@@ -928,19 +940,28 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
             if stream is not None:
                 stream.close()  # rolls back rounds queued past the last token
                 logs.append(_stats_of(engine))
+    finally:
+        try:
             if logs:
-                info = dict(engine.last)
-                info.update(think)
-                mx = engine.mx  # MLX's memory after the request, GB: in use, peak since start, freed buffers kept
-                info.update(active_gb=round(mx.get_active_memory() / 1e9, 2), peak_gb=round(mx.get_peak_memory() / 1e9, 2),
-                            cache_gb=round(mx.get_cache_memory() / 1e9, 2))
-                if engine.head is not None:
-                    info.update(rounds=sum(x["rounds"] for x in logs), accepted=sum(x["accepted"] for x in logs),
-                                fell_back_at=logs[0]["fell_back_at"], switches=sum((x["switches"] for x in logs), []),
-                                gains=sum((x["gains"] for x in logs), []),
-                                **_round_times(sum((x["round_log"] for x in logs), [])))
-                job.events.put(("info", info))
-            job.events.put(("end", None))
+                job.events.put(("info", _job_info(engine, think, logs)))
+        except Exception as e:  # noqa: BLE001 - the numbers are optional; the reply is not
+            job.events.put(("info", {"log_error": f"{type(e).__name__}: {e}"[:200]}))
+        job.events.put(("end", None))
+
+
+def _job_info(engine, think: dict, logs: list) -> dict:
+    """The numbers --log records for a job (never text)."""
+    info = dict(engine.last)
+    info.update(think)
+    mx = engine.mx  # MLX's memory after the request, GB: in use, peak since start, freed buffers kept
+    info.update(active_gb=round(mx.get_active_memory() / 1e9, 2), peak_gb=round(mx.get_peak_memory() / 1e9, 2),
+                cache_gb=round(mx.get_cache_memory() / 1e9, 2))
+    if engine.head is not None:
+        info.update(rounds=sum(x["rounds"] for x in logs), accepted=sum(x["accepted"] for x in logs),
+                    fell_back_at=logs[0]["fell_back_at"], switches=sum((x["switches"] for x in logs), []),
+                    gains=sum((x["gains"] for x in logs), []),
+                    **_round_times(sum((x["round_log"] for x in logs), [])))
+    return info
 
 
 def _stats_of(engine) -> dict:
@@ -1109,7 +1130,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             stop_reason, out, started, first = None, 0, False, None
             while True:
-                kind, value = job.events.get()
+                kind, value = self._next_event(job)
                 if kind == "start":
                     self.stats.update(hit=value, queued=round(time.perf_counter() - self.t0, 3))
                     message["usage"]["input_tokens"] = len(ids) - value
@@ -1161,6 +1182,30 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             job.cancel.set()  # done, failed or the client went away: stop generating
 
+    def _next_event(self, job):
+        """The job's next event. Waits in 1 s steps, and between them checks that the worker is alive (else an
+        error event: a dead worker must not hang every request) and that the client is still connected (else
+        the job is cancelled: a client gone during prefill stops it within one chunk)."""
+        while True:
+            try:
+                return job.events.get(timeout=1.0)
+            except queue.Empty:
+                pass
+            worker = getattr(self.server, "worker", None)
+            if worker is not None and not worker.is_alive():
+                return ("error", RuntimeError("the model worker stopped; restart the server"))
+            if self._client_gone():
+                job.cancel.set()
+                raise ConnectionResetError("client disconnected")
+
+    def _client_gone(self) -> bool:
+        """True when the client has closed its end (a readable socket with nothing to read)."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
     def _stream_start(self):
         """send(name, data) for an SSE response; the headers go out with the first
         event, so an error before it can still get its own status."""
@@ -1191,13 +1236,14 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
     jobs: queue.Queue = queue.Queue()
     ready = {"event": threading.Event()}
     make_engine = make_engine or (lambda: load_engine(args))
-    threading.Thread(target=worker, args=(make_engine, jobs, ready, chat.eos), daemon=True, name="mlx-worker").start()
+    thread = threading.Thread(target=worker, args=(make_engine, jobs, ready, chat.eos), daemon=True, name="mlx-worker")
+    thread.start()
     ready["event"].wait()
     if "error" in ready:
         raise ready["error"]
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
-    server.chat, server.jobs, server.max_len = chat, jobs, args.max_len
+    server.chat, server.jobs, server.max_len, server.worker = chat, jobs, args.max_len, thread
     server.model_name, server.verbose = Path(args.model_dir).name, args.verbose
     server.think_budget = getattr(args, "think_budget", 0)
     server.default_effort = getattr(args, "default_effort", None)

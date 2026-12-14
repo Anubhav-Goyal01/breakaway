@@ -722,3 +722,77 @@ def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4
     assert (engine.last["slot"], hit) == (0, cut[0]["tokens"]), engine.last
     cold = Engine(qwen4, head, max_len=4096, chunk=64, snapshots=8, slots=1)
     assert out == run(back, cold, n=8)[1]
+
+
+# ---- robustness, model-free (a fake engine; the tokenizer only) -------------------------------
+
+
+class _FakeEngine:
+    """The worker's view of an Engine: start() streams `reply` then <|im_end|>. hold: start() waits until the
+    request's cancel event is set (a long prefill) and records that it was cancelled. bad_last: reading .last
+    raises that many times (a failure in the per-request numbers)."""
+
+    head = None
+
+    def __init__(self, reply: list, eos: int, hold=False, bad_last=0):
+        self.mx, self.reply, self.eos, self.hold, self.bad_last = mx, reply, eos, hold, bad_last
+        self.cancelled, self.calls = [], 0
+
+    @property
+    def last(self):
+        if self.bad_last:
+            self.bad_last -= 1
+            raise RuntimeError("numbers failed")
+        return {"slot": 0, "hit": 0}
+
+    def start(self, ids, n, temperature, top_k, top_p, seed, pin=None, reserve=None, cancel=None):
+        self.calls += 1
+        if self.hold:
+            self.hold = False
+            got = cancel.wait(20) if cancel is not None else False
+            self.cancelled.append(got)
+            return None, 0
+
+        def stream():
+            yield from self.reply
+            yield self.eos
+
+        return stream(), 0
+
+
+def _fake_server(qwen4_path, engine):
+    from breakaway.server import serve
+
+    args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8, verbose=False)
+    srv = serve(args, make_engine=lambda: engine)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+SHORT = {"model": "qwen4", "max_tokens": 16, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]}
+
+
+def test_a_failure_in_the_request_numbers_does_not_stop_the_worker(chat, qwen4_path):
+    engine = _FakeEngine(chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], bad_last=1)
+    srv, url = _fake_server(qwen4_path, engine)
+    try:
+        for _ in range(2):  # the first request's numbers fail; it still answers, and so does the next
+            reply = json.loads(_post(url + "/v1/messages", SHORT).read())
+            assert reply["content"] == [{"type": "text", "text": "Hello."}] and reply["stop_reason"] == "end_turn"
+        assert srv.worker.is_alive() and engine.calls == 2
+    finally:
+        srv.shutdown()
+
+
+def test_a_dead_worker_gets_an_error_not_a_hang(chat, qwen4_path):
+    engine = _FakeEngine([], chat.special["<|im_end|>"])
+    srv, url = _fake_server(qwen4_path, engine)
+    try:
+        srv.worker = threading.Thread(target=lambda: None)  # a worker thread that is not running
+        srv.worker.start(); srv.worker.join()
+        srv.jobs = __import__("queue").Queue()  # nobody takes jobs from it
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _post(url + "/v1/messages", SHORT)
+        assert e.value.code == 500 and "worker stopped" in e.value.read().decode()
+    finally:
+        srv.shutdown()
