@@ -1,0 +1,73 @@
+{
+ "weights_key": "67d0e4eba43dc2e1",
+ "arrays": {
+  "main": {
+   "sha256": "aa7ec4804b5a2087cdbb26a5800ec5e257b0cb86900def16a718e5edb6fcd3e7",
+   "shape": [
+    2560,
+    248320
+   ],
+   "prefill": 2304,
+   "eval_ids_sha256": "d3c065e32ffb7e36e4692d874e0de8be305ef3831d1ea4eba89f911fbdf61e80",
+   "made_with": {
+    "mlx": "0.32.5",
+    "mlx-lm": "0.32.3.dev27+g7b35ab571",
+    "reference_kernels": true
+   }
+  },
+  "short": {
+   "sha256": "3c7c38fefaf829ffebb6855655306aff08f99bcb8f0deaa7b3df41f30ca4b6e2",
+   "shape": [
+    400,
+    248320
+   ],
+   "prefill": 100,
+   "eval_ids_sha256": "d3c065e32ffb7e36e4692d874e0de8be305ef3831d1ea4eba89f911fbdf61e80",
+   "end": 400,
+   "made_with": {
+    "mlx": "0.32.5",
+    "mlx-lm": "0.32.3.dev27+g7b35ab571",
+    "reference_kernels": true
+   }
+  },
+  "long": {
+   "sha256": [
+    "d83befc853c7221f63751997a2f459978e0e44c3d1556949aedb31e0748a1c06",
+    "12ae0efb67b16d84207f5a0fc5f5cdf720d446cb1168d77ba872b34cf29aedd7",
+    "61bd923147d977a6c7ce6fa4884d67ad513855c09b19421b5cef788ca5a7252a",
+    "53f7014c668f80641c04c50e6a49bc5fe2bdbbc0ff106dd75f1e6146e49da8ed"
+   ],
+   "shape": [
+    [
+     301,
+     248320
+    ],
+    [
+     301,
+     248320
+    ],
+    [
+     301,
+     248320
+    ],
+    [
+     301,
+     248320
+    ]
+   ],
+   "windows": [
+    8192,
+    16384,
+    32768,
+    65536
+   ],
+   "long_eval_ids_sha256": "576b03d4d81855be896eb8d2bfe72f30882b84c99e23d15283bc14da81cedf75",
+   "feed_chunk": 2048,
+   "made_with": {
+    "mlx": "0.32.5",
+    "mlx-lm": "0.32.3.dev27+g7b35ab571",
+    "reference_kernels": true
+   }
+  }
+ }
+}

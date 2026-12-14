@@ -248,3 +248,114 @@ def _quality(a, b, target: mx.array) -> dict:
         "kl_p99": kl_sorted[int(0.99 * (kl.shape[0] - 1))].item(),
         "kl_max": kl.max().item(),
     }
+
+
+# Frozen reference: the reference's teacher-forced log-probabilities, computed once per
+# checkpoint by tools/freeze_reference.py (load_pair, kernels on, the helpers above), so
+# the quality tests load only our model. Full-vocab float32, the exact arrays the tests
+# would compute live: a drop-in for the live base, not an approximation. The arrays
+# (~4 GB) live outside git under REFERENCE_DIR/<weights key>; the committed record
+# (floor_dir/frozen_reference.json) holds each array's sha256 and shape and what made it.
+# The weights key hashes the weight files' bytes: floor_dir keys on the quantization only,
+# and two checkpoints quantized alike must not share a reference.
+FROZEN = ("main", "short", "long")
+REFERENCE_DIR = Path(
+    __import__("os").environ.get("BREAKAWAY_REFERENCE_DIR", Path.home() / ".cache" / "breakaway" / "reference")
+)
+
+
+def _sha256(path: Path, block: int = 1 << 24) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(block):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def weights_key(model_dir) -> str:
+    """sha256 (16 hex) over the checkpoint's *.safetensors bytes, in name order. Cached
+    in REFERENCE_DIR/weights_keys.json by (name, size, mtime) of every file."""
+    import hashlib
+
+    files = sorted(Path(model_dir).glob("*.safetensors"))
+    stamp = [[f.name, f.stat().st_size, f.stat().st_mtime_ns] for f in files]
+    cache_file = REFERENCE_DIR / "weights_keys.json"
+    cache = json.loads(cache_file.read_text()) if cache_file.exists() else {}
+    hit = cache.get(str(Path(model_dir).resolve()))
+    if hit and hit["files"] == stamp:
+        return hit["key"]
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f.name.encode())
+        h.update(_sha256(f).encode())
+    key = h.hexdigest()[:16]
+    cache[str(Path(model_dir).resolve())] = {"files": stamp, "key": key}
+    REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(cache, indent=1))
+    return key
+
+
+def frozen_record_path(model_dir) -> Path:
+    return floor_dir(model_dir) / "frozen_reference.json"
+
+
+def frozen_files(model_dir, name: str, record: dict) -> list:
+    """The .npy files of one frozen array: one, or one per long window."""
+    d = REFERENCE_DIR / record["weights_key"]
+    if name == "long":
+        return [d / f"long_{P}.npy" for P in record["arrays"]["long"]["windows"]]
+    return [d / f"{name}.npy"]
+
+
+_FROZEN_CACHE: dict = {}
+
+
+def frozen_reference(model_dir):
+    """{"main": (T, V) memmap, "short": memmap, "long": [(lp, ids-slice), ...]} when this
+    checkpoint has all three frozen and present, else None (the tests then compute the
+    reference live on the pair). A record that does not match these weights, or an
+    array whose bytes do not match its recorded sha256, fails: never a silent skip."""
+    key = str(Path(model_dir).resolve())
+    if key in _FROZEN_CACHE:
+        return _FROZEN_CACHE[key]
+    rec_path = frozen_record_path(model_dir)
+    if not rec_path.exists():
+        _FROZEN_CACHE[key] = None
+        return None
+    record = json.loads(rec_path.read_text())
+    if any(n not in record.get("arrays", {}) for n in FROZEN):
+        _FROZEN_CACHE[key] = None
+        return None
+    files = {n: frozen_files(model_dir, n, record) for n in FROZEN}
+    if not all(f.exists() for fs in files.values() for f in fs):
+        print(f"\nfrozen reference recorded in {rec_path} but not present under {REFERENCE_DIR}: computing it live")
+        _FROZEN_CACHE[key] = None
+        return None
+    assert weights_key(model_dir) == record["weights_key"], ("frozen reference made from other weights", rec_path)
+    fdir, a = floor_dir(model_dir), record["arrays"]
+    main_f = json.loads((fdir / "noise_floor.json").read_text())
+    short_f = json.loads((fdir / "noise_floor_short.json").read_text())
+    long_f = json.loads((fdir / "noise_floor_long.json").read_text())
+    assert (a["main"]["prefill"], a["main"]["eval_ids_sha256"]) == (main_f["prefill"], main_f["eval_ids_sha256"]), rec_path
+    assert (a["short"]["prefill"], a["short"]["end"], a["short"]["eval_ids_sha256"]) == (
+        short_f["prefill"], short_f["end"], short_f["eval_ids_sha256"]), rec_path
+    assert (tuple(a["long"]["windows"]), a["long"]["long_eval_ids_sha256"]) == (
+        LONG_WINDOWS, long_f["long_eval_ids_sha256"]), rec_path
+    out = {}
+    for n in FROZEN:
+        meta = record["arrays"][n]
+        shas = meta["sha256"] if n == "long" else [meta["sha256"]]
+        arrs = []
+        for f, sha in zip(files[n], shas, strict=True):
+            assert _sha256(f) == sha, ("frozen reference changed on disk", f)
+            arrs.append(np.load(f, mmap_mode="r"))
+        out[n] = arrs if n == "long" else arrs[0]
+    long_ids = mx.array(json.loads((DATA / "long_eval_ids.json").read_text()))[None]
+    out["long"] = [
+        (mx.array(np.asarray(lp)), long_ids[:, P - 1 : P + LONG_STEPS])
+        for P, lp in zip(record["arrays"]["long"]["windows"], out["long"], strict=True)
+    ]
+    _FROZEN_CACHE[key] = out
+    return out

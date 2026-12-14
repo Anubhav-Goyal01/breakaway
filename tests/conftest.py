@@ -38,6 +38,27 @@ def pair(qwen4_path):
 
 
 @pytest.fixture(scope="session")
+def ours_alone(qwen4_path):
+    """Our model alone, loaded as served (tables on the host): for the quality tests
+    when the checkpoint's reference is frozen (tests/reference.frozen_reference), so
+    the reference is never in memory. Warmed in small steps as load_pair does."""
+    import json
+
+    import mlx.core as mx
+
+    from breakaway.engine import prefill
+    from breakaway.load import load
+
+    from .reference import DATA
+
+    ours = load(qwen4_path)
+    warm = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2048])[None]
+    prefill(ours, warm, ours.make_cache(2048), 512)
+    mx.clear_cache()
+    return ours
+
+
+@pytest.fixture(scope="session")
 def qwen4(pair):
     return pair[1]
 

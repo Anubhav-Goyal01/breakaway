@@ -22,6 +22,7 @@ from .reference import (
     LONG_STEPS,
     LONG_WINDOWS,
     chunked_feed,
+    frozen_reference,
     our_step,
     quality,
     quality_windows,
@@ -32,16 +33,41 @@ from .reference import (
 )
 
 
+def _ours(request, frozen):
+    """Our model: alone when the reference is frozen, else the pair's (shared weights)."""
+    return request.getfixturevalue("ours_alone") if frozen else request.getfixturevalue("pair")[1]
+
+
+def _live(request, compute):
+    """The reference's log-probabilities computed now, on the pair, kernels on."""
+    ref = request.getfixturevalue("pair")[0]
+    set_reference_kernels(ref, True)
+    return compute(ref)
+
+
+def _live_long(request, ids):
+    def compute(ref):
+        ref_cache = ref.make_cache()
+        ref_call = lambda x: ref(x, cache=ref_cache)  # noqa: E731
+        base = teacher_forced_windows(chunked_feed(ref_call, 2048), ref_call, ids)
+        del ref_cache
+        mx.clear_cache()
+        return base
+
+    return _live(request, compute)
+
+
 @pytest.mark.parametrize("chunk", [0, 512], ids=["prompt_in_one_call", "prompt_in_chunks_of_512"])
-def test_within_noise_floor(pair, chunk, qwen4_path):
-    ref, ours, _ = pair
+def test_within_noise_floor(request, chunk, qwen4_path):
+    frozen = frozen_reference(qwen4_path)
+    ours = _ours(request, frozen)
     floor = json.loads((floor_dir(qwen4_path) / "noise_floor.json").read_text())
     raw = (DATA / "eval_ids.json").read_text()
     assert hashlib.sha256(raw.encode()).hexdigest() == floor["eval_ids_sha256"], "evaluation text changed"
     ids = mx.array(json.loads(raw))[None]
 
-    set_reference_kernels(ref, True)
-    base = teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"])
+    base = frozen["main"] if frozen else _live(
+        request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"]))
     got = quality(base, teacher_forced_logprobs(our_step(ours, chunk=chunk), ids, floor["prefill"]), ids)
     f, bar = floor["floor"], floor["bar"]
     print("\n%-20s %12s %12s %12s" % ("", "ours", "floor", "bar"))
@@ -60,20 +86,20 @@ def test_within_noise_floor(pair, chunk, qwen4_path):
     assert got["kl_p99"] <= limits["kl_p99"]
 
 
-def test_short_context_within_noise_floor(pair, qwen4_path):
+def test_short_context_within_noise_floor(request, qwen4_path):
     """Positions 100-399, below the indexer budget, where our compiled decode step
     rounds differently from the plain path (masked attention over a fixed number of
     rows instead of exactly the past tokens). Floor and bar frozen in
     data/noise_floor_short.json (tools/measure_short_floor.py)."""
-    ref, ours, _ = pair
+    frozen = frozen_reference(qwen4_path)
+    ours = _ours(request, frozen)
     floor = json.loads((floor_dir(qwen4_path) / "noise_floor_short.json").read_text())
     raw = (DATA / "eval_ids.json").read_text()
     assert hashlib.sha256(raw.encode()).hexdigest() == floor["eval_ids_sha256"], "evaluation text changed"
     P, end = floor["prefill"], floor["end"]
     ids = mx.array(json.loads(raw))[None][:, :end]
 
-    set_reference_kernels(ref, True)
-    base = teacher_forced_logprobs(reference_step(ref), ids, P)
+    base = frozen["short"] if frozen else _live(request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, P))
     got = teacher_forced_logprobs(our_step(ours), ids, P)
     scored = slice(P - 1, None)
     q = quality(base[scored], got[scored], ids[:, scored])
@@ -92,7 +118,7 @@ def test_short_context_within_noise_floor(pair, qwen4_path):
         assert q[k] <= limits[k], (k, q)
 
 
-def test_long_context_within_noise_floor(pair, qwen4_path):
+def test_long_context_within_noise_floor(request, qwen4_path):
     """Windows of 300 one-token steps at 8K, 16K, 32K and 64K of a code-heavy text,
     where the indexer's sparse selection and the cache's growth do the real work.
     The prompt pass goes through breakaway.engine.prefill (its default chunks, 2,048,
@@ -103,7 +129,8 @@ def test_long_context_within_noise_floor(pair, qwen4_path):
     what lets Qwen4 set default_context to the longest window's length."""
     from breakaway.engine import prefill
 
-    ref, ours, _ = pair
+    frozen = frozen_reference(qwen4_path)
+    ours = _ours(request, frozen)
     # The default cap may not exceed what this test checks.
     assert ours.default_context <= LONG_WINDOWS[-1] + LONG_STEPS
     floor = json.loads((floor_dir(qwen4_path) / "noise_floor_long.json").read_text())
@@ -112,12 +139,7 @@ def test_long_context_within_noise_floor(pair, qwen4_path):
     assert tuple(floor["windows"]) == LONG_WINDOWS
     ids = mx.array(json.loads(raw))[None]
 
-    set_reference_kernels(ref, True)
-    ref_cache = ref.make_cache()
-    ref_call = lambda x: ref(x, cache=ref_cache)  # noqa: E731
-    base = teacher_forced_windows(chunked_feed(ref_call, 2048), ref_call, ids)
-    del ref_cache
-    mx.clear_cache()
+    base = frozen["long"] if frozen else _live_long(request, ids)
 
     ours.clear_compiled()
     cache = ours.make_cache(ours.max_context)
@@ -145,18 +167,19 @@ def test_long_context_within_noise_floor(pair, qwen4_path):
         assert d <= bar["perplexity_abs_diff_max_per_window"][str(P)], ("perplexity_abs_diff", P, ppl)
 
 
-def test_checking_guesses_within_noise_floor(pair, qwen4_path):
+def test_checking_guesses_within_noise_floor(request, qwen4_path):
     """Decoding as speculative decoding does without exact_short_calls: after the
     prompt, two tokens per call, keeping per-token state (the guess-checking call).
     Its rounding differs from one-token calls; it must still pass the same frozen
     bars: the main one and the long-context one."""
     from breakaway.engine import prefill
 
-    ref, ours, _ = pair
+    frozen = frozen_reference(qwen4_path)
+    ours = _ours(request, frozen)
     floor = json.loads((floor_dir(qwen4_path) / "noise_floor.json").read_text())
     ids = mx.array(json.loads((DATA / "eval_ids.json").read_text()))[None]
-    set_reference_kernels(ref, True)
-    base = teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"])
+    base = frozen["main"] if frozen else _live(
+        request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"]))
     got = quality(
         base, teacher_forced_logprobs(our_step(ours, keep_steps=True), ids, floor["prefill"], per_call=2), ids
     )
@@ -170,11 +193,7 @@ def test_checking_guesses_within_noise_floor(pair, qwen4_path):
 
     long = json.loads((floor_dir(qwen4_path) / "noise_floor_long.json").read_text())
     lids = mx.array(json.loads((DATA / "long_eval_ids.json").read_text()))[None]
-    ref_cache = ref.make_cache()
-    ref_call = lambda x: ref(x, cache=ref_cache)  # noqa: E731
-    lbase = teacher_forced_windows(chunked_feed(ref_call, 2048), ref_call, lids)
-    del ref_cache
-    mx.clear_cache()
+    lbase = frozen["long"] if frozen else _live_long(request, lids)
     ours.clear_compiled()
     cache = ours.make_cache(ours.max_context)
     lgot = teacher_forced_windows(
