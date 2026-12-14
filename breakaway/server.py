@@ -38,6 +38,7 @@ not parse, status); never bodies or headers.
 """
 
 import argparse
+import ast
 import json
 import queue
 import re
@@ -242,9 +243,9 @@ class Assembler:
         self.chat, self.stops = chat, [s for s in stop_sequences if s]
         self.think_end = chat.special.get("</think>")
         self.call_open, self.call_close = chat.special.get("<tool_call>"), chat.special.get("</tool_call>")
-        # name -> {parameter: JSON schema type}; None: the request has no tools
+        # name -> {parameter: its JSON schema}; None: the request has no tools
         self.tools = None if not tools else {
-            t["function"]["name"]: {k: v.get("type") for k, v in (t["function"]["parameters"].get("properties") or {}).items() if isinstance(v, dict)}
+            t["function"]["name"]: {k: v for k, v in (t["function"]["parameters"].get("properties") or {}).items() if isinstance(v, dict)}
             for t in tools
         }
         # name -> the parameters its schema requires; a call missing one is counted as bad
@@ -388,16 +389,50 @@ def parse_tool_call(text: str, tools: dict):
     name = m.group(1).strip() if m else None
     if name not in (tools or {}):
         return None
-    types, args = tools[name], {}
+    schemas, args = tools[name], {}
     for key, value in _PARAMETER.findall(m.group(2)):
-        key, value = key.strip(), _strip_newline(value)
-        if types.get(key) not in (None, "string"):
-            try:
-                value = json.loads(value)
-            except ValueError:
-                pass
-        args[key] = value
+        key = key.strip()
+        args[key] = _coerce(_strip_newline(value), _types(schemas.get(key)))
     return name, args
+
+
+def _types(schema) -> set:
+    """The JSON types a parameter's schema allows: its "type" (a name or a list), those
+    of anyOf/oneOf/allOf branches, and what enum/const values are. A type name instead
+    of a schema is taken as {"type": name}; empty: nothing said."""
+    if isinstance(schema, str):
+        return {schema}
+    if not isinstance(schema, dict):
+        return set()
+    t = schema.get("type")
+    out = set(t if isinstance(t, list) else [t] if isinstance(t, str) else [])
+    for k in ("anyOf", "oneOf", "allOf"):
+        for branch in schema.get(k) or []:
+            out |= _types(branch)
+    for v in list(schema.get("enum") or []) + ([schema["const"]] if "const" in schema else []):
+        out.add("string" if isinstance(v, str) else "null" if v is None else "other")
+    return out
+
+
+def _coerce(value: str, types: set):
+    """A parameter's text as the value its schema wants. Strings stay text when the
+    schema allows a string (or says nothing); otherwise the text is read as JSON, and an
+    array or object that is not JSON (Python's quotes, True/None) as a Python literal.
+    Text that reads as neither stays text, for the client to refuse."""
+    if not types or "string" in types:
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        pass
+    if types & {"array", "object"}:
+        try:
+            v = ast.literal_eval(value.strip())
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            return value
+        if isinstance(v, (list, tuple, dict)):
+            return list(v) if isinstance(v, tuple) else v
+    return value
 
 
 # ---- the worker ---------------------------------------------------------------------------

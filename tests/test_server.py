@@ -416,6 +416,28 @@ def test_tool_calls_parse_without_the_format_newlines():
     assert parse_tool_call(text, tools) == ("get_weather", {"city": "\n  Paris\n"})
 
 
+def test_tool_call_values_follow_anyof_and_type_lists():
+    from breakaway.server import parse_tool_call
+
+    tools = {"f": {"ids": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]},
+                   "n": {"type": ["integer", "null"]},
+                   "opts": {"oneOf": [{"type": "object"}, {"type": "boolean"}]},
+                   "label": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                   "mode": {"enum": ["fast", "slow"]},
+                   "free": {}}}
+
+    def call(**kw):
+        return "<function=f>" + "".join(f"<parameter={k}>\n{v}\n</parameter>" for k, v in kw.items()) + "</function>"
+
+    assert parse_tool_call(call(ids="[1, 2]", n="null", opts='{"a": 1}', label="7", mode="fast", free="3"), tools) == (
+        "f", {"ids": [1, 2], "n": None, "opts": {"a": 1}, "label": "7", "mode": "fast", "free": "3"})
+    # not JSON: Python's quotes and literals, for arrays and objects only
+    assert parse_tool_call(call(ids="(1, 2)", opts="{'a': True}", n="None"), tools) == (
+        "f", {"ids": [1, 2], "opts": {"a": True}, "n": "None"})
+    assert parse_tool_call(call(ids="all of them", opts="__import__('os')"), tools) == (
+        "f", {"ids": "all of them", "opts": "__import__('os')"})
+
+
 def test_a_call_missing_a_required_parameter_is_counted(chat):
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
     tools = [{**WEATHER, "input_schema": {**WEATHER["input_schema"], "required": ["city", "days"]}}]
