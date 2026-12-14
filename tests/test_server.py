@@ -159,6 +159,21 @@ def test_detokenizer_holds_incomplete_characters(chat):
     assert not any("�" in p for p in pieces)
 
 
+def test_a_reply_cut_inside_a_character_still_shows_what_came(chat):
+    """A reply that ends (max_tokens, a closed thinking) partway through a character's
+    bytes: the held text comes out at the end, not lost."""
+    text = "ok 🦩"
+    ids = chat.tokenizer.encode(text, add_special_tokens=False).ids
+    cut = next(i for i in range(len(ids), 0, -1) if chat.tokenizer.decode(ids[:i]).endswith("\ufffd"))
+    asm = Assembler(chat, thinking=False)
+    _run(asm, ids[:cut])
+    shown = asm.content[0]["text"]
+    assert shown.startswith("ok") and shown == chat.tokenizer.decode(ids[:cut]).strip()
+    asm = Assembler(chat, thinking=True)
+    _run(asm, ids[:cut] + [chat.special["</think>"]] + chat.tokenizer.encode("done", add_special_tokens=False).ids)
+    assert asm.content[0]["thinking"] == chat.tokenizer.decode(ids[:cut]).strip() and asm.content[1]["text"] == "done"
+
+
 def _run(asm, ids):
     events = []
     for t in ids:

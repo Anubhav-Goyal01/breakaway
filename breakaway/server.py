@@ -247,6 +247,16 @@ class Detokenizer:
         self.prefix, self.read = self.read, len(self.ids)
         return now[len(before) :]
 
+    def flush(self) -> str:
+        """The text held for an incomplete character, as it decodes (U+FFFD where it is
+        cut): at the end of a block nothing more will complete it."""
+        if self.read == len(self.ids):
+            return ""
+        before = self.tok.decode(self.ids[self.prefix : self.read], skip_special_tokens=False)
+        now = self.tok.decode(self.ids[self.prefix :], skip_special_tokens=False)
+        self.prefix = self.read = len(self.ids)
+        return now[len(before) :]
+
 
 class Assembler:
     """Tokens in, Messages API stream events out: (event name, data). Leading and
@@ -289,11 +299,12 @@ class Assembler:
             self._new_block_text()
             return self._tool_use(self.chat.decode(ids))
         if self.tools is not None and self.kind == "text" and t == self.call_open and not self.stop_sequence:
-            ev = self._emit(self.pending.rstrip()) + self._close()
+            ev = self._add(self.detok.flush())
+            ev += self._emit(self.pending.rstrip()) + self._close()
             self.call = []
             return ev
         if self.kind == "thinking" and t == self.think_end:
-            ev = self._close()
+            ev = self._add(self.detok.flush()) + self._close()
             self.kind = "text"
             self._new_block_text()
             return ev
@@ -371,7 +382,8 @@ class Assembler:
         sequence is emitted (its trailing whitespace dropped). A tool call cut off
         before </tool_call> is dropped."""
         self.call = None
-        ev = [] if self.stop_sequence else self._emit(self.pending.rstrip())
+        ev = [] if self.stop_sequence else self._add(self.detok.flush())
+        ev += [] if self.stop_sequence else self._emit(self.pending.rstrip())
         self.pending = ""
         return ev + self._close()
 
