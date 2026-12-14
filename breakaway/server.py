@@ -90,19 +90,29 @@ def _text(content, where) -> str:
     return "".join(out)
 
 
-def _tools(body: dict) -> list | None:
-    """The request's tools as the template's function specs (None: no tools)."""
+def _tools(body: dict) -> tuple[list | None, str | None]:
+    """The request's tools as the template's function specs (None: no tools), and for
+    tool_choice any or tool the line asking the model to call one. The template has no
+    forced calls: the model is asked in its last turn, which keeps the cached prompt."""
     tools = body.get("tools")
     if not tools:
-        return None
+        return None, None
     if not isinstance(tools, list):
         raise RequestError("tools: expected a list")
     choice = body.get("tool_choice") or {"type": "auto"}
     kind = choice.get("type") if isinstance(choice, dict) else None
     if kind == "none":
-        return None
-    if kind != "auto":
-        raise RequestError(f"tool_choice: only auto and none are supported, not {kind}")
+        return None, None
+    if kind not in ("auto", "any", "tool"):
+        raise RequestError(f"tool_choice: expected auto, any, tool or none, not {kind}")
+    ask = None
+    if kind == "any":
+        ask = "Respond by calling one of the tools."
+    elif kind == "tool":
+        name = choice.get("name")
+        if not any(isinstance(t, dict) and t.get("name") == name for t in tools):
+            raise RequestError(f"tool_choice.name: {name!r} is not one of the request's tools")
+        ask = f"Respond by calling the {name} tool."
     out = []
     for i, t in enumerate(tools):
         if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not isinstance(t.get("input_schema"), dict):
@@ -111,7 +121,7 @@ def _tools(body: dict) -> list | None:
         if t.get("description"):
             spec = {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}
         out.append({"type": "function", "function": spec})
-    return out
+    return out, ask
 
 
 def _tool_result_text(b: dict, where: str) -> str:
@@ -188,7 +198,12 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
         chat.append({"role": "user", "content": "\n\n".join(held)})
     if chat[-1]["role"] not in ("user", "tool"):
         raise RequestError("the last message must be a user message (prefilling the assistant is not supported)")
-    tools = _tools(body)
+    tools, ask = _tools(body)
+    if ask:
+        if chat[-1]["role"] == "user":
+            chat[-1] = {**chat[-1], "content": chat[-1]["content"] + "\n\n" + ask}
+        else:  # after tool results
+            chat.append({"role": "user", "content": ask})
     options = {}
     thinking = body.get("thinking") or {}
     if not isinstance(thinking, dict):

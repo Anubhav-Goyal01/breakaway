@@ -66,7 +66,8 @@ def test_mid_conversation_system_messages_join_the_user_turn():
 
 
 @pytest.mark.parametrize("body", [
-    {"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": {}}], "tool_choice": {"type": "any"}},
+    {"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": {}}], "tool_choice": {"type": "tool", "name": "g"}},
+    {"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": {}}], "tool_choice": {"type": "sometimes"}},
     {"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "web_search_20260318", "name": "web_search"}]},
     {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "prefill"}]},
     {"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "huge"}},
@@ -79,6 +80,19 @@ def test_mid_conversation_system_messages_join_the_user_turn():
 def test_unsupported_requests_are_refused(body):
     with pytest.raises(RequestError):
         to_chat(body)
+
+
+def test_tool_choice_any_and_tool_ask_the_model_in_its_last_turn():
+    tools = [{"name": "f", "input_schema": {}}, {"name": "g", "input_schema": {}}]
+    chat, options = to_chat({"messages": [{"role": "user", "content": "x"}], "tools": tools, "tool_choice": {"type": "any"}})
+    assert chat == [{"role": "user", "content": "x\n\nRespond by calling one of the tools."}] and len(options["tools"]) == 2
+    call = {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
+    chat, _ = to_chat({"tools": tools, "tool_choice": {"type": "tool", "name": "g"}, "messages": [
+        {"role": "user", "content": "x"}, {"role": "assistant", "content": [call]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "1"}]}]})
+    assert chat[-2:] == [{"role": "tool", "tool_call_id": "t1", "content": "1"}, {"role": "user", "content": "Respond by calling the g tool."}]
+    chat, _ = to_chat({"messages": [{"role": "user", "content": "x"}], "tools": tools, "tool_choice": {"type": "auto"}})
+    assert chat == [{"role": "user", "content": "x"}]
 
 
 def test_images_and_documents_become_a_note_the_model_reads():
