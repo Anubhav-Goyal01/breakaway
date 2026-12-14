@@ -2,7 +2,64 @@
 
 A small, fast inference engine for local LLMs on Apple Silicon, built on [MLX](https://github.com/ml-explore/mlx).
 
-First supported model: Qwen4-35B-A3B. Early development: the forward pass is complete and checked against the reference, not yet fast or served.
+First supported model: Qwen4-35B-A3B (4-bit). breakaway serves it over the Anthropic Messages API, so
+Claude Code and the official SDKs can use it as a local backend. It decodes speculatively with
+the model's own draft head and reuses cached prompts across requests.
+
+Status: early. Outputs are checked against [mlx-lm](https://github.com/ml-explore/mlx-lm) by the test suite (see Tests).
+Tested on one machine, an M5 Pro with 48 GB.
+
+## Quickstart
+
+```sh
+git clone https://github.com/Anubhav-Goyal01/breakaway && cd breakaway
+uv sync --extra server
+
+# the 4-bit weights (about 20 GB)
+uvx --from huggingface_hub hf download mlx-community/Qwen4-35B-A3B-4bit-text --local-dir models/qwen4
+# the draft head for speculative decoding (1.72 GB, byte ranges of Qwen's original checkpoint)
+uv run python tools/fetch_mtp.py models/mtp_bf16.safetensors
+
+uv run python -m breakaway.server models/qwen4 --mtp models/mtp_bf16.safetensors --port 8080
+```
+
+Without `--mtp` the server decodes one token per step, without speculation.
+
+### With Claude Code
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local \
+ANTHROPIC_MODEL=qwen4 ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 \
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 claude
+```
+
+The server serves one model whatever the request names. Its context is `--max-len` tokens
+(65,536 by default); keep `CLAUDE_CODE_MAX_CONTEXT_TOKENS` at or under it.
+
+## Speed
+
+M5 Pro 48 GB, MLX 0.32.5, greedy, 4,096-token prompt:
+
+| | prompt (4,096 tokens) | decode |
+|---|---|---|
+| mlx-lm (reference) | 2.50 s | 60.5 tok/s |
+| breakaway, plain | 2.09 s | 77.1 tok/s |
+| breakaway, speculative | | 91.9 tok/s (0.82 of drafts accepted) |
+
+In Claude Code sessions (prompts of 20K to 90K tokens, sampled), decode ran at a median
+86 tok/s over 194 requests.
+
+## Known issues
+
+- Long thinking. The model can think for 10,000+ tokens on agentic requests. The server closes
+  thinking after `--think-budget` tokens (6,144 by default; a request's `thinking.budget_tokens`
+  overrides it, 0 turns it off) and the model answers. Where the long thinking comes from is being measured.
+- At 32K tokens of context, speculative greedy output can differ from plain greedy output
+  after some tokens (each step is checked against the model, so this is a numerics question, not
+  lost quality); under investigation.
+- `--fallback` is experimental.
+- Memory: the model, its draft head, the n-gram tables (memory-mapped) and two 64K cache slots fit in
+  48 GB. Smaller machines are untested.
 
 ## Using a model
 
@@ -69,6 +126,7 @@ is [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pypro
 
 ## Tools
 
+- `tools/fetch_mtp.py`: download Qwen4's draft head (`--plan-only` lists it without downloading).
 - `tools/capture_reference.py`: record reference inputs and outputs for the part tests.
 - `tools/make_eval_text.py`, `tools/measure_noise_floor.py`: build the frozen text and the floor (run once).
 - `tools/drift.py`: per-layer difference from the reference, logged, not tested.
@@ -84,3 +142,7 @@ is [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pypro
 ```sh
 uv run python bench/bandwidth.py
 ```
+
+## License
+
+MIT, see `LICENSE`.
