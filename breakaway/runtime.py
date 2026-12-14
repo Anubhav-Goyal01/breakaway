@@ -120,6 +120,16 @@ def rows_apart(on: bool = True):
 _HIDDEN = contextvars.ContextVar("returning_hidden", default=False)
 
 
+# Set while only the last row's logits are needed (a prompt fed in chunks: Runtime.forward(...,
+# last_logits=True)). Hidden states are still returned for every row; only the vocab projection is cut.
+_LAST_LOGITS = contextvars.ContextVar("last_logits", default=False)
+
+
+def last_logits_only() -> bool:
+    """Whether the model's __call__ may score only the last row (the others' logits are never read)."""
+    return _LAST_LOGITS.get()
+
+
 def returning_hidden() -> bool:
     """Whether the model's __call__ must return (logits, hidden): hidden is whatever
     per-token state a draft head of this model reads (model-specific)."""
@@ -369,7 +379,8 @@ class Runtime:
             setattr(obj, name, b)
 
     def forward(
-        self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = ()
+        self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
+        last_logits: bool = False,
     ):
         """Run `tokens` (1, S) at the cache's position and advance it. keep_steps (S > 1):
         also keep every recurrent and ring field's value after each token, so
@@ -377,7 +388,10 @@ class Runtime:
         with_hidden: return (logits, hidden), hidden being what the model's draft
         head reads (returning_hidden). inputs: per-token arrays the model takes
         besides token ids (a draft head: the main model's hidden states), passed to
-        its __call__ as `inputs`."""
+        its __call__ as `inputs`. last_logits: the logits returned are the last row's only (1, 1, vocab):
+        a prompt fed in chunks reads no other row, and scoring the vocab for every row of a 2,048-token
+        chunk is ~2 TFLOP and a ~1 GB array thrown away. Applies to the uncompiled path only; a compiled
+        short call still returns every row (callers take [:, -1:] either way)."""
         tokens = tokens.astype(mx.int32)
         S = tokens.shape[1]
         if keep_steps and S > max(self.compiled_lengths):
@@ -392,6 +406,7 @@ class Runtime:
             self.grow(cache, cache.position + S)
         rowwise = getattr(self.options, "exact_short_calls", False) and 1 < S <= max(self.compiled_lengths)
         mark, row_mark, hid_mark = _KEEPING.set(keep_steps), _ROWWISE.set(rowwise), _HIDDEN.set(with_hidden)
+        last_mark = _LAST_LOGITS.set(False)  # never on while a compiled step traces: it would bake the cut in
         try:
             if (
                 S in self.compiled_lengths
@@ -400,12 +415,14 @@ class Runtime:
             ):
                 logits, steps = self._decode_step(tokens, cache, keep_steps, with_hidden, inputs)
             else:
+                _LAST_LOGITS.set(last_logits)
                 logits = self(tokens, cache.states, cache.position, **({"inputs": inputs} if inputs else {}))
                 steps = _collect_steps(cache.states) if keep_steps else None
         finally:
             _KEEPING.reset(mark)
             _ROWWISE.reset(row_mark)
             _HIDDEN.reset(hid_mark)
+            _LAST_LOGITS.reset(last_mark)
         hidden = None
         if with_hidden:
             logits, hidden = logits

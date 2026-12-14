@@ -65,6 +65,6 @@ def prefill(model: LanguageModel, tokens: mx.array, cache: Cache, chunk: int = P
     S = tokens.shape[1]
     last = None
     for start in range(0, S, chunk):
-        last = model.forward(tokens[:, start : start + chunk], cache)[:, -1:]
+        last = model.forward(tokens[:, start : start + chunk], cache, last_logits=True)[:, -1:]
         mx.eval(last)
     return last

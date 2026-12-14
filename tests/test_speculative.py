@@ -109,7 +109,7 @@ def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
         def make_cache(self, max_len=None):
             return Cache()
 
-        def forward(self, ids, cache, keep_steps=False, with_hidden=False, inputs=()):
+        def forward(self, ids, cache, keep_steps=False, with_hidden=False, inputs=(), last_logits=False):
             logits = mx.broadcast_to(mx.arange(7, dtype=mx.float32), (1, ids.shape[1], 7))
             return (logits, mx.zeros((1, ids.shape[1], 4))) if with_hidden else logits
 

@@ -242,14 +242,14 @@ def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: 
     token (1, 1, vocab), pending (1, 1, D))."""
     S = tokens.shape[1]
     for s in range(0, S, chunk):
-        logits, hidden = model.forward(tokens[:, s : s + chunk], cache, with_hidden=True)
+        logits, hidden = model.forward(tokens[:, s : s + chunk], cache, with_hidden=True, last_logits=True)
         rows = min(s + chunk, S - 1) - s  # row p needs token p + 1
         ids, h = tokens[:, s + 1 : s + 1 + rows], hidden[:, :rows]
         if pending is not None:  # the row left over from the last call, paired with this call's first token
             ids, h = mx.concatenate([tokens[:, :1], ids], axis=1), mx.concatenate([pending, h], axis=1)
             pending = None
         if ids.shape[1] > 0:
-            mx.eval(head.forward(ids, head_cache, inputs=(h,)))
+            mx.eval(head.forward(ids, head_cache, inputs=(h,), last_logits=True))
         mx.eval(logits, hidden)
     return logits[:, -1:], hidden[:, -1:]
 

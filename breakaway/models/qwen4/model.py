@@ -34,6 +34,7 @@ from breakaway.runtime import (
     one_row_at_a_time,
     record_steps,
     rows_apart,
+    last_logits_only,
     returning_hidden,
     window_steps,
 )
@@ -869,9 +870,10 @@ class Qwen4(Runtime, nn.Module):
             out = self.model(ids, cache, pos, n_blocks or 0)
         finally:
             _HOST_ROWS.reset(mark)
+        cut = (lambda x: x[:, -1:]) if last_logits_only() else (lambda x: x)  # Runtime.forward(last_logits=True)
         if returning_hidden():
-            return self.lm_head(out[0]), out[1]
-        return self.lm_head(out)
+            return self.lm_head(cut(out[0])), out[1]
+        return self.lm_head(cut(out))
 
     def detach_host_tables(self, path) -> int:
         """Hand the n-gram tables to numpy maps of the file at `path` and drop the MLX
