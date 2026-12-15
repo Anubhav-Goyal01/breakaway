@@ -1,9 +1,8 @@
 """Sparse attention in one Metal kernel: each query attends to its own selected key rows, read by
 index from the cache, with no dense mask and no gathered copy.
 
-Port of mlx-lm's kernels/sparse_attention.py (commit 7b35ab5; MIT License, Copyright
-(c) 2026 Apple Inc.), trimmed to the grouped-query path with separate values and kept
-bit-identical to it (tests/test_kernels.py).
+Port of mlx-lm's kernels/sparse_attention.py (commit 7b35ab5; MIT License, Copyright (c) 2026
+Apple Inc.), trimmed to the grouped-query path and bit-identical to it (tests/test_kernels.py).
 """
 
 import platform

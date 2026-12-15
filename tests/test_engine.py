@@ -93,7 +93,6 @@ def test_attention_decode_band_size(qwen4, capture, layer):
     import copy
 
     from breakaway.models.qwen4.cache import AttentionState
-    from breakaway.runtime import state_arrays
 
     att = qwen4.model.layers[layer].self_attn
     x = capture[f"prefill/layers.{layer}.mixer/call/in.x"]
