@@ -1,0 +1,45 @@
+name: Bug report
+description: Something doesn't work or gives wrong output.
+body:
+  - type: input
+    id: version
+    attributes:
+      label: breakaway version
+      description: The output of `uv run breakaway --version`, or the commit you're on.
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      description: Chip, memory and macOS version, for example "M4 Max, 64 GB, macOS 27.1".
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model files
+      description: How you prepared them, for example "tools/prepare_qwen4.py, default source".
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The server command, and the client (Claude Code, curl, the anthropic library).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected and what you got instead, in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Server output
+      description: The full output, including any error.
+      render: text

@@ -1,0 +1,34 @@
+name: Speed result
+description: Share how fast breakaway runs on your Mac.
+labels: [benchmark]
+body:
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      description: Chip, memory and macOS version.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: breakaway version
+      description: The output of `uv run breakaway --version`.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The benchmark or server command you ran.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: The output as printed. Say whether other heavy apps were open.
+      render: text
+    validations:
+      required: true
