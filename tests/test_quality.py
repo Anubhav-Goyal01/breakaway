@@ -170,10 +170,10 @@ def test_long_context_within_noise_floor(request, qwen4_path):
         assert d <= bar["perplexity_abs_diff_max_per_window"][str(P)], ("perplexity_abs_diff", P, ppl)
 
 
-@KNOWN_MISS
-def test_checking_guesses_within_noise_floor(request, qwen4_path):
-    """Two tokens per call keeping per-token state, as speculative decoding checks guesses
-    without exact_short_calls. It must still pass the main and long bars."""
+@pytest.mark.parametrize("per_call", [pytest.param(2, marks=KNOWN_MISS), pytest.param(3, marks=KNOWN_MISS)])
+def test_checking_guesses_within_noise_floor(request, per_call, qwen4_path):
+    """Tokens checked per_call at a time keeping per-token state, as speculative decoding at depth
+    per_call - 1 checks guesses. It must still pass the main and long bars."""
     from breakaway.engine import prefill
 
     frozen = frozen_reference(qwen4_path)
@@ -186,7 +186,7 @@ def test_checking_guesses_within_noise_floor(request, qwen4_path):
         else _live(request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"]))
     )
     got = quality(
-        base, teacher_forced_logprobs(our_step(ours, keep_steps=True), ids, floor["prefill"], per_call=2), ids
+        base, teacher_forced_logprobs(our_step(ours, keep_steps=True), ids, floor["prefill"], per_call=per_call), ids
     )
     bar = floor["bar"]
     print(
@@ -204,7 +204,7 @@ def test_checking_guesses_within_noise_floor(request, qwen4_path):
     ours.clear_compiled()
     cache = ours.make_cache(ours.max_context)
     lgot = teacher_forced_windows(
-        lambda x: prefill(ours, x, cache), lambda x: ours.forward(x, cache, keep_steps=True), lids, per_call=2
+        lambda x: prefill(ours, x, cache), lambda x: ours.forward(x, cache, keep_steps=True), lids, per_call=per_call
     )
     q, lbar = quality_windows(lbase, lgot), long["bar"]
     print(
