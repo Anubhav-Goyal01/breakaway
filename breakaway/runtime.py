@@ -43,6 +43,7 @@ import functools
 import os
 import re
 import subprocess
+import weakref
 
 from dataclasses import dataclass, field, fields, is_dataclass
 
@@ -327,7 +328,16 @@ class Runtime:
             raise ValueError(f"new_states left state fields unallocated: {missing}")
         cache = Cache(max_len, states)
         mx.eval(cache.arrays())
+        self.__dict__.setdefault("_caches", weakref.WeakSet()).add(cache)
         return cache
+
+    def _prune_steps(self) -> None:
+        """Drop the compiled steps of capacities no live cache has (they are keyed by
+        capacity; another slot's cache may still be at an old one)."""
+        steps = self.__dict__.get("_compiled_steps", {})
+        live = {c.capacity for c in self.__dict__.get("_caches", ())}
+        for key in [k for k in steps if k[0] not in live]:
+            del steps[key]
 
     def grow(self, cache: Cache, length: int) -> None:
         """Make the positional buffers hold at least `length` positions: the next
@@ -353,17 +363,14 @@ class Runtime:
             setattr(obj, name, mx.concatenate([a, mx.zeros(pad, dtype=a.dtype)], axis=axis))
             grown.append(getattr(obj, name))
         mx.eval(grown)
-        # Compiled steps for the old shapes are never used again.
-        steps = self.__dict__.get("_compiled_steps", {})
-        for key in [k for k in steps if k[0] != new]:
-            del steps[key]
+        self._prune_steps()
 
     def shrink(self, cache: Cache, length: int) -> None:
         """Give back the positional rows past `length` (rounded up to grow_by): each
         field is copied to a buffer of the new size, one at a time, and the old one
         released, so at most one extra field is alive. The cache must be at or before
-        `length` (restore it first). Compiled steps are left alone: they are keyed by
-        capacity and another cache of the old size may still use them."""
+        `length` (restore it first). Compiled steps of the old size go only if no other
+        live cache has it (_prune_steps)."""
         if cache.position > length:
             raise ValueError(f"cache is at {cache.position}, past {length}: restore it before shrinking")
         new = max(self.grow_by, -(-length // self.grow_by) * self.grow_by)
@@ -377,6 +384,7 @@ class Runtime:
             mx.eval(b)
             del a
             setattr(obj, name, b)
+        self._prune_steps()
 
     def forward(
         self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
