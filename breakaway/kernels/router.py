@@ -165,7 +165,7 @@ def route(scores: mx.array, k: int, stacked: bool = False):
 # 37 us a layer at two rows) and rounded otherwise; per row is what
 # exact_short_calls computes (breakaway.runtime.one_row_at_a_time).
 _LOGITS_SOURCE = """
-    constexpr int TM = 4, TN = 4, SN = 32, BLOCK_N = SN * TN;
+    constexpr int TN = 4, SN = 32, BLOCK_N = SN * TN;
     uint lane = thread_index_in_simdgroup;
     uint sg = simdgroup_index_in_threadgroup;
     int out_row = int(threadgroup_position_in_grid.x) * (BM * TM) + int(sg) * TM;
@@ -216,7 +216,13 @@ _logits_kernel = mx.fast.metal_kernel(
     source=_LOGITS_SOURCE,
 )
 
-_BM = 4  # simdgroups per threadgroup, as MLX dispatches for fewer than 4,096 outputs
+# MLX's gemv runs four simdgroups per threadgroup and four rows per simdgroup: for
+# 256 experts, 16 threadgroups, too few to keep the GPU's cores busy on 1 MB. Each
+# row's arithmetic (a lane's four columns per step, then the shuffle-down sum) does
+# not depend on how many rows a simdgroup takes, so one row per simdgroup changes no
+# bits and runs 64 threadgroups (40 layers: 431 us vs 490 us back to back, M5 Pro).
+_BM = 4  # simdgroups per threadgroup
+_TM = 1  # rows per simdgroup
 
 
 # Calls of up to this many tokens are scored per row (checking calls).
@@ -228,7 +234,7 @@ def logits_fit(x: mx.array, w: mx.array) -> bool:
     columns, at least four outputs, the narrow-K and long-K variants excluded)."""
     E, D = w.shape
     return (
-        x.shape[-1] == D and x.size // D <= LOGITS_ROWS and D % 128 == 0 and E % 4 == 0 and 64 < D < 16 * E and E < 4096
+        x.shape[-1] == D and x.size // D <= LOGITS_ROWS and D % 128 == 0 and E % 4 == 0 and E % _TM == 0 and 64 < D < 16 * E and E < 4096
         and w.dtype in (mx.bfloat16, mx.float16, mx.float32)
     )
 
@@ -239,8 +245,8 @@ def logits(x: mx.array, w: mx.array) -> mx.array:
     E, D = w.shape
     return _logits_kernel(
         inputs=[x, w],
-        template=[("T", w.dtype), ("E", E), ("D", D), ("BM", _BM)],
-        grid=(32 * _BM * -(-E // (_BM * 4)), x.size // D, 1),
+        template=[("T", w.dtype), ("E", E), ("D", D), ("BM", _BM), ("TM", _TM)],
+        grid=(32 * _BM * -(-E // (_BM * _TM)), x.size // D, 1),
         threadgroup=(32 * _BM, 1, 1),
         output_shapes=[(*x.shape[:-1], E)],
         output_dtypes=[mx.float32],
