@@ -698,6 +698,11 @@ class Engine:
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
+        if cancel is not None and cancel.is_set():
+            # Cancelled while queued: touch nothing. Choosing a slot, restoring, pruning its
+            # snapshots and making room (which can cut other slots back) would throw away a
+            # warm conversation's state for a request nobody is waiting for.
+            return None, 0
         mx, P = self.mx, len(ids)
         x = mx.array(ids)[None]
         self.slot = self._choose(ids, P + n + 2)  # a speculative round may feed two tokens past the last

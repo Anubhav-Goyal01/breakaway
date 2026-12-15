@@ -1048,6 +1048,25 @@ def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
     stream.close()
 
 
+def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, head, chat):
+    """F27: a job whose client left while it waited in the queue changes nothing: no slot
+    chosen, no restore, the warm conversation's snapshots and rows kept."""
+    from breakaway.server import Engine
+
+    engine = Engine(qwen4, head, 4096, chunk=256, slots=1)
+    warm = chat.encode([{"role": "user", "content": "word " * 900}])
+    stream, _ = engine.start(warm, 4, 0.0, 0, 1.0, 0)
+    list(stream)
+    state = lambda: (engine.clock, [s.used for s in engine.slots], [e.ids for e in engine.entries],  # noqa: E731
+                     [len(s.entries) for s in engine.slots], engine.cache.position)
+    before = state()
+    other = chat.encode([{"role": "user", "content": "other " * 3000}])  # would need the room the warm one holds
+    cancel = threading.Event()
+    cancel.set()
+    assert engine.start(other, 8, 0.0, 0, 1.0, 0, cancel=cancel) == (None, 0)
+    assert state() == before
+
+
 def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_path, monkeypatch):
     from breakaway import server as srv_mod
 
