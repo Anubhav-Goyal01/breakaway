@@ -1,9 +1,4 @@
-"""Hash constants for Qwen4's n-gram embedding tables.
-
-Each table h has a prime number of rows (the first primes after
-ngram_vocab_size_base); a token n-gram maps to row hash % rows. The multipliers
-come from splitmix64, seeded per PLE layer.
-"""
+"""Hash constants for Qwen4's n-gram embedding tables: prime row counts and splitmix64 multipliers."""
 
 import math
 

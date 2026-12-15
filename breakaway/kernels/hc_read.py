@@ -1,24 +1,8 @@
-"""A hyper-connection read for one-row calls in two kernels.
-
-GatedResidual.read as separate kernels: the residual add with the grouped norm
-(kernels/streams.py), the down product, the low-rank gate's silu and the write
-weights' sigmoid, the up product, and the mix (kernels/streams.py): five or more
-launches, for 81 reads per token. Here:
-
-    hc_down: the add and the norm of every stream (each threadgroup redoes them, 16 KB
-             read from cache), then the down product from threadgroup memory, one
-             row per simdgroup
-    hc_mix:  silu of the low-rank gate, the up product (four rows per channel, one per
-             stream), the mix; and the write weights
-
-Bit-identical to the separate ops for calls whose products MLX runs one row at a
-time (decode steps, checking calls built a row at a time):
-- the add and the norm: kernels/streams.py's code, the same thread layout per stream.
-- the down product: qmv_fast_impl's arithmetic (kernels/qmv.py bx_rows).
-- the up product, inputs of 64: qmv_quad_impl's (bx_quad_row), as MLX picks it for
-  K = 64 (quantized.cpp dispatch_qmv).
-- each elementwise step rounds to T where the ops do: down / streams, silu as x *
-  sigmoid(x) (MLX's Sigmoid, unary_ops.h), 2 * sigmoid; the mix as kernels/streams.py.
+"""A hyper-connection read (GatedResidual.read) for one-row calls in two kernels: hc_down (add,
+norm of every stream, down product) and hc_mix (silu gate, up product, mix, write weights).
+Bit-identical to the separate ops for calls whose products MLX runs one row at a time:
+kernels/streams.py's norm, qmv_fast_impl's arithmetic and, for inputs of 64, qmv_quad_impl's
+(quantized.cpp dispatch_qmv), each step rounded to T where the ops do (MLX's Sigmoid, unary_ops.h).
 """
 
 import mlx.core as mx
@@ -88,8 +72,7 @@ _DOWN_SOURCE = """
     }
 """
 
-# The residual add, as _add_to_streams rounds it (kernels/streams.py); only the first
-# threadgroup writes the new streams.
+# kernels/streams.py's residual add; only the first threadgroup writes the new streams.
 _RESIDUAL = """
             T scaled = static_cast<T>(x[size_t(row) * D + lid * N_READS + i]) * inject[row * STREAMS + s];
             v = v + scaled;
@@ -140,9 +123,7 @@ _MIX_SOURCE = """
     WRITE_INJECT
 """
 
-# The mix where the up product's input is a multiple of qmv_fast's block (Qwen4: low
-# rank 256): MLX runs it as qmv_fast, so bx_rows, one simdgroup per channel (its rows
-# s * D + c, one per stream), MIX_SG channels per threadgroup sharing the gate inputs.
+# For an up-product input MLX runs as qmv_fast (Qwen4: 256): one simdgroup per channel.
 _MIX_SG_SOURCE = """
     uint row = threadgroup_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
@@ -224,25 +205,18 @@ def _quad(lowrank: int, bits: int) -> bool:
     return lowrank in (64, 128) and bits in (2, 4, 8)
 
 
-def _block(bits: int) -> int:
-    return (8 if bits == 5 else 32 // bits) * 2 * 32
-
-
 def fits(h: mx.array, d: int, down, up, lowrank: int) -> bool:
-    """down, up: ((w, scales, biases), group_size, bits) of the two products. The norm's
-    layout as kernels/streams.py takes it, one threadgroup per stream width (up to
-    1,024 threads); the down product's input a multiple of its qmv_fast block; the up
-    product's input 64 (MLX's qmv_quad) in 4 or 8 bits; scales in h's dtype."""
+    """Whether read() takes these shapes. down, up: ((w, scales, biases), group_size, bits)."""
     (wd, sd, bd), gs_d, bits_d = down
     (wu, su, bu), gs_u, bits_u = up
     streams = h.shape[-1] // d if d else 0
     return (
         h.dtype in (mx.bfloat16, mx.float16)
         and d % (N_READS * 32) == 0 and d // N_READS <= 1024 and h.shape[-1] == streams * d
-        and bits_d in (4, 5, 8) and h.shape[-1] % _block(bits_d) == 0
+        and bits_d in (4, 5, 8) and h.shape[-1] % qmv.block(bits_d) == 0
         and bits_u in (4, 5, 8) and gs_u in (32, 64, 128) and lowrank % gs_u == 0
         and ((_quad(lowrank, bits_u) and (lowrank // 4) <= gs_u)
-             or (not _quad(lowrank, bits_u) and lowrank % _block(bits_u) == 0 and d % MIX_SG == 0))
+             or (not _quad(lowrank, bits_u) and lowrank % qmv.block(bits_u) == 0 and d % MIX_SG == 0))
         and all(a.dtype == h.dtype for a in (sd, bd, su, bu))
         and wd.shape[-1] * 32 // bits_d == h.shape[-1] and wu.shape[0] == h.shape[-1] and wu.shape[-1] * 32 // bits_u == lowrank
         and wd.shape[0] in (lowrank, lowrank + streams)

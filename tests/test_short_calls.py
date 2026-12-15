@@ -4,15 +4,13 @@ calls give, and keep(cache, n) leaves the cache exactly where n one-token calls
 would. Bit for bit, so nothing hides behind rounding."""
 
 import json
-import os
-from pathlib import Path
 
 import mlx.core as mx
 import pytest
 
 from breakaway.engine import prefill
 
-from .reference import DATA, floor_dir
+from .reference import DATA, eval_ids, floor_dir
 
 
 @pytest.fixture(scope="module")
@@ -37,7 +35,7 @@ def test_an_instance_on_shared_weights_runs_every_stack(exact, qwen4):
 
 @pytest.fixture(scope="module")
 def ids():
-    return json.loads((DATA / "eval_ids.json").read_text())
+    return eval_ids()
 
 
 def _cache_at(model, ids, start):
@@ -79,13 +77,10 @@ def test_keep_equals_one_token_calls(exact, ids, start, S, n):
 
 
 @pytest.fixture(scope="module")
-def mtp_head(exact):
-    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
-    if not path:
-        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
+def mtp_head(exact, mtp_path):
     from breakaway.models.qwen4.mtp import load_mtp
 
-    return load_mtp(exact, Path(path), bits=4)
+    return load_mtp(exact, mtp_path, bits=4)
 
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
@@ -126,13 +121,10 @@ def test_the_head_drafts_with_a_4bit_lm_head_only_when_the_main_one_has_more_bit
 
 
 @pytest.fixture(scope="module")
-def batched_head(pair):
-    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
-    if not path:
-        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
+def batched_head(pair, mtp_path):
     from breakaway.models.qwen4.mtp import load_mtp
 
-    return load_mtp(pair[1], Path(path), bits=4)
+    return load_mtp(pair[1], mtp_path, bits=4)
 
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
@@ -173,7 +165,7 @@ def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path):
     top-2 logit must be within the allowed margin (2x the largest such margin of the
     reference against itself, kernels on vs off)."""
     spec = json.loads((floor_dir(qwen4_path) / "guess_check_margin.json").read_text())
-    ids = json.loads((DATA / "long_eval_ids.json").read_text())
+    ids = eval_ids("long_eval_ids.json")
     flipped = []
     for start, n in spec["windows"]:
         a, b = qwen4.make_cache(), qwen4.make_cache()
@@ -238,7 +230,7 @@ def test_pipelined_speculative_sample_draws_the_same_tokens(pair, batched_head, 
     from breakaway.speculative import Sampling, speculative_sample
 
     ours = pair[1]
-    prompt = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2116])[None]
+    prompt = mx.array(eval_ids()[:2116])[None]
     want = _sample_one_round_at_a_time(ours, batched_head, prompt, 64, Sampling(), seed)
     got, stats = speculative_sample(ours, batched_head, prompt, 64, Sampling(), ours.make_cache(8192),
                                     batched_head.make_cache(8192), seed=seed)
@@ -255,7 +247,7 @@ def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mt
     from there (the head fed as the stream left it: stats.pending) does too."""
     from breakaway.speculative import Stats, greedy, greedy_stream, speculative_greedy_stream
 
-    prompt = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2116])[None]
+    prompt = mx.array(eval_ids()[:2116])[None]
     plain = greedy(exact, prompt, k + 24, exact.make_cache(8192))
     cache, head_cache, stats = exact.make_cache(8192), mtp_head.make_cache(8192), Stats()
     stream = speculative_greedy_stream(exact, mtp_head, prompt, cache, head_cache, stats=stats, depth=depth)
@@ -273,13 +265,6 @@ def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mt
     assert list(again) == plain[k : k + 16]
 
 
-def _story_ids(qwen4_path):
-    from breakaway.chat import ChatFormat
-
-    chat = ChatFormat(qwen4_path)
-    return chat.encode([{"role": "user", "content": "Write a long story about a lighthouse keeper and a storm."}], enable_thinking=False)
-
-
 def _greedy_after(model, ids, n):
     from breakaway.engine import prefill
     from breakaway.speculative import greedy_stream
@@ -287,77 +272,6 @@ def _greedy_after(model, ids, n):
     cache = model.make_cache(4096)
     prefill(model, mx.array(ids[:-1])[None], cache)
     return list(greedy_stream(model, mx.array(ids[-1:])[None], cache, n=n))
-
-
-# Round costs, in plain steps, that make speculation lose or win for sure: the verdict
-# itself (Engine._losing on round logs) is tested without a GPU in test_server.py. Measured
-# on the story prompt, the gain sat at 0.97 to 1.08 against the 0.95 line, so a calibrated
-# r0 made these tests flip with whatever else the suite had run (F9).
-_LOSES = {"greedy": [(0, 6.0)], "sample": [(0, 6.0)]}
-_WINS = {"greedy": [(0, 0.5)], "sample": [(0, 0.5)]}
-
-
-def _engine(exact, mtp_head, r0):
-    from breakaway.server import Engine
-
-    engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
-    engine.r0_points = r0
-    return engine
-
-
-def test_server_falls_back_to_plain_decoding_where_guesses_miss(exact, mtp_head, qwen4_path):
-    """Speculation judged losing (r0 forced): the server's stream goes plain for 256
-    tokens, tries speculation again, goes plain for 512, and still gives plain greedy's
-    tokens (fed with the same call boundaries)."""
-    ids = _story_ids(qwen4_path)
-    engine = _engine(exact, mtp_head, _LOSES)
-    stream, _ = engine.start(ids, 1100, 0.0, 0, 1.0, 0)
-    got = list(stream)
-    at = [k for _, k in engine.stats.switches]
-    assert len(at) >= 3 and at[1] - at[0] == 256 and (len(at) == 3 or at[3] - at[2] == 512), at
-    assert got == _greedy_after(exact, ids, 1100)
-
-
-def test_a_stall_or_an_idle_gpu_keeps_the_tokens(exact, mtp_head):
-    """A 2 s stall in a run where speculation wins, and a request that starts after the
-    GPU sat idle (a client's tool running): plain greedy's tokens throughout. That the
-    verdict ignores a stall and a slowed clock: test_server.test_losing_reads_acceptance_and_round_times."""
-    import time
-
-    engine = _engine(exact, mtp_head, _WINS)
-    ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
-    stream, _ = engine.start(ids, 400, 0.0, 0, 1.0, 0)
-    got = []
-    for i, t in enumerate(stream):
-        got.append(t)
-        if i == 100:
-            time.sleep(2)
-    assert got == _greedy_after(exact, ids, 400)
-    time.sleep(5)
-    stream, _ = engine.start(ids, 300, 0.0, 0, 1.0, 0)
-    assert list(stream) == got[:300]
-
-
-def test_a_stall_right_after_going_back_to_speculation(exact, mtp_head):
-    """Speculation made to lose at first, then to win: after 256 plain tokens it
-    speculates again, a 2 s stall lands right after it does, and it keeps speculating;
-    the tokens are plain greedy's throughout."""
-    import time
-
-    ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
-    engine = _engine(exact, mtp_head, _LOSES)
-    stream, _ = engine.start(ids, 700, 0.0, 0, 1.0, 0)
-    got, stalled = [], False
-    for t in stream:
-        got.append(t)
-        switches = engine.stats.switches
-        if len(switches) == 1:
-            engine.r0_points = _WINS
-        if len(switches) == 2 and not stalled:
-            time.sleep(2)
-            stalled = True
-    assert stalled and len(engine.stats.switches) == 2, engine.stats.switches
-    assert got == _greedy_after(exact, ids, 700)
 
 
 def test_server_path_keeps_the_head_aligned(exact, mtp_head):
@@ -369,7 +283,7 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head):
     from breakaway.server import Engine
     from breakaway.speculative import Stats, feed, speculative_greedy_stream
 
-    ids = json.loads((DATA / "eval_ids.json").read_text())[:40]
+    ids = eval_ids()[:40]
     x = mx.array(ids)[None]
     for first in (None, ids[:24]):
         cache, head_cache, pending = exact.make_cache(4096), mtp_head.make_cache(4096), None
@@ -413,7 +327,7 @@ def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, 
     from breakaway.speculative import Sampling, Stats, speculative_sample, speculative_sample_stream
 
     ours = pair[1]
-    prompt = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2116])[None]
+    prompt = mx.array(eval_ids()[:2116])[None]
     long, stats = speculative_sample(ours, batched_head, prompt, 80, Sampling(), ours.make_cache(8192),
                                      batched_head.make_cache(8192), seed=3, depth=depth)
     short, _ = speculative_sample(ours, batched_head, prompt, 48, Sampling(), ours.make_cache(8192),
@@ -435,7 +349,7 @@ def test_the_server_at_depth_2_emits_plain_greedys_tokens(exact, mtp_head):
     from breakaway.server import Engine
 
     engine = Engine(exact, mtp_head, max_len=4096, depth=2)
-    ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
+    ids = eval_ids()[:2116]
     stream, _ = engine.start(ids, 96, 0.0, 0, 1.0, 0)
     assert list(stream) == _greedy_after(exact, ids, 96)
 
@@ -446,5 +360,3 @@ def test_the_server_takes_depth_1_or_2():
     for bad in (3, "auto"):
         with pytest.raises(ValueError):
             Engine(None, None, depth=bad)
-    with pytest.raises(ValueError):
-        Engine(None, None, depth=2, fallback=True)

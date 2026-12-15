@@ -1,7 +1,7 @@
 """Host gather (Qwen4Options.host_gather): the n-gram rows the host computes in numpy are
 the rows the graph computes (NGramEmbedding.rows), bit for bit, with end-of-sequence
 blocking in the new tokens and in the history. CPU only; the model check is in
-test_host_gather_logits_match (needs BREAKAWAY_QWEN4)."""
+test_host_gathered_rows_give_the_same_logits (needs BREAKAWAY_QWEN4)."""
 
 import types
 
@@ -12,6 +12,8 @@ import pytest
 from breakaway.models.qwen4 import ngram
 from breakaway.models.qwen4.cache import PLEState
 from breakaway.models.qwen4.model import NGramEmbedding
+
+from .reference import eval_ids
 
 VOCAB, N, HEADS, EOS, BASE = 248320, 3, 8, 248044, 1_000_003  # Qwen4's vocab, sizes and eos; a smaller table base
 
@@ -51,14 +53,12 @@ def test_host_gathered_rows_give_the_same_logits(pair, qwen4_with, qwen4_path):
     """A model whose n-gram tables were handed to the host (detach_host_tables) gives
     the in-memory pair's logits bit for bit: a prompt in chunks (prompt path), then
     one-token calls (the compiled step) fed greedily."""
-    import json
-    from pathlib import Path
 
     _, ours, _ = pair
     host = qwen4_with(host_gather=True, stack_projections=True)
     freed = host.detach_host_tables(qwen4_path)
     assert freed > 10e9  # the tables MLX no longer wraps
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
+    ids = eval_ids()[:700]
     a, b = ours.make_cache(4096), host.make_cache(4096)
     for s in range(0, 700, 256):
         x = mx.array(ids[s : s + 256])[None]
@@ -79,29 +79,23 @@ def _host_model(qwen4_with, qwen4_path):
 
 
 @pytest.mark.parametrize("sampled", [False, True])
-def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_path, sampled):
+def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_path, sampled, mtp_path):
     """Speculative decoding on a host-gather model defers each round's gather until the
     round is dispatched (Qwen4.deferring, speculative._speculate): the rows are written
     into placeholders after the graph is built. Same tokens, rounds and acceptances as
     on the in-memory pair (whose logits the host model matches bit for bit), greedy and
     sampled, with rejected rounds among them; and the same with deferring switched off."""
-    import json
-    import os
-    from pathlib import Path
 
     from breakaway import speculative as sp
     from breakaway.models.qwen4.mtp import load_mtp
 
-    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
-    if not path:
-        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
     _, ours, _ = pair
     host = _host_model(qwen4_with, qwen4_path)
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
+    ids = eval_ids()[:700]
     prompt = mx.array(ids)[None]
 
     def run(model):
-        head = load_mtp(model, Path(path), bits=4)
+        head = load_mtp(model, mtp_path, bits=4)
         stats = sp.Stats()
         c, hc = model.make_cache(4096), head.make_cache(4096)
         if sampled:

@@ -1,18 +1,7 @@
-"""Hyper-connection streams: one kernel for the residual add and the grouped norm.
-
-A model with hyper-connections keeps several streams of the hidden state side by
-side, (..., streams * d). After a block runs, its output x (..., d) is added to
-every stream, scaled by that stream's write weight (..., streams); the next read
-then RMS-normalizes each stream on its own and scales the result. As separate
-ops that is four launches per read (multiply, add, norm, scale) for a few
-kilobytes of data at decode time. This kernel does the four in one pass and
-returns both the new streams and their normalized form.
-
-Every result is bit-identical to the separate ops: each step rounds to the
-activation dtype where they do, and the norm reproduces MLX's rms_single_row
-kernel (mlx/backend/metal/kernels/rms_norm.metal, MLX v0.32.5, MIT, Copyright
-Apple Inc.): 4 reads per thread, a simd sum, a second simd sum over the
-simdgroups' partial sums, precise rsqrt.
+"""Hyper-connection streams: the residual add with the per-stream RMS norm in one kernel, and the
+read's mix in another. Bit-identical to the separate ops: each step rounds to the activation dtype
+where they do, and the norm reproduces MLX's rms_single_row kernel
+(mlx/backend/metal/kernels/rms_norm.metal, MLX v0.32.5, MIT, Copyright Apple Inc.).
 """
 
 import mlx.core as mx
@@ -62,7 +51,7 @@ _SOURCE = """
     }
 """
 
-# The residual add, as _add_to_streams rounds it: x * inject, then h + that.
+# Rounded as _add_to_streams does: x * inject, then h + that.
 _RESIDUAL = """
         T scaled = static_cast<T>(x[size_t(row) * D + lid * N_READS + i]) * inject[row * STREAMS + s];
         v = v + scaled;
@@ -83,19 +72,15 @@ _norm_only = mx.fast.metal_kernel(
 
 
 def fits(h: mx.array, d: int) -> bool:
-    """Whether the kernel handles streams of width d: one threadgroup of whole
-    simdgroups reads a whole stream, N_READS values per thread (MLX uses
-    rms_single_row, the same layout, up to 4,096)."""
+    """Whether one threadgroup of whole simdgroups covers a stream of width d, as rms_single_row."""
     return d % (N_READS * 32) == 0 and d <= 4096 and h.shape[-1] % d == 0
 
 
 def add_and_norm_streams(
     h: mx.array, weight: mx.array, eps: float, d: int, x: mx.array | None = None, inject: mx.array | None = None
 ):
-    """h (..., streams * d). With x (..., d) and inject (..., streams): first
-    h = h + x * inject per stream, as _add_to_streams. Then each stream is RMS
-    normalized and scaled by weight (streams * d,). Returns (h, normed); h is the
-    input itself when there is nothing to add."""
+    """Add x * inject (..., streams) to each stream of h (..., streams * d) if x is given, then
+    RMS-norm each stream and scale by weight (streams * d,). Returns (h, normed)."""
     streams = h.shape[-1] // d
     rows = h.size // h.shape[-1]
     threads = d // N_READS
@@ -116,11 +101,8 @@ def add_and_norm_streams(
     return h, normed
 
 
-# The read's mix: mean over streams of sigmoid(gate) * normed stream, as the
-# separate ops round it: MLX's Sigmoid on the activation dtype
-# (mlx/backend/metal/kernels/unary_ops.h), a multiply, then the sum as MLX's
-# col_reduce_small does it for a short strided axis (one stream per thread, then
-# ((s0 + s1) + s2) + s3 in the activation dtype), then the mean's scale.
+# Rounded as the separate ops: MLX's Sigmoid (mlx/backend/metal/kernels/unary_ops.h) and a multiply
+# in T, the sum over streams in order as col_reduce_small does, then the mean's scale.
 _MIX_SOURCE = """
     uint row = thread_position_in_grid.y;
     uint c = thread_position_in_grid.x;

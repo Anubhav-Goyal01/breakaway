@@ -2,7 +2,6 @@
 its own bits, and only layers of equal bits are stacked. Small synthetic tensors on
 the CPU: no model, no GPU."""
 
-import json
 
 import mlx.core as mx
 import pytest

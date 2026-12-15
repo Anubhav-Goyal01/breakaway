@@ -1,18 +1,7 @@
-"""The indexer's block selection in one launch.
-
-Indexer._select takes the top budget / r blocks of each row's scores with
-mx.argpartition, then builds the token positions and their validity with a
-handful of small ops. MLX v0.32.5 runs argpartition as a full merge sort
-(sort.cpp: ArgPartition::eval_gpu calls gpu_merge_sort; several launches for
-thousands of blocks), and that sort is stable: elements swap or merge ahead
-only when strictly less (kernels/sort.h, ThreadSort and merge_step), NaN last.
-So its first k entries are the k smallest of -scores in (value, index) order,
-and anything that produces that order gives the same selection, bit for bit.
-
-Here, one threadgroup per row: a radix select on the 32-bit order-preserving
-key of -score finds the k-th key, a prefix scan in index order keeps every
-smaller key and the lowest-index ties, a bitonic sort on (key, index) orders
-them, and the tail of _select (positions, validity, clamp) is written directly.
+"""Indexer._select in one launch: per row, a radix select of the k-th key, a prefix scan and a
+bitonic sort on (key, index). MLX v0.32.5's argpartition is a stable merge sort (kernels/sort.h,
+ThreadSort and merge_step), NaN last, so its first k entries are the k smallest of -scores in
+(value, index) order; producing that order gives the same selection, bit for bit.
 """
 
 import mlx.core as mx
@@ -24,9 +13,7 @@ _SOURCE = """
     const uint lid = thread_position_in_threadgroup.x;
     const uint simd_lid = thread_index_in_simdgroup;
     const uint simd_gid = simdgroup_index_in_threadgroup;
-    // The block count is read at run time: as a template value it compiled a new kernel per
-    // prompt length past the budget and per decode band (MLX hashes template args into the
-    // source; libraries are never evicted).
+    // At run time: as a template value each block count builds its own kernel.
     const int NB = int(scores_shape[1]);
     const device float* s = scores + size_t(row) * NB;
 
@@ -44,9 +31,7 @@ _SOURCE = """
         uint key = 0xFFFFFFFFu;
         if (idx < NB) {
             float v = -s[idx];
-            if (metal::isnan(v)) {
-                key = 0xFFFFFFFFu;
-            } else {
+            if (!metal::isnan(v)) {
                 uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
                 key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
             }
@@ -157,29 +142,23 @@ _kernel = mx.fast.metal_kernel(
 )
 
 
-def _ept(n: int) -> int:
-    """Keys a thread holds: ceil(n / TG) rounded up to a power of two (at most 6 kernels
-    for every n up to 32 * TG). The result doesn't depend on it: each thread holds a
-    contiguous run of indices, so index order, and with it the selection, is the same."""
-    return 1 << max(-(-n // TG) - 1, 0).bit_length()
-
-
 def fits(n_blocks: int, k: int) -> bool:
     return 0 < k <= n_blocks and k <= 2048 and n_blocks <= 32 * TG  # tk+ti in 16 KB; keys in registers
 
 
 def select(scores: mx.array, n_complete: mx.array, last_visible: mx.array, last_row: int, r: int, k: int):
     """Indexer._select: scores (B, S, n) float32, n_complete (B, S), last_visible broadcastable
-    to (B, S, 1), last_row an int; k = min(budget // r, n). Returns (tok int32, valid bool),
-    each (B, S, (k + 1) * r)."""
+    to (B, S, 1); k = min(budget // r, n). Returns (tok int32, valid bool), each
+    (B, S, (k + 1) * r)."""
     B, S, n = scores.shape
     R = B * S
     kp = 1 << max(k - 1, 1).bit_length()
+    ept = 1 << max(-(-n // TG) - 1, 0).bit_length()  # keys per thread; any value gives the same selection
     lv = mx.broadcast_to(last_visible, (B, S, 1)).reshape(R).astype(mx.int32)
     tok, valid = _kernel(
         inputs=[scores.reshape(R, n).astype(mx.float32), n_complete.reshape(R).astype(mx.int32), lv,
                 mx.array([last_row], dtype=mx.int32)],
-        template=[("K", k), ("KP", kp), ("RR", r), ("EPT", _ept(n)), ("TG", TG)],
+        template=[("K", k), ("KP", kp), ("RR", r), ("EPT", ept), ("TG", TG)],
         grid=(TG, R, 1), threadgroup=(TG, 1, 1),
         output_shapes=[(R, (k + 1) * r), (R, (k + 1) * r)], output_dtypes=[mx.int32, mx.bool_],
     )

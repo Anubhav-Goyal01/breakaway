@@ -1,11 +1,13 @@
-"""Quantized matrix-vector rows as MLX computes them, for kernels that fuse a product
-with what comes before or after it (kernels/moe_fused.py, kernels/hc_read.py).
-
-bx_rows is qmv_fast_impl's arithmetic for a few rows of one input vector (the lane
-split of the input, load_vector, qdot, simd_sum); bx_quad_rows is qmv_quad_impl's
-(inputs of 64 or 128: a quad of threads per row, quad_sum). Rows never share partial
-sums, so which rows a simdgroup or quad takes changes no bits.
+"""Quantized matrix-vector rows as MLX computes them, for kernels that fuse a product with the
+ops around it: bx_rows is qmv_fast_impl's arithmetic, bx_quad_row qmv_quad_impl's. Rows never
+share partial sums, so which rows a simdgroup or quad takes changes no bits.
 """
+
+
+def block(bits: int) -> int:
+    """Input values one simdgroup reads per step of qmv_fast; inputs must be a multiple of it."""
+    return (8 if bits == 5 else 32 // bits) * 2 * 32
+
 
 # load_vector and qdot from mlx/backend/metal/kernels/quantized.h (MLX v0.32.5, MIT,
 # Copyright Apple Inc.), for the bit widths used here (4, 5, 8), unchanged but for
@@ -93,9 +95,7 @@ inline U bx_qdot(const device uint8_t* w, const thread U* x_thread, U scale, U b
   return scale * accum + sum * bias;
 }
 
-// NR rows of one quantized matrix against one input vector, each row as
-// qmv_fast_impl computes it (K a multiple of its block size), summed over the
-// simdgroup. rows[i]: the row's index in w (rows of in_w bytes).
+// NR rows of w against x, each as qmv_fast_impl computes it (K a multiple of its block size).
 template <typename T, int group_size, int bits, int NR, typename P>
 inline void bx_rows(
     const device uint8_t* w, const device T* scales, const device T* biases,
@@ -141,9 +141,7 @@ inline T bx_silu_mul(T g, T u) {
   return T(float(gs) * float(u));
 }
 
-// qmv_quad_impl's arithmetic (inputs of K = 64 or 128, power-of-two bits): one row per
-// quad, each thread values_per_thread = K / 4 inputs (x_thread and sum from
-// bx_load_vector), quad_sum. w, scales, biases point at the row.
+// qmv_quad_impl's arithmetic for one row per quad (K = 64 or 128); w, scales, biases point at the row.
 template <typename T, int group_size, int bits, int K>
 inline float bx_quad_row(
     const device uint8_t* w, const device T* scales, const device T* biases,
