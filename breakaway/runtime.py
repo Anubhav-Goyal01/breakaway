@@ -221,7 +221,7 @@ def _empty_like(states):
     return states
 
 
-@dataclass
+@dataclass(eq=False)  # identity hash: the runtime keeps a weak set of its caches (_prune_steps)
 class Cache:
     """Everything one sequence needs to continue: the position and every layer's state."""
 
