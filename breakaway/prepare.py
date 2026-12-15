@@ -150,23 +150,29 @@ def quantization(raw: dict) -> dict:
 
 
 def write(weights: dict[str, mx.array], dst: Path) -> None:
-    shards, current, size = [], {}, 0
+    """Write and drop the tensors one shard at a time, so only one shard's worth is ever in memory."""
+    total = sum(v.nbytes for v in weights.values())
+    groups, current, size = [], [], 0
     for name in sorted(weights):
-        current[name] = weights[name]
+        current.append(name)
         size += weights[name].nbytes
         if size >= SHARD_BYTES:
-            shards.append(current)
-            current, size = {}, 0
+            groups.append(current)
+            current, size = [], 0
     if current:
-        shards.append(current)
+        groups.append(current)
     weight_map = {}
-    for i, shard in enumerate(shards, 1):
-        file = f"model-{i:05d}-of-{len(shards):05d}.safetensors"
-        mx.eval(list(shard.values()))
+    for i, names in enumerate(groups, 1):
+        file = f"model-{i:05d}-of-{len(groups):05d}.safetensors"
+        shard = {name: weights.pop(name) for name in names}
+        for v in shard.values():
+            mx.eval(v)  # one at a time: each tensor's source is released as soon as it is computed
         mx.save_safetensors(str(dst / file), shard, metadata={"format": "mlx"})
         weight_map.update(dict.fromkeys(shard, file))
+        del shard
+        mx.clear_cache()
         print(f"wrote {file}", flush=True)
-    index = {"metadata": {"total_size": sum(v.nbytes for v in weights.values())}, "weight_map": weight_map}
+    index = {"metadata": {"total_size": total}, "weight_map": weight_map}
     (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=1))
 
 
@@ -184,8 +190,10 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False) -> None:
     mx.set_cache_limit(1 << 30)
     weights = {}
     for file in sorted(src.glob("model-0*.safetensors")):
-        weights.update(mx.load(str(file)))
-    write(rewrite(weights, config), dst)
+        weights.update(mx.load(str(file)))  # lazy: nothing is read until a tensor is evaluated
+    out = rewrite(weights, config)
+    del weights
+    write(out, dst)
 
     quant = quantization(raw)
     (dst / "config.json").write_text(json.dumps({**raw, "quantization": quant, "quantization_config": quant}, indent=2))
