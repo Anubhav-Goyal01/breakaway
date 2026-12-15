@@ -792,11 +792,11 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
 @pytest.mark.parametrize("rows", [1, 2, 3])
 def test_attention_stack_is_the_four_products(bits, rows):
     """Attention's q, k, v and indexer projections as one stacked product (Attention.stack)
-    equal the four products bit for bit up to _ATT_STACKED_ROWS rows, at Qwen4's shapes."""
-    from breakaway.models.qwen4.model import _ATT_STACKED_ROWS
+    equal the four products bit for bit up to _STACKED_ROWS rows, at Qwen4's shapes."""
+    from breakaway.models.qwen4.model import _STACKED_ROWS
     from breakaway.nn import QLinear, stack_in_place
 
-    assert rows <= _ATT_STACKED_ROWS
+    assert rows <= _STACKED_ROWS
     mx.random.seed(130 + bits + rows)
     parts = []
     for out in (8192, 512, 512, 640):

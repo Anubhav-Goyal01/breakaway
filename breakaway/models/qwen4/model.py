@@ -60,11 +60,17 @@ class Qwen4Options:
     host_gather: bool = True
 
 
-# Up to this many rows the stacked DeltaNet in-projection equals the separate products bit
-# for bit. Past it MLX picks another kernel for the wider product.
-_DN_STACKED_ROWS = 3
-# The same for attention's q, k, v and indexer projections.
-_ATT_STACKED_ROWS = 3
+# Up to this many rows a stacked product equals the separate products bit for bit. Past it MLX
+# picks another kernel for the wider product.
+_STACKED_ROWS = 3
+
+
+def _stacked_product(module, name: str, x: mx.array, like):
+    """x times module's stacked buffer `name` (quantized like `like`), or None to use the separate products."""
+    stacked = module.__dict__.get(name)
+    if stacked is None or x.size // x.shape[-1] > _STACKED_ROWS or one_row_at_a_time():
+        return None
+    return mx.quantized_matmul(x, *stacked, transpose=True, group_size=like.group_size, bits=like.bits)
 
 
 class GatedDeltaNet(nn.Module):
@@ -120,10 +126,8 @@ class GatedDeltaNet(nn.Module):
 
     def __call__(self, x: mx.array, state: DeltaNetState) -> mx.array:
         B, S, _ = x.shape
-        stacked = self.__dict__.get("_in")
-        if stacked is not None and x.size // x.shape[-1] <= _DN_STACKED_ROWS and not one_row_at_a_time():
-            p = self.in_proj_qkv
-            src = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
+        src = _stacked_product(self, "_in", x, self.in_proj_qkv)
+        if src is not None:
             at = [self.conv_dim, self.conv_dim + self.n_v * self.dv, self.conv_dim + self.n_v * self.dv + self.n_v]
             mixed, z, b, a = mx.split(src, at, axis=-1)
             z_src, z_offset = src, self.conv_dim
@@ -390,10 +394,8 @@ class Attention(nn.Module):
         return [(self, "_in", [self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj])]
 
     def _projections(self, x):
-        stacked = self.__dict__.get("_in")
-        if stacked is not None and x.size // x.shape[-1] <= _ATT_STACKED_ROWS and not one_row_at_a_time():
-            p = self.q_proj
-            out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
+        out = _stacked_product(self, "_in", x, self.q_proj)
+        if out is not None:
             nq, nk = self.q_proj.weight.shape[0], self.k_proj.weight.shape[0]
             q, k, v, qk = mx.split(out, [nq, nq + nk, nq + 2 * nk], axis=-1)
             # Checking guesses, the indexer computes its product per row, which this one would not match.
@@ -529,10 +531,6 @@ class SharedExpert(nn.Module):
         self.down_proj = QLinear(width, c.hidden_size, *q)
 
 
-# As _DN_STACKED_ROWS, for the shared expert's gate, up and gate row.
-_STACKED_ROWS = 3
-
-
 class Experts(nn.Module):
     SORT_FROM = 64
 
@@ -624,10 +622,9 @@ class MoE(nn.Module):
         routed = self.switch_mlp(xe, idx, both).squeeze(-2)
 
         s = self.shared_expert
-        stacked = self.__dict__.get("_shared_in")
-        if stacked is not None and x.size // x.shape[-1] <= _STACKED_ROWS and not one_row_at_a_time():
+        sin = _stacked_product(self, "_shared_in", x, s.gate_proj)
+        if sin is not None:
             w = s.gate_proj.weight.shape[0]
-            sin = mx.quantized_matmul(x, *stacked, transpose=True, group_size=s.gate_proj.group_size, bits=s.gate_proj.bits)
             g, u, gate, gate_src, gate_at = sin[..., :w], sin[..., w : 2 * w], sin[..., 2 * w :], sin, 2 * w
         else:
             g, u, gate = s.gate_proj(x), s.up_proj(x), self.shared_expert_gate(x)
