@@ -7,6 +7,9 @@ the case MLX runs as two passes with a boolean mask (architecture ending in 'd' 
 
 import mlx.core as mx
 
+from .indexed_attention import gpu_architecture
+
+
 _PASS1 = """
     constexpr int BD = 32;
     constexpr int qk_per_thread = D / BD;
@@ -167,13 +170,9 @@ _pass2 = mx.fast.metal_kernel(
 )
 
 
-def _arch() -> str:
-    return mx.metal.device_info().get("architecture", "")
-
-
 def blocks(n_keys: int, n_simds: int, arch: str | None = None) -> int:
     """sdpa_vector_2pass's block count (sdpa.cpp, MLX v0.32.5)."""
-    devc = (arch if arch is not None else _arch())[-1:]
+    devc = (arch if arch is not None else gpu_architecture())[-1:]
     if devc == "s":
         b = 64
         if n_keys > 1024 and n_simds > 4:
@@ -197,7 +196,7 @@ def fits(q: mx.array, keys: mx.array, tok: mx.array) -> bool:
     would attend the gathered rows with its two-pass kernel and four keys a step (TK = 4)."""
     B, Hq, S, D = q.shape
     Hkv = keys.shape[1]
-    arch = _arch()
+    arch = gpu_architecture()
     return (
         S == 1 and Hq % Hkv == 0 and 32 * (Hq // Hkv) <= 1024 and D % 32 == 0
         and q.dtype in (mx.bfloat16, mx.float16) and keys.dtype == q.dtype
