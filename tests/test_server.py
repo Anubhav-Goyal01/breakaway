@@ -728,7 +728,7 @@ def test_resume_without_the_head_goes_on_exactly(qwen4_with):
     s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
     whole = list(s)
     s.close()
-    for fed in (0, 1, 3):
+    for fed in (1, 3, 0):  # the double feed is checked first
         s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
         got = []
         for t in s:
