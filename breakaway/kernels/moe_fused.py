@@ -157,11 +157,6 @@ _out = mx.fast.metal_kernel(
 _BITS = (4, 5, 8)
 
 
-def _block(bits: int) -> int:
-    pack = 8 if bits == 5 else 32 // bits
-    return pack * 2 * 32
-
-
 def fits(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared_down) -> bool:
     """Whether these kernels take the shapes: inputs multiples of the qmv_fast block, rows in
     groups of 4, bits 4, 5 or 8, scales and biases in x's dtype, float32 scores."""
@@ -178,8 +173,8 @@ def fits(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared
     I = wd.shape[-1] * 32 // bits_d
     IS = wsd.shape[-1] * 32 // bits_sd
     return (
-        D % _block(bits_r) == 0 and D % _block(bits_s) == 0
-        and I % _block(bits_d) == 0 and IS % _block(bits_sd) == 0
+        D % qmv.block(bits_r) == 0 and D % qmv.block(bits_s) == 0
+        and I % qmv.block(bits_d) == 0 and IS % qmv.block(bits_sd) == 0
         and I % 4 == 0 and IS % 4 == 0 and D % 4 == 0
         and wr.shape[-2] == I and wr.shape[0] == 2 * scores.shape[-1]
         and ws.shape[-2] == 2 * IS + 1 and wd.shape[-2] == D and wsd.shape[-2] == D

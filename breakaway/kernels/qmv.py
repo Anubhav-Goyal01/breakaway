@@ -3,6 +3,12 @@ ops around it: bx_rows is qmv_fast_impl's arithmetic, bx_quad_row qmv_quad_impl'
 share partial sums, so which rows a simdgroup or quad takes changes no bits.
 """
 
+
+def block(bits: int) -> int:
+    """Input values one simdgroup reads per step of qmv_fast; inputs must be a multiple of it."""
+    return (8 if bits == 5 else 32 // bits) * 2 * 32
+
+
 # load_vector and qdot from mlx/backend/metal/kernels/quantized.h (MLX v0.32.5, MIT,
 # Copyright Apple Inc.), for the bit widths used here (4, 5, 8), unchanged but for
 # the input vector's pointer type (device or threadgroup memory).

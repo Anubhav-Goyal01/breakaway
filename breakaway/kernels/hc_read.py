@@ -205,10 +205,6 @@ def _quad(lowrank: int, bits: int) -> bool:
     return lowrank in (64, 128) and bits in (2, 4, 8)
 
 
-def _block(bits: int) -> int:
-    return (8 if bits == 5 else 32 // bits) * 2 * 32
-
-
 def fits(h: mx.array, d: int, down, up, lowrank: int) -> bool:
     """Whether read() takes these shapes. down, up: ((w, scales, biases), group_size, bits)."""
     (wd, sd, bd), gs_d, bits_d = down
@@ -217,10 +213,10 @@ def fits(h: mx.array, d: int, down, up, lowrank: int) -> bool:
     return (
         h.dtype in (mx.bfloat16, mx.float16)
         and d % (N_READS * 32) == 0 and d // N_READS <= 1024 and h.shape[-1] == streams * d
-        and bits_d in (4, 5, 8) and h.shape[-1] % _block(bits_d) == 0
+        and bits_d in (4, 5, 8) and h.shape[-1] % qmv.block(bits_d) == 0
         and bits_u in (4, 5, 8) and gs_u in (32, 64, 128) and lowrank % gs_u == 0
         and ((_quad(lowrank, bits_u) and (lowrank // 4) <= gs_u)
-             or (not _quad(lowrank, bits_u) and lowrank % _block(bits_u) == 0 and d % MIX_SG == 0))
+             or (not _quad(lowrank, bits_u) and lowrank % qmv.block(bits_u) == 0 and d % MIX_SG == 0))
         and all(a.dtype == h.dtype for a in (sd, bd, su, bu))
         and wd.shape[-1] * 32 // bits_d == h.shape[-1] and wu.shape[0] == h.shape[-1] and wu.shape[-1] * 32 // bits_u == lowrank
         and wd.shape[0] in (lowrank, lowrank + streams)
