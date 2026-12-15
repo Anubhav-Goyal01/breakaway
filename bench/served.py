@@ -2,13 +2,14 @@
 
 Sends the same request to an Anthropic /v1/messages or OpenAI /v1/chat/completions endpoint: the
 first --chars characters of tests/data/long_eval_text.txt, a fresh first line so no prompt cache
-helps, up to --max-tokens out, greedy or sampled. One JSON line per run, then a summary of medians.
-usage: python bench/served.py LABEL BASE_URL MODEL [--api anthropic|openai] [--chars 7600] [--sampled]
+helps, up to --max-tokens out, greedy or sampled, thinking set explicitly. One JSON line per run,
+then medians. usage: python bench/served.py LABEL BASE_URL MODEL [--api openai] [--sampled] [--thinking on]
 """
 
 import argparse
 import json
 import statistics
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -23,10 +24,13 @@ def run(args) -> dict:
     sampling = {"temperature": 1.0, "top_k": 20, "top_p": 0.95} if args.sampled else {"temperature": 0}
     body = {"model": args.model, "max_tokens": args.max_tokens, "stream": True, **sampling,
             "messages": [{"role": "user", "content": prompt}]}
+    think = args.thinking == "on"
     if args.api == "openai":
         body["stream_options"] = {"include_usage": True}
+        body["chat_template_kwargs"] = {"enable_thinking": think}
         path, headers = "/v1/chat/completions", {"authorization": "Bearer local"}
     else:
+        body["thinking"] = {"type": "enabled", "budget_tokens": args.max_tokens - 1} if think else {"type": "disabled"}
         path, headers = "/v1/messages", {"x-api-key": "local", "anthropic-version": "2023-06-01"}
     req = urllib.request.Request(args.base_url.rstrip("/") + path, data=json.dumps(body).encode(),
                                  headers={"content-type": "application/json", **headers})
@@ -56,9 +60,13 @@ def run(args) -> dict:
                 deltas += 1
                 first = first or time.perf_counter()
     end = time.perf_counter()
+    if out_tokens is None:
+        print("warning: no usage in the stream; output tokens counted from chunks, which undercounts "
+              "servers that send several tokens per chunk", file=sys.stderr)
     out = out_tokens or deltas
     ttft, gen = (first or end) - t0, end - (first or end)
-    return {"prompt_tokens": prompt_tokens, "output_tokens": out, "ttft_s": round(ttft, 3),
+    return {"prompt_tokens": prompt_tokens, "output_tokens": out, "tokens_from_usage": out_tokens is not None,
+            "ttft_s": round(ttft, 3),
             "prefill_tok_s": round(prompt_tokens / ttft, 1) if prompt_tokens and ttft else None,
             "decode_tok_s": round((out - 1) / gen, 1) if gen > 0 and out > 1 else None}
 
@@ -72,17 +80,20 @@ def main():
     p.add_argument("--chars", type=int, default=7600, help="prompt length: 7,600 is about 2K tokens, 100,000 about 32K")
     p.add_argument("--max-tokens", type=int, default=500)
     p.add_argument("--sampled", action="store_true", help="temperature 1.0, top_k 20, top_p 0.95 instead of greedy")
+    p.add_argument("--thinking", choices=["off", "on"], default="off", help="sent explicitly, so every server does the same")
     p.add_argument("--runs", type=int, default=3, help="timed runs, after one warm-up run")
     args = p.parse_args()
     runs = []
     for i in range(args.runs + 1):
-        r = {"label": args.label, "run": i, "warmup": i == 0, **run(args)}
+        r = {"label": args.label, "run": i, "warmup": i == 0, "sampled": args.sampled, "thinking": args.thinking,
+             **run(args)}
         print(json.dumps(r), flush=True)
         if i:
             runs.append(r)
     median = {k: statistics.median(r[k] for r in runs) if all(r[k] is not None for r in runs) else None
               for k in ("ttft_s", "prefill_tok_s", "decode_tok_s")}
-    print(json.dumps({"label": args.label, "summary": True, "chars": args.chars, "sampled": args.sampled, **median,
+    print(json.dumps({"label": args.label, "summary": True, "chars": args.chars, "sampled": args.sampled,
+                      "thinking": args.thinking, **median,
                       "decode_tok_s_runs": [r["decode_tok_s"] for r in runs]}), flush=True)
 
 
