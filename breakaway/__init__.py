@@ -1,3 +1,3 @@
-"""breakaway: a small, fast inference engine for local LLMs on Apple Silicon."""
+"""An MLX inference engine for Qwen4-35B-A3B on Apple Silicon."""
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"

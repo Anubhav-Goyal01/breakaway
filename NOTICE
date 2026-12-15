@@ -34,13 +34,13 @@ Qwen4 (https://huggingface.co/Qwen/Qwen4-35B-A3B), revision c93e56b8
   Copyright Alibaba Cloud. Apache License 2.0.
   breakaway/models/qwen4/ngram.py: n-gram hash constants matching Qwen's original code.
   breakaway/chat.py: the chat encoding follows Qwen's encoding_qwen4.py and chat template.
-  tools/fetch_mtp.py downloads the model's mtp.* tensors from Qwen's repository; the downloaded
-  weights remain under Qwen's Apache License 2.0.
+  These files are adapted from Apache-2.0 code; its text is in LICENSES/Apache-2.0.txt.
+  The model weights are not included and stay under Qwen's Apache License 2.0.
 
 oMLX (https://github.com/jundot/omlx), 0.8.5
   Apache License 2.0. Ideas only, no code copied:
   breakaway/kernels/norm_rope.py: the same fusion as oMLX's attention prep (prep_qk).
-  breakaway/kernels/moe_fused.py: grouping a checking call's expert rows, as oMLX's verify gather does.
+  breakaway/kernels/moe_fused.py: grouping the verify pass's expert rows, as oMLX's verify gather does.
 
 MIT License (MLX, mlx-lm):
 

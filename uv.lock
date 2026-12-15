@@ -76,7 +76,6 @@ wheels = [
 
 [[package]]
 name = "breakaway"
-version = "0.0.1"
 source = { editable = "." }
 default-groups = []
 dependencies = [
