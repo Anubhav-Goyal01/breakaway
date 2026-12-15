@@ -28,7 +28,7 @@ mlx-lm (https://github.com/ml-explore/mlx-lm), commit 7b35ab5
   Copyright (c) 2023 Apple Inc. MIT License.
   breakaway/kernels/indexed_attention.py: port of kernels/sparse_attention.py.
   breakaway/kernels/delta_rule.py: ported from kernels/gated_delta.py.
-  tools/prepare_qwen4.py: the checkpoint rewrites of models/qwen4_exp/checkpoint.py.
+  breakaway/prepare.py: the checkpoint rewrites of models/qwen4_exp/checkpoint.py.
   mlx-lm is also the reference the test suite checks against (not shipped).
 
 Qwen4 (https://huggingface.co/Qwen/Qwen4-35B-A3B), revision c93e56b8
