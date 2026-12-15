@@ -40,6 +40,12 @@ from breakaway.models.qwen4 import model as Q  # noqa: E402
 
 
 @contextlib.contextmanager
+def _both(a, b):
+    with a, b:
+        yield
+
+
+@contextlib.contextmanager
 def patch(obj, name, value):
     old = getattr(obj, name)
     setattr(obj, name, value)
@@ -113,7 +119,30 @@ def ple_gather_only(self, h, ids, st):
     return mx.tile(v, (1, 1, self.hc))
 
 
+def _fixed_selection(self, x, st, pos, nb, *rest):
+    """The indexer replaced by a fixed selection of the same size (the first budget + r
+    positions): the attention over a selection still runs."""
+    if nb == 0:
+        return None
+    B, S, _ = x.shape
+    tok = mx.broadcast_to(mx.arange(self.budget + self.r, dtype=mx.int32), (B, S, self.budget + self.r))
+    return tok, mx.ones(tok.shape, dtype=mx.bool_)
+
+
+def _select_first(self, scores, cols, n_complete, last_visible, last_row):
+    B, S, _ = scores.shape
+    tok = mx.broadcast_to(mx.arange(self.budget + self.r, dtype=mx.int32), (B, S, self.budget + self.r))
+    return tok, mx.ones(tok.shape, dtype=mx.bool_)
+
+
 STANDINS = {
+    "indexer (whole)": lambda: patch(Q.Indexer, "decode", _fixed_selection),
+    "indexer scoring+select": lambda: _both(
+        patch(Q.Indexer, "_block_scores", lambda self, q, bk: mx.zeros((q.shape[0], q.shape[2], bk.shape[1]), mx.float32)),
+        patch(Q.Indexer, "_select", _select_first)),
+    "indexer select only": lambda: patch(Q.Indexer, "_select", _select_first),
+    "attention over selection": lambda: patch(Q.Attention, "_attend_selected",
+                                              lambda self, q, keys, values, tok, valid: mx.zeros_like(q)),
     "hc glue (matmuls kept)": lambda: patch(Q.GatedResidual, "read", hc_glue_only),
     "moe routing glue (matmuls kept)": lambda: patch(Q.MoE, "__call__", moe_routing_glue_only),
     "ple hash+gathers": lambda: patch(Q.NGramEmbedding, "__call__", ngram_zeros),
