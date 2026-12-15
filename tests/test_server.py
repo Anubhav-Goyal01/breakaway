@@ -1,16 +1,16 @@
 import argparse
 import json
-import os
 import queue
 import threading
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 import mlx.core as mx
 import pytest
 
 from breakaway.server import Assembler, Detokenizer, RequestError, to_chat
+
+from .reference import eval_ids
 
 
 def test_requests_map_to_template_messages():
@@ -237,13 +237,10 @@ def test_assembler_stops_before_a_stop_sequence(chat):
 
 
 @pytest.fixture(scope="module")
-def head(qwen4):
-    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
-    if not path:
-        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
+def head(qwen4, mtp_path):
     from breakaway.models.qwen4.mtp import load_mtp
 
-    return load_mtp(qwen4, Path(path), bits=4)
+    return load_mtp(qwen4, mtp_path, bits=4)
 
 
 def _ids(chat, text, **options):
@@ -380,7 +377,7 @@ def test_prefix_cache_reuses_a_shared_start(qwen4, head, chat):
     from breakaway.server import Engine
     from breakaway import speculative as sp
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     a, b = ids[:100], ids[:70] + ids[200:230]
     engine = Engine(qwen4, head, max_len=4096, chunk=32)
     s, hit = engine.start(a, 8, 0.0, 0, 1.0, 0)
@@ -567,7 +564,7 @@ def test_assembler_tool_calls_after_thinking_first_and_twice(chat):
 def test_prefix_cache_evicts_turn_ends_before_chunk_snapshots(qwen4):
     from breakaway.server import Engine
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     engine = Engine(qwen4, None, max_len=4096, snapshots=3, chunk=32)
     for n in (40, 50, 70):  # one conversation growing: ends at 39, 49, 69; multiples 32, 64
         list(engine.start(ids[:n], 1, 0.0, 0, 1.0, 0)[0])
@@ -585,7 +582,7 @@ def test_a_side_request_leaves_the_conversation_warm(qwen4, head, slots):
     side request rewrote it and the turn starts cold."""
     from breakaway.server import Engine
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     engine = Engine(qwen4, head, max_len=4096, slots=slots)
     for prompt, want_hit, want_slot in ((ids[:300], 0, 0), (ids[1000:1200], 0, 1), (ids[:450], 299, 0)):
         s, hit = engine.start(prompt, 8, 0.0, 0, 1.0, 0)
@@ -627,7 +624,7 @@ def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
     that diverges late stays in the slot."""
     from breakaway.server import Engine
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=16)  # routing, not eviction: keep every chunk snapshot
     main, sub = ids[:900], ids[:128] + ids[1500:1700]
     late = ids[:960] + ids[2000:2100]  # leaves the conversation at 960 (a chunk multiple): loses 39 cached tokens
@@ -685,7 +682,7 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
         top2 = mx.topk(last[0, -1].astype(mx.float32), 2)
         return (top2.max() - top2.min()).item()
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
+    ids = eval_ids()[:700]
     engine = Engine(qwen4, head, max_len=4096)
     # 90 tokens: greedy's top-2 margin is 0.125 at token 98 and 0.0 at 100 (margin98.log),
     # where the order of rounds alone can flip the pick; up to 90 nothing after the cut is that close.
@@ -722,7 +719,7 @@ def test_resume_without_the_head_goes_on_exactly(qwen4_with):
     from breakaway.server import Engine
 
     exact = qwen4_with(exact_short_calls=True)
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
+    ids = eval_ids()[:700]
     engine = Engine(exact, None, max_len=4096)
     N = 90
     s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
@@ -743,24 +740,20 @@ def test_resume_without_the_head_goes_on_exactly(qwen4_with):
         assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
 
 
-def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with):
+def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with, mtp_path):
     """The same resume with exact_short_calls, where a checking call rounds as one-token
     calls do: no near-tie allowance, the resumed run is the uninterrupted one token for
     token. What the test above allows is the checking calls' rounding, nothing in the
     resume itself. Fed 0, 1 and 3: feeds of 1, 2 and 4 tokens, the calls
     exact_short_calls makes exact (a feed of 8 at this position is not:
     Qwen4Options.exact_short_calls)."""
-    import os
 
     from breakaway.models.qwen4.mtp import load_mtp
     from breakaway.server import Engine
 
-    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
-    if not path:
-        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
     exact = qwen4_with(exact_short_calls=True)
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
-    engine = Engine(exact, load_mtp(exact, Path(path), bits=4), max_len=4096)
+    ids = eval_ids()[:700]
+    engine = Engine(exact, load_mtp(exact, mtp_path, bits=4), max_len=4096)
     N = 90
     s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
     whole = list(s)
@@ -807,7 +800,7 @@ def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
     finds a snapshot near where they part, not none."""
     from breakaway.server import Engine
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     engine = Engine(qwen4, head, max_len=4096, snapshots=6, chunk=64, slots=1)
     s, _ = engine.start(ids[:1500], 2, 0.0, 0, 1.0, 0)
     list(s)
@@ -827,7 +820,7 @@ def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
     there; a longer one stays in the long slot even when it is unrelated."""
     from breakaway.server import Engine
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     engine = Engine(qwen4, head, chunk=64, slot_lens=[2048, 512])
     assert engine.max_len == 2048 and [s.max_len for s in engine.slots] == [2048, 512]
     # The conversation; an unrelated short request; another (the short slot again,
@@ -862,7 +855,7 @@ def test_a_pinned_snapshot_at_the_system_prompt_end_is_kept(qwen4, head):
     multiple below."""
     from breakaway.server import Engine
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     engine = Engine(qwen4, head, max_len=4096, snapshots=3, chunk=64, slots=1)
     s, _ = engine.start(ids[:1500], 2, 0.0, 0, 1.0, 0, pin=301)
     list(s)
@@ -881,7 +874,7 @@ def test_a_rewind_stays_in_its_slot(qwen4, head):
     would reread all of it, so it stays and reuses the start it has."""
     from breakaway.server import Engine
 
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=32)  # routing, not eviction
     side = ids[1000:1100]  # an unrelated request (another start): takes the other slot
     # The conversation is the most recent: the other slot is the least recently used.
@@ -903,7 +896,7 @@ def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4
 
     for m in (qwen4, head):  # rows come in grow_by steps: small ones, so a 4K slot grows and shrinks
         monkeypatch.setattr(m, "grow_by", 256)
-    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())
+    ids = eval_ids()
     other = ids[::-1]  # the subagent's own text after the shared start
     main = ids[:2250]
     sub = [ids[:64] + other[:236], ids[:64] + other[:636], ids[:64] + other[:1266]]

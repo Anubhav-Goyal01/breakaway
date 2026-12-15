@@ -8,7 +8,6 @@ plain engine only: retire a case once the code it covers reorders or fuses ops
 on purpose. The correctness bar is test_quality.py.
 """
 
-import json
 
 import tempfile
 
@@ -16,7 +15,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from .reference import DATA, our_step, reference_step, set_reference_kernels
+from .reference import eval_ids, our_step, reference_step, set_reference_kernels
 
 CALLS = {
     "prompt 2304 (sparse prefill), then 8 single tokens": [2304] + [1] * 8,
@@ -53,7 +52,7 @@ def plain_ours(qwen4_with):
 
 @pytest.mark.parametrize("name", CALLS)
 def test_twin_exact(plain_reference, plain_ours, name):
-    ids = mx.array(json.loads((DATA / "eval_ids.json").read_text()))[None]
+    ids = mx.array(eval_ids())[None]
     ref_step, step = reference_step(plain_reference), our_step(plain_ours)
     pos = 0
     for n in CALLS[name]:

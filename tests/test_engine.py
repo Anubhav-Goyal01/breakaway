@@ -1,18 +1,17 @@
 """The engine interface (breakaway.engine) on Qwen4: compiled decode, snapshots,
 cache limits. Tokens come from the frozen evaluation text."""
 
-import json
 
 import mlx.core as mx
 import pytest
 
-from .reference import DATA
+from .reference import eval_ids
 from .tolerance import assert_close
 
 
 @pytest.fixture(scope="module")
 def ids():
-    return mx.array(json.loads((DATA / "eval_ids.json").read_text()))[None]
+    return mx.array(eval_ids())[None]
 
 
 @pytest.fixture(scope="module")

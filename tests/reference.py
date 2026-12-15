@@ -16,6 +16,11 @@ from mlx.utils import tree_flatten
 DATA = Path(__file__).parent / "data"
 
 
+def eval_ids(name: str = "eval_ids.json") -> list[int]:
+    """The token ids of an evaluation text in tests/data."""
+    return json.loads((DATA / name).read_text())
+
+
 def floor_dir(model_dir) -> Path:
     """Where a checkpoint's frozen floors and limits live (noise_floor*.json,
     part_limits.json, guess_check_margin.json). The uniform 4-bit file's are in

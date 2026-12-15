@@ -22,6 +22,7 @@ from .reference import (
     LONG_STEPS,
     LONG_WINDOWS,
     chunked_feed,
+    eval_ids,
     frozen_reference,
     our_step,
     quality,
@@ -177,7 +178,7 @@ def test_checking_guesses_within_noise_floor(request, qwen4_path):
     frozen = frozen_reference(qwen4_path)
     ours = _ours(request, frozen)
     floor = json.loads((floor_dir(qwen4_path) / "noise_floor.json").read_text())
-    ids = mx.array(json.loads((DATA / "eval_ids.json").read_text()))[None]
+    ids = mx.array(eval_ids())[None]
     base = frozen["main"] if frozen else _live(
         request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"]))
     got = quality(
@@ -192,7 +193,7 @@ def test_checking_guesses_within_noise_floor(request, qwen4_path):
     assert got["kl_p99"] <= bar["kl_p99_max"]
 
     long = json.loads((floor_dir(qwen4_path) / "noise_floor_long.json").read_text())
-    lids = mx.array(json.loads((DATA / "long_eval_ids.json").read_text()))[None]
+    lids = mx.array(eval_ids("long_eval_ids.json"))[None]
     lbase = frozen["long"] if frozen else _live_long(request, lids)
     ours.clear_compiled()
     cache = ours.make_cache(ours.max_context)

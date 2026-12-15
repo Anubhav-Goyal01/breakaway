@@ -19,6 +19,14 @@ def qwen4_path() -> Path:
 
 
 @pytest.fixture(scope="session")
+def mtp_path() -> Path:
+    path = os.environ.get("BREAKAWAY_QWEN4_MTP")
+    if not path:
+        pytest.skip("set BREAKAWAY_QWEN4_MTP to Qwen's mtp.* tensors (safetensors file or directory)")
+    return Path(path)
+
+
+@pytest.fixture(scope="session")
 def capture():
     """Reference inputs/outputs recorded by tools/capture_reference.py."""
     path = os.environ.get("BREAKAWAY_CAPTURE")
