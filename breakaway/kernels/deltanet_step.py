@@ -7,12 +7,12 @@ utils.h log1p; MLX v0.32.5, MIT, Copyright Apple Inc.).
 
 import mlx.core as mx
 
-from .delta_rule import _PAIRWISE
+from .delta_rule import PAIRWISE
 
 N_READS = 4
 LANES = 4  # threads per row of the state, as PACKED_LANES[(128, 128)]
 
-_HEADER = _PAIRWISE + """
+_HEADER = PAIRWISE + """
 // MLX's LogAddExp (binary_ops.h), unchanged.
 template <typename T>
 inline T bx_logaddexp(T x, T y) {

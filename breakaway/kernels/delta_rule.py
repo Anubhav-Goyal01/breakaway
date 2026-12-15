@@ -176,7 +176,7 @@ _PACKED_SOURCE = """
 """
 
 # A pairwise tree the compiler writes out; a loop adding in place keeps the array out of registers.
-_PAIRWISE = """
+PAIRWISE = """
 template <int N>
 struct Pairwise {
     static inline float sum(thread const float* p) {
@@ -196,7 +196,7 @@ _packed_kernel = mx.fast.metal_kernel(
     input_names=["q", "k", "v", "g", "beta", "state_in"],
     output_names=["y", "state_out"],
     source=_PACKED_SOURCE,
-    header=_PAIRWISE,
+    header=PAIRWISE,
 )
 
 # The packed kernel that also writes steps[t], as _STEPS_SOURCE does.
@@ -220,7 +220,7 @@ _packed_steps_kernel = mx.fast.metal_kernel(
         }
 """,
     ),
-    header=_PAIRWISE,
+    header=PAIRWISE,
 )
 
 

@@ -9,14 +9,14 @@ import mlx.nn as nn
 from breakaway.runtime import one_row_at_a_time
 from breakaway.tables import take_rows
 
-_PACKED_DTYPES = {"weight": mx.uint32, "scales": mx.bfloat16, "biases": mx.bfloat16}
+PACKED_DTYPES = {"weight": mx.uint32, "scales": mx.bfloat16, "biases": mx.bfloat16}
 
 
 def _packed(rows_shape: tuple, in_dims: int, group_size: int, bits: int) -> dict:
     return {
-        "weight": mx.zeros((*rows_shape, in_dims * bits // 32), dtype=_PACKED_DTYPES["weight"]),
-        "scales": mx.zeros((*rows_shape, in_dims // group_size), dtype=_PACKED_DTYPES["scales"]),
-        "biases": mx.zeros((*rows_shape, in_dims // group_size), dtype=_PACKED_DTYPES["biases"]),
+        "weight": mx.zeros((*rows_shape, in_dims * bits // 32), dtype=PACKED_DTYPES["weight"]),
+        "scales": mx.zeros((*rows_shape, in_dims // group_size), dtype=PACKED_DTYPES["scales"]),
+        "biases": mx.zeros((*rows_shape, in_dims // group_size), dtype=PACKED_DTYPES["biases"]),
     }
 
 
@@ -69,18 +69,18 @@ class QLinear(nn.Module):
 
 
 @functools.lru_cache(maxsize=64)
-def _row_ids(shape: tuple) -> mx.array:
+def row_ids(shape: tuple) -> mx.array:
     out = mx.arange(math.prod(shape), dtype=mx.uint32).reshape(shape)
     mx.eval(out)
     return out
 
 
-def stack_in_place(modules: list, names=("weight", "scales", "biases")) -> tuple[mx.array, ...]:
-    """Concatenate each of `names` across modules into one buffer and make the modules' arrays views of it."""
+def stack_in_place(modules: list) -> tuple[mx.array, ...]:
+    """Concatenate weight, scales and biases across modules into one buffer and make the modules' arrays views of it."""
     if not same_quantization(modules):
         raise ValueError("stack_in_place: the layers differ in group size or bits")
     out = []
-    for name in names:
+    for name in PACKED_DTYPES:
         parts = [getattr(m, name) for m in modules]
         buf = mx.concatenate(parts, axis=0)
         mx.eval(buf)
@@ -110,7 +110,7 @@ class QExperts(nn.Module):
         """
         return mx.gather_qmm(
             x, self.weight, self.scales, self.biases,
-            lhs_indices=None if sorted_indices else _row_ids(tuple(x.shape[:-2])),
+            lhs_indices=None if sorted_indices else row_ids(tuple(x.shape[:-2])),
             rhs_indices=indices, transpose=True,
             group_size=self.group_size, bits=self.bits,
             sorted_indices=sorted_indices,
@@ -128,7 +128,7 @@ class QEmbedding(nn.Module):
 
     def __call__(self, ids: mx.array) -> mx.array:
         if self.host:
-            rows = [take_rows(getattr(self, n), ids, _PACKED_DTYPES[n]) for n in ("weight", "scales", "biases")]
+            rows = [take_rows(getattr(self, n), ids, PACKED_DTYPES[n]) for n in ("weight", "scales", "biases")]
         else:
             rows = [mx.take(getattr(self, n), ids, axis=0) for n in ("weight", "scales", "biases")]
         return mx.dequantize(*rows, group_size=self.group_size, bits=self.bits)

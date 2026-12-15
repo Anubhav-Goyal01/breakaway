@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import mlx.core as mx
 
-from breakaway.runtime import positional, recurrent, state_arrays
+from breakaway.runtime import positional, recurrent
 
 DEFAULT_PART_MAX_LEN = 8192  # minimum buffer length when a layer allocates on first use
 
@@ -31,9 +31,6 @@ class AttentionState:
     @property
     def max_len(self) -> int:
         return self.keys.shape[2]
-
-    def arrays(self) -> list:
-        return state_arrays(self)
 
 
 @dataclass

@@ -10,6 +10,26 @@ if os.environ.get("BREAKAWAY_DEVICE") == "cpu":
     mx.set_default_device(mx.cpu)
 
 
+def share_stacks(model, other) -> None:
+    """Give model, loaded on other's parameters, other's stacked buffers (stacking them again would copy)."""
+    from breakaway.models.qwen4.model import layer_stack_groups
+    from breakaway.nn import same_quantization
+
+    if not (model.options.use_kernels and model.options.stack_projections):
+        return
+    for mine, theirs in zip(model.model.layers, other.model.layers, strict=True):
+        for (dst, attr, parts), (src, _, their_parts) in zip(layer_stack_groups(mine), layer_stack_groups(theirs),
+                                                             strict=True):
+            stacked = src.__dict__.get(attr)
+            if stacked is None and not same_quantization(their_parts):
+                continue
+            if stacked is None:
+                raise ValueError(f"the other instance is not stacked ({type(src).__name__}.{attr})")
+            for m, o in zip(parts, their_parts, strict=True):
+                if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
+                    raise ValueError(f"not loaded on the other instance's parameters ({type(src).__name__}.{attr})")
+            object.__setattr__(dst, attr, stacked)
+
 @pytest.fixture(scope="session")
 def qwen4_path() -> Path:
     path = os.environ.get("BREAKAWAY_QWEN4")
@@ -110,7 +130,7 @@ def qwen4_with(pair, qwen4_path):
         if key not in built:
             weights = dict(tree_flatten(pair[1].parameters()))
             model = load(qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options), map_host=False)
-            model.share_stacks(pair[1])
+            share_stacks(model, pair[1])
             if model.options.use_kernels and model.options.stack_projections:  # else it runs unstacked by design
                 assert_same_stacks(model, pair[1])
             built[key] = model

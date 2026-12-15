@@ -498,7 +498,7 @@ class Engine:
             best = lru
         return best[3]
 
-    def _divergence(self, ids: list, window: int = 24) -> dict:
+    def _divergence(self, ids: list) -> dict:
         """Where ids leave the longest prompt the chosen slot has held, and with keep_windows the tokens around it."""
         longest = max((e.ids for e in self.entries), key=len, default=())
         if not longest:
@@ -507,6 +507,7 @@ class Engine:
         d = next((i for i in range(n) if ids[i] != longest[i]), n)
         out = {"diverge_at": d, "diverge_of": len(longest)}
         if self.keep_windows and d < len(longest):
+            window = 24
             out["diverge_window"] = {"at": max(d - window, 0), "new": list(ids[max(d - window, 0) : d + window]),
                                      "held": list(longest[max(d - window, 0) : d + window])}
         return out

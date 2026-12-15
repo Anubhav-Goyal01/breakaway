@@ -96,10 +96,6 @@ class Stats:
     pending: object = None  # the head's pending row (see feed) once the stream is closed
     round_log: list | None = None  # when a list: (time.perf_counter(), accepted) per round
 
-    @property
-    def acceptance(self) -> float:
-        return self.accepted / self.rounds if self.rounds else 0.0
-
 
 def greedy_stream(
     model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None
@@ -151,11 +147,6 @@ def sample_stream(
         yield y.item()
         emitted += 1
         y = nxt
-
-
-def sample(model, prompt: mx.array, n: int, sampling: Sampling = Sampling(), cache=None, chunk: int = PREFILL_CHUNK, seed=0):
-    """n tokens after `prompt` (1, P) by plain sampling."""
-    return list(sample_stream(model, prompt, sampling, cache, chunk, seed, n))
 
 
 def _mark(cache):

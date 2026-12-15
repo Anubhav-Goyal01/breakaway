@@ -41,6 +41,7 @@ def test_attention_decode_path_matches_uncompiled(qwen4, capture, layer):
     import copy
 
     from breakaway.models.qwen4.cache import AttentionState
+    from breakaway.runtime import state_arrays
 
     att = qwen4.model.layers[layer].self_attn
     x = capture[f"prefill/layers.{layer}.mixer/call/in.x"]
@@ -52,7 +53,7 @@ def test_attention_decode_path_matches_uncompiled(qwen4, capture, layer):
         above = L + 1 > att.indexer.budget
         ya = att(x[:, L : L + 1], a, L)
         yb = att(x[:, L : L + 1], b, mx.array([L], dtype=mx.int32), st.max_len // 4 if above else 0)
-        mx.eval(ya, yb, a.arrays(), b.arrays())
+        mx.eval(ya, yb, state_arrays(a), state_arrays(b))
         if above:
             assert_close(yb, ya, f"layer {layer} position {L}")
         else:
@@ -92,6 +93,7 @@ def test_attention_decode_band_size(qwen4, capture, layer):
     import copy
 
     from breakaway.models.qwen4.cache import AttentionState
+    from breakaway.runtime import state_arrays
 
     att = qwen4.model.layers[layer].self_attn
     x = capture[f"prefill/layers.{layer}.mixer/call/in.x"]
@@ -134,6 +136,7 @@ def test_attention_multi_token_decode_path(qwen4, capture, layer, S):
     import copy
 
     from breakaway.models.qwen4.cache import AttentionState
+    from breakaway.runtime import state_arrays
 
     att = qwen4.model.layers[layer].self_attn
     x = capture[f"prefill/layers.{layer}.mixer/call/in.x"]
@@ -147,7 +150,7 @@ def test_attention_multi_token_decode_path(qwen4, capture, layer, S):
         n_blocks = st.max_len // 4 if last + 1 > att.indexer.budget else 0
         ya = att(x[:, L : L + S], a, L)
         yb = att(x[:, L : L + S], b, mx.array([L], dtype=mx.int32), n_blocks)
-        mx.eval(ya, yb, a.arrays(), b.arrays())
+        mx.eval(ya, yb, state_arrays(a), state_arrays(b))
         f32 = lambda t: t.astype(mx.float32)
         sf = AttentionState()
         att.allocate(sf, 4096, 1, mx.float32)

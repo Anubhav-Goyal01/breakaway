@@ -24,7 +24,7 @@ from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.kernels.moe_tail import fits as tail_fits
 from breakaway.kernels.moe_tail import moe_tail
 from breakaway.kernels.norm_rope import norm_rope
-from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
+from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, row_ids, same_quantization, stack_in_place
 from breakaway.runtime import (
     Runtime,
     index_range,
@@ -96,9 +96,6 @@ class GatedDeltaNet(nn.Module):
     def stack_groups(self):
         """qkv, z, b and a read the same input, so they share one stacked buffer."""
         return [(self, "_in", [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a])]
-
-    def stack(self) -> None:
-        _stack(self.stack_groups())
 
     def prep(self, src: mx.array, mixed: mx.array, past: mx.array):
         """Causal conv over `past` then `mixed`: (conv input, next call's window, q, k, v)."""
@@ -392,9 +389,6 @@ class Attention(nn.Module):
         """q, k, v and the indexer's projection read the same input, so they share one stacked buffer."""
         return [(self, "_in", [self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj])]
 
-    def stack(self) -> None:
-        _stack(self.stack_groups())
-
     def _projections(self, x):
         stacked = self.__dict__.get("_in")
         if stacked is not None and x.size // x.shape[-1] <= _ATT_STACKED_ROWS and not one_row_at_a_time():
@@ -554,9 +548,6 @@ class Experts(nn.Module):
         """Gate and up in one buffer, so decoding reads both in one launch."""
         return [(self, "_gate_up", [self.gate_proj, self.up_proj])]
 
-    def stack(self) -> None:
-        _stack(self.stack_groups())
-
     def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
         """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d). both: idx then idx + num_experts."""
         sort = idx.size >= self.SORT_FROM
@@ -572,7 +563,7 @@ class Experts(nn.Module):
             # Up's expert e is row num_experts + e of the stacked buffer.
             k = ids.shape[-1]
             both = mx.gather_qmm(
-                x, *stacked, lhs_indices=_row_ids(tuple(x.shape[:-2])),
+                x, *stacked, lhs_indices=row_ids(tuple(x.shape[:-2])),
                 rhs_indices=both if both is not None else mx.concatenate([ids, ids + self.gate_proj.weight.shape[0]], axis=-1),
                 transpose=True, group_size=self.gate_proj.group_size, bits=self.gate_proj.bits,
             )
@@ -663,9 +654,6 @@ class MoE(nn.Module):
     def stack_groups(self):
         s = self.shared_expert
         return self.switch_mlp.stack_groups() + [(self, "_shared_in", [s.gate_proj, s.up_proj, self.shared_expert_gate])]
-
-    def stack(self) -> None:
-        _stack(self.stack_groups())
 
 
 # Host-gathered n-gram rows for the current call: (weight, scales, biases), uint8, each
@@ -899,15 +887,15 @@ class Body(nn.Module):
         return mixed
 
 
-def _stack(groups) -> None:
+def stack_groups_in_place(groups) -> None:
     """Hold each group's parts in one buffer at module.attr, their parameters made views of it."""
     for module, attr, parts in groups:
         if same_quantization(parts):
             object.__setattr__(module, attr, stack_in_place(parts))
 
 
-def _layer_stack_groups(layer) -> list:
-    """Every stack of a decoder layer, in the one order stack and share_stacks both use."""
+def layer_stack_groups(layer) -> list:
+    """Every stack of a decoder layer, in one fixed order."""
     mixer = layer.linear_attn if layer.kind == "linear_attention" else layer.self_attn
     return layer.mlp.stack_groups() + mixer.stack_groups()
 
@@ -1034,27 +1022,9 @@ class Qwen4(Runtime, nn.Module):
         """Stack same-input projections after loading. Parameters become views of the stacked buffers."""
         if self.options.use_kernels and self.options.stack_projections:
             for layer in self.model.layers:
-                _stack(_layer_stack_groups(layer))
+                stack_groups_in_place(layer_stack_groups(layer))
                 # MLX would otherwise keep the replaced buffers in its cache.
                 mx.clear_cache()
-
-    def share_stacks(self, other: "Qwen4") -> None:
-        """Use another instance's stacked buffers when this one was loaded on its parameters
-        (stacking shared weights would copy them)."""
-        if not (self.options.use_kernels and self.options.stack_projections):
-            return
-        for mine, theirs in zip(self.model.layers, other.model.layers, strict=True):
-            for (dst, attr, parts), (src, _, their_parts) in zip(_layer_stack_groups(mine), _layer_stack_groups(theirs),
-                                                                 strict=True):
-                stacked = src.__dict__.get(attr)
-                if stacked is None and not same_quantization(their_parts):
-                    continue
-                if stacked is None:
-                    raise ValueError(f"the other instance is not stacked ({type(src).__name__}.{attr})")
-                for m, o in zip(parts, their_parts, strict=True):
-                    if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
-                        raise ValueError(f"not loaded on the other instance's parameters ({type(src).__name__}.{attr})")
-                object.__setattr__(dst, attr, stacked)
 
     def new_states(self, capacity: int) -> list[LayerState]:
         layers = []

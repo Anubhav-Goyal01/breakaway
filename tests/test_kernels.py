@@ -314,7 +314,7 @@ def test_stacked_projections_are_the_separate_ones():
     and the stacked products (Experts' gate and up in one gather, the shared
     expert's gate, up and gate row in one product) match the separate ones bit
     for bit, at Qwen4's shapes and every row count each is used for."""
-    from breakaway.nn import QExperts, QLinear, _row_ids, stack_in_place
+    from breakaway.nn import QExperts, QLinear, row_ids, stack_in_place
 
     mx.random.seed(5)
     E, d, w = 256, 2048, 512  # Qwen4's shapes: MLX's kernel choice depends on them
@@ -336,7 +336,7 @@ def test_stacked_projections_are_the_separate_ones():
         x = mx.random.normal((1, S, d)).astype(mx.bfloat16)
         idx = mx.random.randint(0, E, (1, S, 4)).astype(mx.uint32)
         xe = mx.expand_dims(x, (-2, -3))
-        both = mx.gather_qmm(xe, *gu, lhs_indices=_row_ids((1, S, 1)), rhs_indices=mx.concatenate([idx, idx + E], -1),
+        both = mx.gather_qmm(xe, *gu, lhs_indices=row_ids((1, S, 1)), rhs_indices=mx.concatenate([idx, idx + E], -1),
                              transpose=True, group_size=64, bits=4)
         assert mx.array_equal(both[..., :4, :, :], gate(xe, idx)).item()
         assert mx.array_equal(both[..., 4:, :, :], up(xe, idx)).item()
@@ -595,7 +595,7 @@ def _moe_block(bits):
     with random weights quantized at `bits`: (gate_up, down, shared, shared_gate)."""
     from types import SimpleNamespace
 
-    from breakaway.models.qwen4.model import MoE
+    from breakaway.models.qwen4.model import MoE, stack_groups_in_place
 
     c = SimpleNamespace(num_experts=256, num_experts_per_tok=8, hidden_size=2048, moe_intermediate_size=512,
                         shared_expert_intermediate_size=512, group_size=64, bits=4)
@@ -612,7 +612,7 @@ def _moe_block(bits):
         mx.eval(layer.weight, layer.scales, layer.biases)
         del w
     m.gate.weight = (mx.random.normal((256, 2048)) * 0.02).astype(mx.bfloat16)
-    m.stack()
+    stack_groups_in_place(m.stack_groups())
     mx.eval(m.parameters())
     return m
 
@@ -750,7 +750,7 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
     layer.A_log = mx.random.normal((32,)).astype(mx.bfloat16)
     layer.dt_bias = mx.random.normal((32,)).astype(mx.bfloat16)
     layer.norm.weight = (1 + 0.1 * mx.random.normal((128,))).astype(mx.bfloat16)
-    layer.stack()
+    qm.stack_groups_in_place(layer.stack_groups())
     x = mx.random.normal((1, S, 2048)).astype(mx.bfloat16)
     pasts = [(None, None), ((3 * mx.random.normal((1, 3, layer.conv_dim))).astype(mx.bfloat16),
                             0.3 * mx.random.normal((1, 32, 128, 128)))]

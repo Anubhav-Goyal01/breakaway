@@ -11,7 +11,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-_DTYPES = {
+DTYPES = {
     "U32": (np.uint32, mx.uint32),
     "I32": (np.int32, mx.int32),
     "U8": (np.uint8, mx.uint8),
@@ -37,9 +37,9 @@ def safetensors_index(path: Path) -> dict[str, dict]:
 
 
 def table_dtype(entry: dict) -> mx.Dtype:
-    if entry["dtype"] not in _DTYPES:
+    if entry["dtype"] not in DTYPES:
         raise ValueError(f"cannot map dtype {entry['dtype']}")
-    return _DTYPES[entry["dtype"]][1]
+    return DTYPES[entry["dtype"]][1]
 
 
 def map_tensor(entry: dict) -> mx.array:
@@ -75,7 +75,7 @@ def _drop_cached_pages(mm: np.memmap) -> None:
 
 def drop_cached(entry: dict) -> None:
     """Drop a tensor's file pages from the OS cache once its bytes are in memory (macOS only)."""
-    nbytes = int(np.prod(entry["shape"], dtype=np.int64)) * mx.zeros((), _DTYPES[entry["dtype"]][1]).itemsize
+    nbytes = int(np.prod(entry["shape"], dtype=np.int64)) * mx.zeros((), DTYPES[entry["dtype"]][1]).itemsize
     if nbytes:
         _drop_cached_pages(np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=(nbytes,)))
 
@@ -87,7 +87,7 @@ def read_ahead(entries: list[dict], enough_memory=lambda nbytes: True, block: in
         buf = bytearray(block)
         view = memoryview(buf)
         for e in entries:
-            nbytes = int(np.prod(e["shape"], dtype=np.int64)) * mx.zeros((), _DTYPES[e["dtype"]][1]).itemsize
+            nbytes = int(np.prod(e["shape"], dtype=np.int64)) * mx.zeros((), DTYPES[e["dtype"]][1]).itemsize
             if not enough_memory(nbytes):
                 continue
             try:

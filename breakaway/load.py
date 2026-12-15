@@ -7,7 +7,7 @@ from mlx.utils import tree_flatten
 
 from breakaway.models import package_for
 from breakaway.runtime import MEMORY_RESERVE, available_memory
-from breakaway.tables import _DTYPES, drop_cached, map_tensor, read_ahead, safetensors_index
+from breakaway.tables import DTYPES, drop_cached, map_tensor, read_ahead, safetensors_index
 
 
 def read_weights(path: Path, is_host_tensor=lambda name: False, side_files=()) -> dict[str, mx.array]:
@@ -83,15 +83,15 @@ def _load_strict(model, weights: dict[str, mx.array], mapped: set[str]) -> None:
     model.load_weights(list(weights.items()), strict=False)
 
 
-def read_in(model, path: Path | None = None, piece_bytes: int = 1 << 30, mapped=frozenset()) -> None:
-    """Read every weight now in ~piece_bytes pieces; one lazy read can trip Metal's command-buffer watchdog.
+def read_in(model, path: Path | None = None, mapped=frozenset()) -> None:
+    """Read every weight now in pieces of about 1 GB; one lazy read can trip Metal's command-buffer watchdog.
 
     With `path`, each piece's file pages are dropped after, except those of `mapped` host tables."""
     index = safetensors_index(path) if path is not None else {}
 
     def done(names):
         for name in names:
-            if name in index and name not in mapped and index[name]["dtype"] in _DTYPES:
+            if name in index and name not in mapped and index[name]["dtype"] in DTYPES:
                 drop_cached(index[name])
 
     piece, names, size = [], [], 0
@@ -99,7 +99,7 @@ def read_in(model, path: Path | None = None, piece_bytes: int = 1 << 30, mapped=
         piece.append(a)
         names.append(name)
         size += a.nbytes
-        if size >= piece_bytes:
+        if size >= 1 << 30:
             mx.eval(piece)
             done(names)
             piece, names, size = [], [], 0
