@@ -16,23 +16,22 @@ take_along_axis, mx.softmax):
 
 import mlx.core as mx
 
-_SOURCE = """
+# One simdgroup routes one token (route_pick, then route_softmax); kernels/
+# moe_fused.py runs the same functions inside its own kernel.
+HEADER = """
+// Top K of row's E scores in argsort order: the largest first, equal scores by
+// lower index. Lane i < K ends holding pick i (its score and expert).
+template <int E, int K>
+inline void route_pick(const device float* scores, uint lane, thread float& picked_v, thread uint& picked_e) {
     constexpr int SIMD_SIZE = 32;
     constexpr int PER_LANE = (E + SIMD_SIZE - 1) / SIMD_SIZE;
-    constexpr int N_READS = 4;  // as SOFTMAX_N_READS
-    uint row = threadgroup_position_in_grid.x;
-    uint lane = thread_index_in_simdgroup;
-
-    // This lane's scores: experts lane, lane + 32, ...
     float v[PER_LANE];
     for (int j = 0; j < PER_LANE; j++) {
         uint e = lane + j * SIMD_SIZE;
-        v[j] = e < E ? float(scores[size_t(row) * E + e]) : -INFINITY;
+        v[j] = e < E ? float(scores[e]) : -INFINITY;
     }
-
-    // Top K in argsort order: the largest left, equal scores by lower index.
-    float picked_v = -INFINITY;  // lane i < K keeps pick i
-    uint picked_e = 0;
+    picked_v = -INFINITY;
+    picked_e = 0;
     for (int i = 0; i < K; i++) {
         float best = -INFINITY;
         uint best_e = UINT_MAX;
@@ -55,9 +54,13 @@ _SOURCE = """
             picked_e = top_e;
         }
     }
+}
 
-    // softmax_single_row over the K picks: lane l holds picks N_READS*l.. (a
-    // shuffle brings them over), the rest of the simdgroup pads.
+// softmax_single_row over the K picks: lane l holds picks N_READS*l.. (a shuffle
+// brings them over), the rest of the simdgroup pads. Writes weights[0..K).
+template <int K, typename OutT>
+inline void route_softmax(float picked_v, uint lane, device OutT* weights) {
+    constexpr int N_READS = 4;  // as SOFTMAX_N_READS
     float ld[N_READS];
     for (int i = 0; i < N_READS; i++) {
         uint src = lane * N_READS + i;
@@ -81,9 +84,19 @@ _SOURCE = """
     for (int i = 0; i < N_READS; i++) {
         uint dst = lane * N_READS + i;
         if (dst < uint(K)) {
-            weights[size_t(row) * K + dst] = OutT(ld[i] * normalizer);
+            weights[dst] = OutT(ld[i] * normalizer);
         }
     }
+}
+"""
+
+_SOURCE = """
+    uint row = threadgroup_position_in_grid.x;
+    uint lane = thread_index_in_simdgroup;
+    float picked_v;
+    uint picked_e;
+    route_pick<E, K>(scores + size_t(row) * E, lane, picked_v, picked_e);
+    route_softmax<K, OutT>(picked_v, lane, weights + size_t(row) * K);
     if (lane < uint(K)) {
         experts[size_t(row) * K + lane] = picked_e;
     }
@@ -94,6 +107,7 @@ _kernel = mx.fast.metal_kernel(
     input_names=["scores"],
     output_names=["experts", "weights"],
     source=_SOURCE,
+    header=HEADER,
 )
 
 # Also the picks for two expert stacks held end to end (models' stacked gate and
@@ -109,6 +123,7 @@ _kernel_stacked = mx.fast.metal_kernel(
         stacked[size_t(row) * 2 * K + K + lane] = picked_e + E;
     }
 """,
+    header=HEADER,
 )
 
 

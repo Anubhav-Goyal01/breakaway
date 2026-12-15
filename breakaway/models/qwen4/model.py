@@ -24,7 +24,7 @@ import numpy as np
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
-from breakaway.kernels import router, streams
+from breakaway.kernels import moe_fused, router, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits, norm_gate
@@ -630,6 +630,14 @@ class MoE(nn.Module):
             logits = router.logits(x, self.gate.weight)
         else:
             logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
+        fused = self._fused() if self.use_kernels else None
+        rows = x.size // x.shape[-1]
+        if fused is not None and (rows == 1 or (one_row_at_a_time() and rows * self.top_k < Experts.SORT_FROM)) \
+                and moe_fused.fits(x, logits, self.top_k, *fused):
+            # Calls whose every product is a one-row product (decode steps, checking
+            # calls built a row at a time): routing, both experts and the tail in two
+            # launches (kernels.moe_fused), bit for bit the ops below.
+            return moe_fused.moe(x, logits, self.top_k, *fused)
         both = None
         if self.use_kernels and router.fits(logits, self.top_k):
             # The same, one launch (kernels.router); stacked experts also take
@@ -662,6 +670,20 @@ class MoE(nn.Module):
             return moe_tail(routed, weights, gate_src, shared, gate_at)
         routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
         return routed + mx.sigmoid(gate) * shared
+
+    def _fused(self):
+        """The four quantized matrices kernels.moe_fused reads, each ((w, scales, biases),
+        group_size, bits), once both stacks are built (stack); else None."""
+        gu, si = self.switch_mlp.__dict__.get("_gate_up"), self.__dict__.get("_shared_in")
+        if gu is None or si is None:
+            return None
+        m, s = self.switch_mlp, self.shared_expert
+        q = lambda l: (l.group_size, l.bits)  # noqa: E731
+        return (
+            (gu, *q(m.gate_proj)), (si, *q(s.gate_proj)),
+            ((m.down_proj.weight, m.down_proj.scales, m.down_proj.biases), *q(m.down_proj)),
+            ((s.down_proj.weight, s.down_proj.scales, s.down_proj.biases), *q(s.down_proj)),
+        )
 
     def stack(self) -> None:
         """Stack the projections that read the same input (Experts.stack; the shared

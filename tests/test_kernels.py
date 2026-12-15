@@ -5,6 +5,7 @@ the reference's own plain ops and the reference's own kernel on that part,
 measured before our kernel was written (tools/measure_part_limit.py).
 """
 
+import functools
 import json
 
 import mlx.core as mx
@@ -567,3 +568,82 @@ def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled):
             batched, per_row = mx.compile(batched), mx.compile(per_row)
         (tb, vb), (tp, vp) = batched(scores, n_complete, at), per_row(scores, n_complete, at)
         assert mx.array_equal(tb, tp).item() and mx.array_equal(vb, vp).item(), seed
+
+
+@functools.lru_cache(maxsize=4)
+def _moe_block(bits):
+    """Qwen4's MoE block at its shapes (256 experts, 8 picked, 2048 wide, 512 inner)
+    with random weights quantized at `bits`: (gate_up, down, shared, shared_gate)."""
+    from types import SimpleNamespace
+
+    from breakaway.models.qwen4.model import MoE
+
+    c = SimpleNamespace(num_experts=256, num_experts_per_tok=8, hidden_size=2048, moe_intermediate_size=512,
+                        shared_expert_intermediate_size=512, group_size=64, bits=4)
+    m = MoE(c)
+    mx.random.seed(80 + sum(bits))
+    b_gu, b_d, b_s = bits
+    s, e = m.shared_expert, m.switch_mlp
+    for layer, b in [(e.gate_proj, b_gu), (e.up_proj, b_gu), (e.down_proj, b_d),
+                     (s.gate_proj, b_s), (s.up_proj, b_s), (s.down_proj, b_s), (m.shared_expert_gate, b_s)]:
+        shape = layer.weight.shape[:-1] + (layer.weight.shape[-1] * 32 // layer.bits,)
+        w = (mx.random.normal(shape) * shape[-1] ** -0.5).astype(mx.bfloat16)
+        layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=64, bits=b)
+        layer.bits = b
+        mx.eval(layer.weight, layer.scales, layer.biases)
+        del w
+    m.gate.weight = (mx.random.normal((256, 2048)) * 0.02).astype(mx.bfloat16)
+    m.stack()
+    mx.eval(m.parameters())
+    return m
+
+
+@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8), (5, 5, 5)])
+@pytest.mark.parametrize("rows", [1, 2, 3, 7])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_fused_moe_is_the_separate_ops(bits, rows, compiled, monkeypatch):
+    """Routing, the picked experts, the shared expert and the tail in two kernels
+    (kernels.moe_fused), bit for bit as MoE.__call__'s separate ops: one-token calls,
+    and calls of several rows built a row at a time (checking calls). Bit widths as
+    the files use them: uniform 4-bit, and unsloth's (4-bit gate and up, 5-bit down,
+    8-bit shared expert)."""
+    from breakaway.kernels import moe_fused
+    from breakaway.runtime import rows_apart
+
+    m = _moe_block(bits)
+    mx.random.seed(90 + rows)
+    x = mx.random.normal((1, rows, 2048)).astype(mx.bfloat16)
+    taken = []
+    real_fits = moe_fused.fits
+
+    def counting(*a):
+        ok = real_fits(*a)
+        taken.append(ok)
+        return ok
+
+    def run(fn):
+        f = mx.compile(fn) if compiled else fn
+        with rows_apart(rows > 1):
+            out = f(x)
+        mx.eval(out)
+        return out
+
+    monkeypatch.setattr(moe_fused, "fits", counting)
+    fused = run(lambda x: m(x))
+    assert taken and all(taken)
+    monkeypatch.setattr(moe_fused, "fits", lambda *a: False)
+    separate = run(lambda x: m(x))
+    assert fused.dtype == separate.dtype and fused.shape == separate.shape
+    assert mx.array_equal(fused, separate).item(), (fused != separate).sum()
+
+
+def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
+    """Calls of several rows not built a row at a time keep the batched ops."""
+    from breakaway.kernels import moe_fused
+
+    m = _moe_block((4, 4, 4))
+    calls = []
+    monkeypatch.setattr(moe_fused, "moe", lambda *a: calls.append(1))
+    mx.eval(m(mx.random.normal((1, 2, 2048)).astype(mx.bfloat16)))
+    assert not calls
+

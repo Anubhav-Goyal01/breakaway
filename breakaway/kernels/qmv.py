@@ -1,0 +1,161 @@
+"""Quantized matrix-vector rows as MLX computes them, for kernels that fuse a product
+with what comes before or after it (kernels/moe_fused.py, kernels/hc_read.py).
+
+bx_rows is qmv_fast_impl's arithmetic for a few rows of one input vector (the lane
+split of the input, load_vector, qdot, simd_sum); bx_quad_rows is qmv_quad_impl's
+(inputs of 64 or 128: a quad of threads per row, quad_sum). Rows never share partial
+sums, so which rows a simdgroup or quad takes changes no bits.
+"""
+
+# load_vector and qdot from mlx/backend/metal/kernels/quantized.h (MLX v0.32.5, MIT,
+# Copyright Apple Inc.), for the bit widths used here (4, 5, 8), unchanged but for
+# the input vector's pointer type (device or threadgroup memory).
+HEADER = """
+template <int bits, int wsize = 8>
+inline constexpr short bx_pack_factor() {
+  return (bits == 3 || bits == 5) ? 8 : (bits == 6 ? 4 : wsize / bits);
+}
+
+template <int bits, int wsize = 8>
+inline constexpr short bx_bytes_per_pack() {
+  constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
+  return power_of_2_bits ? (wsize / 8) : (bits == 5 ? 5 : 3);
+}
+
+template <typename T, typename U, int values_per_thread, int bits, typename P>
+inline U bx_load_vector(P x, thread U* x_thread) {
+  U sum = 0;
+  if (bits == 4) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 16.0f;
+      x_thread[i + 2] = x[i + 2] / 256.0f;
+      x_thread[i + 3] = x[i + 3] / 4096.0f;
+    }
+  } else if (bits == 5) {
+    for (int i = 0; i < values_per_thread; i += 8) {
+      sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]) + U(x[i + 4]) +
+          U(x[i + 5]) + U(x[i + 6]) + U(x[i + 7]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 32.0f;
+      x_thread[i + 2] = x[i + 2] / 4.0f;
+      x_thread[i + 3] = x[i + 3] / 128.0f;
+      x_thread[i + 4] = x[i + 4] / 16.0f;
+      x_thread[i + 5] = x[i + 5] / 2.0f;
+      x_thread[i + 6] = x[i + 6] / 64.0f;
+      x_thread[i + 7] = x[i + 7] / 8.0f;
+    }
+  } else if (bits == 8) {
+    for (int i = 0; i < values_per_thread; i++) {
+      sum += x[i];
+      x_thread[i] = x[i];
+    }
+  }
+  return sum;
+}
+
+template <typename U, int values_per_thread, int bits>
+inline U bx_qdot(const device uint8_t* w, const thread U* x_thread, U scale, U bias, U sum) {
+  U accum = 0;
+  if (bits == 4) {
+    const device uint16_t* ws = (const device uint16_t*)w;
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (ws[i] & 0x000f) +
+           x_thread[4 * i + 1] * (ws[i] & 0x00f0) +
+           x_thread[4 * i + 2] * (ws[i] & 0x0f00) +
+           x_thread[4 * i + 3] * (ws[i] & 0xf000));
+    }
+  } else if (bits == 5) {
+    for (int i = 0; i < (values_per_thread / 8); i++) {
+      x_thread += 8 * i;
+      w += 5 * i;
+
+      accum += (w[0] & 0x1f) * x_thread[0];
+      accum += (w[0] & 0xe0) * x_thread[1];
+      accum += (w[1] & 0x3) * (x_thread[1] * 256.0f);
+      accum += (w[1] & 0x7c) * x_thread[2];
+      accum += (w[1] & 0x80) * x_thread[3];
+      accum += (w[2] & 0xf) * (x_thread[3] * 256.0f);
+      accum += (w[2] & 0xf0) * x_thread[4];
+      accum += (w[3] & 0x1) * (x_thread[4] * 256.0f);
+      accum += (w[3] & 0x3e) * x_thread[5];
+      accum += (w[3] & 0xc0) * x_thread[6];
+      accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
+      accum += (w[4] & 0xf8) * x_thread[7];
+    }
+  } else if (bits == 8) {
+    for (int i = 0; i < values_per_thread; i++) {
+      accum += x_thread[i] * w[i];
+    }
+  }
+  return scale * accum + sum * bias;
+}
+
+// NR rows of one quantized matrix against one input vector, each row as
+// qmv_fast_impl computes it (K a multiple of its block size), summed over the
+// simdgroup. rows[i]: the row's index in w (rows of in_w bytes).
+template <typename T, int group_size, int bits, int NR, typename P>
+inline void bx_rows(
+    const device uint8_t* w, const device T* scales, const device T* biases,
+    P x, int K, thread const int* rows, uint lane, thread float* out) {
+  constexpr int packs_per_thread = bits <= 2 ? 1 : 2;
+  constexpr int pack_factor = bx_pack_factor<bits, 32>();
+  constexpr int bytes_per_pack = bx_bytes_per_pack<bits, 32>();
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * 32;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+  typedef float U;
+  thread U x_thread[values_per_thread];
+  thread U result[NR] = {0};
+  const int in_w = K * bytes_per_pack / pack_factor;
+  const int in_g = K / group_size;
+  const device uint8_t* ws = w + lane * packs_per_thread * bytes_per_pack;
+  const device T* sc = scales + lane / scale_step_per_thread;
+  const device T* bi = biases + lane / scale_step_per_thread;
+  x += lane * values_per_thread;
+  for (int k = 0; k < K; k += block_size) {
+    U sum = bx_load_vector<T, U, values_per_thread, bits, P>(x, x_thread);
+    for (int r = 0; r < NR; r++) {
+      const device uint8_t* wl = ws + size_t(rows[r]) * in_w;
+      U s = sc[size_t(rows[r]) * in_g];
+      U b = bi[size_t(rows[r]) * in_g];
+      result[r] += bx_qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
+    }
+    ws += block_size * bytes_per_pack / pack_factor;
+    sc += block_size / group_size;
+    bi += block_size / group_size;
+    x += block_size;
+  }
+  for (int r = 0; r < NR; r++) {
+    out[r] = simd_sum(result[r]);
+  }
+}
+
+template <typename T>
+inline T bx_silu_mul(T g, T u) {
+  auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+  T sg = T((g < 0) ? y : 1 - y);
+  T gs = T(float(g) * float(sg));
+  return T(float(gs) * float(u));
+}
+
+// qmv_quad_impl's arithmetic (inputs of K = 64 or 128, power-of-two bits): one row per
+// quad, each thread values_per_thread = K / 4 inputs (x_thread and sum from
+// bx_load_vector), quad_sum. w, scales, biases point at the row.
+template <typename T, int group_size, int bits, int K>
+inline float bx_quad_row(
+    const device uint8_t* w, const device T* scales, const device T* biases,
+    thread const float* x_thread, float sum, uint quad_lid) {
+  constexpr int values_per_thread = K / 4;
+  constexpr int pack_factor = 32 / bits;
+  constexpr int packs_per_thread = values_per_thread / pack_factor;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+  const device uint8_t* wl = w + quad_lid * packs_per_thread * 4;
+  float s = scales[quad_lid / scale_step_per_thread];
+  float b = biases[quad_lid / scale_step_per_thread];
+  float r = bx_qdot<float, values_per_thread, bits>(wl, x_thread, s, b, sum);
+  return quad_sum(r);
+}
+"""
