@@ -51,8 +51,28 @@ _IN_SOURCE = _ROWS + """
     if (job >= uint(R * PER_ROW)) {
         return;
     }
-    uint r = job / PER_ROW;
-    int j = int(job % PER_ROW);
+    // Block-major order: the jobs of one block b (every row's every pick, then the
+    // shared expert's) run next to each other, so an expert block two rows both
+    // picked is read by both at about the same time and the second read comes
+    // from cache (the grouping oMLX's verify gather gets by sorting the pairs).
+    // One row keeps routing order (pick-major: an expert's blocks back to back).
+    uint r;
+    int j;
+    if (R == 1) {
+        r = 0;
+        j = int(job);
+    } else if (job < uint(R * K * RB)) {
+        int b = int(job) / (K * R), rem = int(job) % (K * R);
+        r = uint(rem % R);
+        j = (rem / R) * RB + b;
+    } else if (job < uint(R * (K * RB + SB))) {
+        int q = int(job) - R * K * RB;
+        r = uint(q % R);
+        j = K * RB + q / R;
+    } else {
+        r = job - uint(R * (K * RB + SB));
+        j = K * RB + SB;
+    }
     const device T* xr = x + size_t(r) * D;
     if (j < K * RB) {
         int pick = j / RB, b = j % RB;
@@ -113,8 +133,8 @@ _OUT_SOURCE = """
     if (job >= uint(R * OB)) {
         return;
     }
-    uint r = job / OB;
-    int d0 = 4 * int(job % OB);
+    uint r = job % uint(R);  // every row's block d0 together (see moe_in)
+    int d0 = 4 * int(job / uint(R));
     T routed[K][4];
     for (int pick = 0; pick < K; pick++) {
         int e = int(idx[size_t(r) * K + pick]);
