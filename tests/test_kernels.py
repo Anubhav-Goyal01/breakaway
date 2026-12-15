@@ -459,7 +459,7 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
             assert mx.array_equal(a, b).item()
 
 
-@pytest.mark.parametrize("n_sel", [512, 2048])
+@pytest.mark.parametrize("n_sel", [512, 2048, 2052])
 @pytest.mark.parametrize("S", [2, 3, 5])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled):
@@ -472,7 +472,7 @@ def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled):
     from breakaway.models.qwen4.model import Attention
 
     mx.random.seed(n_sel + S)
-    H, n_kv, D, T = 16, 2, 256, 4096
+    H, n_kv, D, T = 16, 2, 256, 4096  # 2,052: the served selection, (budget / r + 1) * r
     att = types.SimpleNamespace(n_kv=n_kv, scale=D**-0.5)
     q = mx.random.normal((1, H, S, D)).astype(mx.bfloat16)
     keys = mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16)
@@ -533,7 +533,7 @@ def test_deltanet_norm_gate_is_the_separate_ops(S, compiled, stacked):
     assert mx.array_equal(a, b).item()
 
 
-@pytest.mark.parametrize("nb", [600, 2048, 8192, 9000])
+@pytest.mark.parametrize("nb", [600, 2048, 8192, 9000, 13001, 16384, 24576])
 @pytest.mark.parametrize("S", [2, 3, 5])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled):
