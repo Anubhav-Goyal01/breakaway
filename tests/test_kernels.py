@@ -463,7 +463,8 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
 @pytest.mark.parametrize("n_sel", [512, 2048, 2052])
 @pytest.mark.parametrize("S", [2, 3, 5])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled):
+@pytest.mark.parametrize("kernels", [False, True])
+def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels):
     """Attention._attend_selected_rows (S queries as batch entries, one gather and
     one attention) equals one _attend_selected call per query, concatenated, bit
     for bit: below and above MLX's 1,024-key switch to its two-pass kernel, in and
@@ -474,7 +475,7 @@ def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled):
 
     mx.random.seed(n_sel + S)
     H, n_kv, D, T = 16, 2, 256, 4096  # 2,052: the served selection, (budget / r + 1) * r
-    att = types.SimpleNamespace(n_kv=n_kv, scale=D**-0.5)
+    att = types.SimpleNamespace(n_kv=n_kv, scale=D**-0.5, use_kernels=kernels)
     q = mx.random.normal((1, H, S, D)).astype(mx.bfloat16)
     keys = mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16)
     values = mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16)
@@ -537,7 +538,8 @@ def test_deltanet_norm_gate_is_the_separate_ops(S, compiled, stacked):
 @pytest.mark.parametrize("nb", [600, 2048, 8192, 9000, 13001, 16384, 24576])
 @pytest.mark.parametrize("S", [2, 3, 5])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled):
+@pytest.mark.parametrize("kernels", [False, True])
+def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled, kernels):
     """Indexer._select over S rows at once equals one call per row, concatenated,
     bit for bit: positions and validity, with many tied scores (relu zeros,
     bf16-rounded values), masked blocks, across MLX's one- and multi-block sorts,
@@ -546,7 +548,7 @@ def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled):
 
     from breakaway.models.qwen4.model import Indexer
 
-    ix = types.SimpleNamespace(r=4, budget=2048)
+    ix = types.SimpleNamespace(r=4, budget=2048, use_kernels=kernels)
     for seed in range(3):
         mx.random.seed(seed + nb + S)
         raw = mx.maximum(mx.random.normal((1, S, nb)), 0).astype(mx.bfloat16).astype(mx.float32)
