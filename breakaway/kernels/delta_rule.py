@@ -244,7 +244,7 @@ def _packed_fits(q, v, decay, state_dtype) -> bool:
             and decay.dtype == mx.float32 and state_dtype == mx.float32)
 
 
-def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, packed: bool = True, lanes: int | None = None):
+def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, lanes: int | None = None):
     """models.qwen4.model.delta_rule's contract: q, k (B, T, Hk, Dk); v (B, T, Hv, Dv); decay,
     beta (B, T, Hv); state (B, Hv, Dv, Dk) or None. Returns y in q's dtype and the new state as
     state_dtype (the math is float32). lanes overrides PACKED_LANES (bench/delta_lanes.py)."""
@@ -255,7 +255,7 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, packe
         state = mx.zeros((B, Hv, Dv, Dk), dtype=state_dtype)
     if lanes is not None and not lanes_fit(lanes, Dk, Dv):
         raise ValueError(f"{lanes} lanes per row do not fit Dk={Dk}, Dv={Dv}")
-    if packed and (lanes is not None or _packed_fits(q, v, decay, state_dtype)):
+    if lanes is not None or _packed_fits(q, v, decay, state_dtype):
         lanes = lanes or packed_lanes(Dk, Dv)
         return tuple(_packed_kernel(
             inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
