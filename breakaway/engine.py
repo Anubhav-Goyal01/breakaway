@@ -21,8 +21,16 @@ class LanguageModel(Protocol):
     def make_cache(self, max_len: int | None = None) -> Cache:
         """A cache for up to max_len tokens; growing it raises MemoryError when memory runs short."""
 
-    def forward(self, tokens: mx.array, cache: Cache) -> mx.array:
-        """Run tokens (1, S) at cache.position and advance it; evaluating the (1, S, vocab) logits updates it."""
+    def forward(
+        self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
+        last_logits: bool = False,
+    ) -> mx.array:
+        """Run tokens (1, S) at cache.position and advance it; evaluating the (1, S, vocab) logits updates it.
+
+        keep_steps: record per-token state so keep() can later cut the call back to its first tokens.
+        with_hidden: return (logits, hidden states). inputs: extra per-token arrays the model reads
+        (a draft head gets the main model's hidden states). last_logits: only the last position is read.
+        """
 
     def snapshot(self, cache: Cache) -> Any:
         """The cache's current state, unaffected by later forward calls."""
