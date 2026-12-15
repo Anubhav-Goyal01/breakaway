@@ -1,9 +1,7 @@
 """The reference engine (mlx-lm, pinned in pyproject.toml) and shared scoring.
 
-The reference has two fast GPU kernels: one for Gated DeltaNet and one for
-sparse attention during prefill. With them switched off it runs plain MLX ops,
-which is the math our engine also uses today.
-"""
+The reference has two fast GPU kernels, one for Gated DeltaNet and one for sparse attention
+during prefill. Switched off, it runs plain MLX ops, the same math as our plain path."""
 
 import json
 import tempfile
@@ -38,14 +36,8 @@ def floor_dir(model_dir) -> Path:
 
 
 def load_pair(model_dir):
-    """The reference and our model, sharing one copy of the weights in memory.
-
-    Ours loads first (breakaway.load reads in pieces and drops each piece's file
-    pages); the reference is then built lazily on our arrays. Tables are in memory
-    here (map_host=False): the reference gathers table rows on the GPU, which makes a
-    mapped table wholly resident, so a mapped pair is larger, not smaller. The mapped default is checked against this pair bit for bit
-    (tests/test_load.py).
-    """
+    """The reference and our model, sharing one copy of the weights in memory. Tables stay in
+    memory here (map_host=False). test_load checks the mapped default against this pair."""
     from mlx_lm import load as load_reference
 
     from breakaway.load import load
@@ -63,10 +55,8 @@ def load_pair(model_dir):
 
 
 def _evaluated_every(n: int):
-    """The reference's plain delta-rule loop (mlx_lm.layers.recurrent.gated_delta_ops),
-    same ops in the same order, evaluated every n tokens. Left as one lazy graph, a
-    long prompt holds every step's state at once.
-    Evaluation points do not change any value; the twin test checks it bit for bit."""
+    """The reference's plain delta-rule loop, same ops in the same order, evaluated every n
+    tokens so a long prompt does not hold every step's state at once. No value changes."""
     from mlx_lm.layers import recurrent
 
     def gated_delta_ops(q, k, v, g, beta, state=None, mask=None):
@@ -112,9 +102,8 @@ def reference_step(ref):
 
 
 def our_step(ours, max_len: int = 4096, chunk: int = 0, keep_steps: bool = False):
-    """Our engine through its public interface (breakaway.engine.LanguageModel).
-    chunk > 0: multi-token calls go through forward in chunks of that many tokens,
-    each evaluated before the next (as breakaway.engine.prefill does)."""
+    """Our engine through breakaway.engine.LanguageModel. With chunk > 0, multi-token calls go
+    through forward in chunks of that size, each evaluated first, as engine.prefill does."""
     ours.clear_compiled()  # trace again: callers may have swapped code in (calibration variants)
     cache = ours.make_cache(max_len)
 
@@ -146,13 +135,8 @@ def _log_softmax(logits: mx.array) -> mx.array:
 
 
 def teacher_forced_logprobs(step, ids: mx.array, prefill: int, per_call: int = 1) -> np.ndarray:
-    """Next-token log-probabilities at every position of `ids` (1, T), float32.
-
-    The first `prefill` tokens go in one call (the prompt path), the rest one
-    token per call (the decode path; per_call > 1: that many per call, as when
-    checking guesses). Returns (T, vocab) as a numpy array on disk
-    (see _disk_rows); each row is computed exactly as on a whole array.
-    """
+    """Next-token log-probabilities (T, vocab) at every position of `ids`, as a numpy array on
+    disk. The first `prefill` tokens go in one call, the rest `per_call` tokens per call."""
     logits = step(ids[:, :prefill])[0]
     mx.eval(logits)
     out = _disk_rows(ids.shape[1], logits.shape[-1])
@@ -173,13 +157,8 @@ LONG_STEPS = 300  # one-token steps per window
 def teacher_forced_windows(
     feed, step, ids: mx.array, windows=LONG_WINDOWS, n: int = LONG_STEPS, per_call: int = 1
 ) -> list:
-    """Teacher-forced log-probabilities in windows of one long sequence.
-
-    For each start P: the prompt path brings the sequence to P (`feed(ids)`: any
-    number of tokens, returns the last logits), then `n` one-token calls
-    (`step(ids)`) consume tokens P..P+n-1. Returns, per window, (n + 1, vocab)
-    log-probabilities for positions P-1..P+n-1, paired with ids[P-1 : P+n].
-    """
+    """Teacher-forced log-probabilities in windows of one long sequence. For each start P, `feed`
+    brings it to P, then `n` one-token `step` calls score positions P-1 to P+n-1."""
     out, pos = [], 0
     for P in windows:
         lp = [feed(ids[:, pos:P])[0, -1:].astype(mx.float32)]
@@ -217,17 +196,14 @@ def quality_windows(base: list, other: list) -> dict:
 
 
 def quality(base: mx.array, other: mx.array, ids: mx.array) -> dict:
-    """Compare `other` to `base` (both from teacher_forced_logprobs on `ids`).
-
-    Position t predicts token t + 1, so the last position is not scored.
-    """
+    """Compare `other` to `base`, both from teacher_forced_logprobs on `ids`. The last position
+    predicts a token outside `ids`, so it is not scored."""
     return _quality(base[:-1], other[:-1], ids[0, 1:, None])
 
 
 def _quality(a, b, target: mx.array) -> dict:
-    """a, b: (N, vocab) log-probabilities (mx arrays or numpy arrays on disk). Per-
-    position values are computed ROWS positions at a time, then reduced exactly as
-    on whole arrays."""
+    """a, b: (N, vocab) log-probabilities, as mx arrays or numpy arrays on disk. Computed ROWS
+    positions at a time, then reduced exactly as on whole arrays."""
     nll_a, nll_b, kl, same = [], [], [], []
     for s in range(0, a.shape[0], ROWS):
         x, y, t = mx.array(a[s : s + ROWS]), mx.array(b[s : s + ROWS]), target[s : s + ROWS]
@@ -314,10 +290,8 @@ _FROZEN_CACHE: dict = {}
 
 
 def frozen_reference(model_dir):
-    """{"main": (T, V) memmap, "short": memmap, "long": [(lp, ids-slice), ...]} when this
-    checkpoint has all three frozen and present, else None (the tests then compute the
-    reference live on the pair). A record that does not match these weights, or an
-    array whose bytes do not match its recorded sha256, fails: never a silent skip."""
+    """This checkpoint's frozen reference log-probabilities, or None if any is missing (the tests
+    then compute them live). A record or array that does not match these weights fails."""
     key = str(Path(model_dir).resolve())
     if key in _FROZEN_CACHE:
         return _FROZEN_CACHE[key]

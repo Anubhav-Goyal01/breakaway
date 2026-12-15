@@ -1,7 +1,7 @@
-"""Host gather (Qwen4Options.host_gather): the n-gram rows the host computes in numpy are
-the rows the graph computes (NGramEmbedding.rows), bit for bit, with end-of-sequence
-blocking in the new tokens and in the history. CPU only; the model check is in
-test_host_gathered_rows_give_the_same_logits (needs BREAKAWAY_QWEN4)."""
+"""Host gather (Qwen4Options.host_gather): the n-gram rows the host computes in numpy equal the
+rows the graph computes (NGramEmbedding.rows), bit for bit, with end-of-sequence blocking in
+the new tokens and the history. CPU only, except test_host_gathered_rows_give_the_same_logits,
+which needs BREAKAWAY_QWEN4."""
 
 import types
 
@@ -50,9 +50,8 @@ def test_host_rows_are_the_graph_rows(S):
 
 
 def test_host_gathered_rows_give_the_same_logits(pair, qwen4_with, qwen4_path):
-    """A model whose n-gram tables were handed to the host (detach_host_tables) gives
-    the in-memory pair's logits bit for bit: a prompt in chunks (prompt path), then
-    one-token calls (the compiled step) fed greedily."""
+    """A model whose n-gram tables were handed to the host gives the in-memory pair's logits bit
+    for bit, on a chunked prompt and then on greedy one-token calls."""
 
     _, ours, _ = pair
     host = qwen4_with(host_gather=True, stack_projections=True)
@@ -80,11 +79,8 @@ def _host_model(qwen4_with, qwen4_path):
 
 @pytest.mark.parametrize("sampled", [False, True])
 def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_path, sampled, mtp_path):
-    """Speculative decoding on a host-gather model defers each round's gather until the
-    round is dispatched (Qwen4.deferring, speculative._speculate): the rows are written
-    into placeholders after the graph is built. Same tokens, rounds and acceptances as
-    on the in-memory pair (whose logits the host model matches bit for bit), greedy and
-    sampled, with rejected rounds among them; and the same with deferring switched off."""
+    """Speculative decoding on a host-gather model defers each round's gather. Tokens, rounds and
+    acceptances match the in-memory pair, greedy and sampled, deferring on or off."""
 
     from breakaway import speculative as sp
     from breakaway.models.qwen4.mtp import load_mtp

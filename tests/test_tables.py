@@ -96,9 +96,8 @@ def _process_memory() -> int:
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="MLX wraps memory without a copy only on Metal")
 def test_wrapping_never_copies(tmp_path):
-    """A table at a misaligned offset (most are, in real checkpoints) is wrapped in
-    place: process memory does not grow by its size. (On Linux, MLX's CPU build
-    copies any wrapped array: measured in CI, 64 MB for 64 MB.)"""
+    """A table at a misaligned offset, as most are in real checkpoints, is wrapped in place.
+    Process memory must not grow by its size, or each table would cost a second copy."""
     rows, cols = 4096, 4096  # 64 MB of uint32
     data = np.random.default_rng(1).integers(0, 2**32, (rows, cols), dtype=np.uint32)
     _write_safetensors(tmp_path / "model.safetensors", {"odd": ("U8", np.zeros(3, np.uint8)), "t": ("U32", data)})

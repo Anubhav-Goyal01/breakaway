@@ -1,8 +1,7 @@
 """The correctness bar: our engine against the reference with its kernels on, teacher-forced on a
-frozen ~2,500-token text. The floor (data/noise_floor.json) is the reference with kernels off against
-itself with kernels on. The floor is measured from the reference alone; the bar is a fixed multiple
-of it, set between correct variants and planted bugs (tools/calibrate_bar.py).
-"""
+frozen text of about 2,500 tokens. The noise floor (data/noise_floor.json) is the reference with
+kernels off against itself with kernels on. The bar is a fixed multiple of that floor, set between
+correct variants and planted bugs (tools/calibrate_bar.py)."""
 
 import hashlib
 import json
@@ -34,7 +33,7 @@ def _ours(request, frozen):
 
 
 def _live(request, compute):
-    """The reference's log-probabilities computed now, on the pair, kernels on."""
+    """The reference's log-probabilities computed live, on the pair, kernels on."""
     ref = request.getfixturevalue("pair")[0]
     set_reference_kernels(ref, True)
     return compute(ref)
@@ -90,10 +89,8 @@ def test_within_noise_floor(request, chunk, qwen4_path):
 
 @KNOWN_MISS
 def test_short_context_within_noise_floor(request, qwen4_path):
-    """Positions 100-399, below the indexer budget, where our compiled decode step
-    rounds differently from the plain path (masked attention over a fixed number of
-    rows instead of exactly the past tokens). Floor and bar frozen in
-    data/noise_floor_short.json (tools/measure_short_floor.py)."""
+    """Positions 100 to 399, below the indexer budget, where the compiled decode step rounds
+    differently from the plain path, must stay within data/noise_floor_short.json's bar."""
     frozen = frozen_reference(qwen4_path)
     ours = _ours(request, frozen)
     floor = json.loads((floor_dir(qwen4_path) / "noise_floor_short.json").read_text())
@@ -124,14 +121,8 @@ def test_short_context_within_noise_floor(request, qwen4_path):
 
 
 def test_long_context_within_noise_floor(request, qwen4_path):
-    """Windows of 300 one-token steps at 8K, 16K, 32K and 64K of a code-heavy text,
-    where the indexer's sparse selection and the cache's growth do the real work.
-    The prompt pass goes through breakaway.engine.prefill (its default chunks, 2,048,
-    as the reference is fed), the cache
-    starts at one band and grows. Floor and bar frozen in data/noise_floor_long.json
-    (tools/measure_long_floor.py): top-1 and KL pooled over the windows, perplexity
-    per window (pooled, a window that rises cancels one that falls). Passing it is
-    what lets Qwen4 set default_context to the longest window's length."""
+    """Windows of 300 one-token steps at 8K to 64K of a code-heavy text, where sparse selection
+    and cache growth do the real work. Passing lets Qwen4 default to the longest window's length."""
     from breakaway.engine import prefill
 
     frozen = frozen_reference(qwen4_path)
@@ -181,10 +172,8 @@ def test_long_context_within_noise_floor(request, qwen4_path):
 
 @KNOWN_MISS
 def test_checking_guesses_within_noise_floor(request, qwen4_path):
-    """Decoding as speculative decoding does without exact_short_calls: after the
-    prompt, two tokens per call, keeping per-token state (the guess-checking call).
-    Its rounding differs from one-token calls; it must still pass the same frozen
-    bars: the main one and the long-context one."""
+    """Two tokens per call keeping per-token state, as speculative decoding checks guesses
+    without exact_short_calls. It must still pass the main and long bars."""
     from breakaway.engine import prefill
 
     frozen = frozen_reference(qwen4_path)

@@ -48,11 +48,8 @@ def test_model_type_picks_the_package(qwen4_path):
 
 
 def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
-    """The default load maps host tables from the file (breakaway.tables); the test
-    pair keeps them in memory, and nothing else differs between the two. So: every
-    table, mapped, gives the same rows as in memory, through the model's own CPU
-    gather (first, last and 4,096 spread rows), bit for bit. One shard at a time, so no
-    whole second instance sits beside the pair."""
+    """Host tables mapped from the file give the rows held in memory, bit for bit, via the
+    model's CPU gather. That mapping is the default load's only difference from the test pair."""
     import gc
 
     import mlx.core as mx
@@ -79,10 +76,8 @@ def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
 
 @_EVICTS
 def test_reading_in_keeps_the_mapped_tables_cached(tmp_path):
-    """read_in drops each copied weight's file pages (a second copy nobody reads),
-    but not a mapped table's: those pages are what the table's rows are read from.
-    Dropping them started every load with the tables cold (prompt passes read rows
-    from disk, about half speed). Tensors of a few MB; residency by mincore."""
+    """read_in drops each copied weight's file pages but keeps a mapped table's, since the
+    table's rows are read from them. Dropping them would start every load with the tables cold."""
     import ctypes
     import mmap
 
@@ -118,8 +113,8 @@ def test_reading_in_keeps_the_mapped_tables_cached(tmp_path):
 
 @_EVICTS
 def test_read_ahead_brings_evicted_tables_back(tmp_path):
-    """After a reboot or an eviction a mapped table is cold; read_ahead reads it
-    into the OS cache on a background thread, and skips what memory can't take."""
+    """After a reboot or an eviction a mapped table is cold. read_ahead reads it into the OS
+    cache on a background thread, and skips what memory can't take."""
     import ctypes
     import mmap
 

@@ -91,9 +91,8 @@ def mtp_head(exact, mtp_path):
 @pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
 def test_speculative_greedy_equals_greedy(exact, mtp_head, text, depth):
-    """With exact short calls, speculative decoding emits plain greedy's tokens,
-    whatever the head guesses: accepted rounds and rejected ones (keep), one guess
-    a round or several chained (the head guessing from its own hidden state)."""
+    """With exact short calls, speculative decoding emits plain greedy's tokens whatever the head
+    guesses, over accepted and rejected rounds, one guess a round or several chained."""
     from breakaway.speculative import greedy, speculative_greedy
 
     prompt = mx.array(json.loads((DATA / text).read_text())[:2116])[None]
@@ -104,11 +103,8 @@ def test_speculative_greedy_equals_greedy(exact, mtp_head, text, depth):
 
 
 def test_the_head_drafts_with_a_4bit_lm_head_only_when_the_main_one_has_more_bits(exact, mtp_head):
-    """load_mtp(draft_lm_head_bits=4): on a file whose lm_head has more bits, the head
-    scores guesses with a 4-bit copy of the same matrix (the main one dequantized and
-    quantized again, group 64), kept out of its parameters; the main model's lm_head
-    is untouched.
-    On a 4-bit file the head uses the main lm_head itself."""
+    """load_mtp(draft_lm_head_bits=4) scores guesses with a 4-bit copy of a wider lm_head and
+    leaves the main one untouched. On a 4-bit file it uses the main lm_head."""
     from mlx.utils import tree_flatten
 
     lm = exact.lm_head
@@ -135,10 +131,8 @@ def batched_head(pair, mtp_path):
 @pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
 def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, text, qwen4_path, depth):
-    """Without exact_short_calls, checking calls round differently from one-token
-    calls. Speculative greedy may then leave plain greedy, but only where plain
-    greedy's top two logits were within the frozen margin
-    (data/guess_check_margin.json)."""
+    """Without exact_short_calls, speculative greedy may leave plain greedy only where greedy's
+    top two logits were within the frozen margin (data/guess_check_margin.json)."""
     from breakaway.speculative import greedy, speculative_greedy
 
     ours = pair[1]
@@ -162,13 +156,8 @@ def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, 
 
 
 def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path):
-    """Without exact_short_calls, a two-token checking call (keep_steps, as
-    speculative decoding runs it) rounds differently from one-token calls. Teacher-
-    forced on the frozen positions (data/guess_check_margin.json: 1,000 from 2,116,
-    1,000 from 9,000, 600 from 33,000 of the long text), wherever the checking call's
-    top token differs from the one-token call's, the one-token call's top-1 minus
-    top-2 logit must be within the allowed margin (2x the largest such margin of the
-    reference against itself, kernels on vs off)."""
+    """Without exact_short_calls, wherever a two-token checking call's top token differs from the
+    one-token call's, the one-token top-1 minus top-2 logit must be within the frozen margin."""
     spec = json.loads((floor_dir(qwen4_path) / "guess_check_margin.json").read_text())
     ids = eval_ids("long_eval_ids.json")
     flipped = []
@@ -193,9 +182,8 @@ def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path):
 
 
 def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed):
-    """speculative_sample as a straight loop: each round built after the last one's
-    result is read (no pipelining, no rollback). The reference for the pipelined
-    loop: same keys per round, so the same tokens."""
+    """speculative_sample as a straight loop, each round built after the last one's result is
+    read. The reference for the pipelined loop: same keys per round, so the same tokens."""
     from breakaway.speculative import accept_or_resample_candidates, candidates, draw_candidate
 
     cache, head_cache = model.make_cache(8192), head.make_cache(8192)
@@ -249,10 +237,8 @@ def test_pipelined_speculative_sample_draws_the_same_tokens(pair, batched_head, 
 @pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("k", [1, 2, 3, 5, 8, 13])
 def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mtp_head, k, depth):
-    """Closed after k tokens, mid-round or not, speculative_greedy_stream leaves the
-    cache holding the prompt and the first k - 1 tokens: queued rounds are rolled
-    back. Greedy decoding from there continues plain greedy's tokens, and speculating
-    from there (the head fed as the stream left it: stats.pending) does too."""
+    """Closed after k tokens, speculative_greedy_stream rolls back queued rounds to the prompt
+    and first k - 1 tokens. Greedy and speculative decoding from there continue plain greedy."""
     from breakaway.speculative import Stats, greedy, greedy_stream, speculative_greedy_stream
 
     prompt = mx.array(eval_ids()[:2116])[None]
@@ -284,11 +270,8 @@ def _greedy_after(model, ids, n):
 
 
 def test_server_path_keeps_the_head_aligned(exact, mtp_head):
-    """The server feeds a prompt in pieces (all but the last token, then the last;
-    after a prefix hit, the rest) and restores snapshots taken before earlier
-    replies were decoded. It gives the tokens, rounds and acceptances of the stream
-    functions fed the same pieces directly, so the head's pending row survives the
-    pieces and the restores (a misaligned row would only lower acceptance)."""
+    """The server's prompt pieces and snapshot restores give the stream functions' tokens, rounds
+    and acceptances, so the head's pending row stays aligned."""
     from breakaway.prefix_cache import PrefixCache
     from breakaway.speculative import Stats, feed, speculative_greedy_stream
 
@@ -314,8 +297,8 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head):
 
 @pytest.mark.parametrize("position", [0, 2116])
 def test_short_calls_are_row_by_row(exact, ids, position):
-    """With exact_short_calls, a call of 2 to 4 tokens gives each row's logits bit
-    for bit as one-token calls do (a guess check is 2 tokens; a depth-2 check 3)."""
+    """With exact_short_calls, a call of 2 to 4 tokens gives each row's logits bit for bit as
+    one-token calls do. A guess check is 2 tokens and a depth-2 check is 3."""
     cache = exact.make_cache(4096)
     if position:
         mx.eval(prefill(exact, mx.array(ids[:position])[None], cache))
@@ -331,10 +314,8 @@ def test_short_calls_are_row_by_row(exact, ids, position):
 
 @pytest.mark.parametrize("depth", [2, 3])
 def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, batched_head, depth):
-    """Chained guesses, sampled: each round's keys come from the seed in round order,
-    so a stream that stops at 48 tokens (its last rounds built one at a time) draws
-    the first 48 of one that goes on to 80 (rounds built ahead and rolled back), and
-    closing mid-round leaves the cache at the tokens yielded."""
+    """Chained sampled guesses take keys from the seed in round order, so an early stop draws a
+    prefix of a longer stream. Closing mid-round leaves the cache at the tokens yielded."""
     from breakaway.speculative import Sampling, Stats, speculative_sample, speculative_sample_stream
 
     ours = pair[1]
@@ -375,7 +356,7 @@ def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, 
 
 
 def test_the_server_at_depth_2_emits_plain_greedys_tokens(exact, mtp_head):
-    """PrefixCache(depth=2): two chained guesses a round; the reply is plain greedy's."""
+    """PrefixCache(depth=2), two chained guesses a round, replies with plain greedy's tokens."""
     from breakaway.prefix_cache import PrefixCache
 
     engine = PrefixCache(exact, mtp_head, max_len=4096, depth=2)

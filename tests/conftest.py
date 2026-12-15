@@ -69,9 +69,8 @@ def pair(qwen4_path):
 
 @pytest.fixture(scope="session")
 def ours_alone(qwen4_path):
-    """Our model alone, loaded as served (tables on the host): for the quality tests
-    when the checkpoint's reference is frozen (tests/reference.frozen_reference), so
-    the reference is never in memory. Warmed in small steps as load_pair does."""
+    """Our model alone, loaded as served with tables on the host, for quality tests whose
+    reference is frozen. The reference is then never in memory."""
     import json
 
     import mlx.core as mx
@@ -94,10 +93,8 @@ def qwen4(pair):
 
 
 def layer_stacks(layer) -> list:
-    """(module, attr) of each stack a served decoder layer can hold, listed here
-    independently of the model's own list, so a stack the model forgets to share
-    still shows: experts' gate+up, the shared expert's in, the mixer's in
-    (attention's q, k, v and indexer projection, or DeltaNet's qkv, z, b, a)."""
+    """(module, attr) of each stack a served decoder layer can hold. Listed apart from the
+    model's own list, so a stack the model forgets to share still shows."""
     mixer = layer.linear_attn if layer.kind == "linear_attention" else layer.self_attn
     return [(layer.mlp.switch_mlp, "_gate_up"), (layer.mlp, "_shared_in"), (mixer, "_in")]
 
@@ -116,10 +113,8 @@ def assert_same_stacks(model, served) -> None:
 
 @pytest.fixture(scope="session")
 def qwen4_with(pair, qwen4_path):
-    """Another instance of our model with other options, on the same weights (no
-    second copy in memory), stacked as the served model is: load() does not stack
-    shared weights, so the instance takes the main one's stacked buffers, which its
-    parameters are views of. Usage: qwen4_with(compile_decode=False)."""
+    """Another instance of our model with other options, on the same weights and stacked as
+    served. Usage: qwen4_with(compile_decode=False)."""
     from mlx.utils import tree_flatten
 
     from breakaway.load import load
@@ -144,7 +139,8 @@ def qwen4_with(pair, qwen4_path):
 
 
 def pytest_configure(config):
-    """Keep at most 0.5 GB of freed buffers, so the reference's prompt pass fits beside the pair; no result changes."""
+    """Keep at most 0.5 GB of freed buffers, so the reference's prompt pass fits beside the pair.
+    No result changes."""
     import mlx.core as mx
 
     mx.set_cache_limit(512 * 1024**2)

@@ -1,23 +1,8 @@
-"""How close our outputs must be to the reference's. Fixed before any comparison.
+"""How close our outputs must be to the reference's, fixed before any comparison.
 
-The model runs in bfloat16, which keeps 8 significant bits: one rounding changes
-a value by at most 2^-9 of its size. Two correct implementations of the same
-math can round at different points (different op order, fused vs separate ops,
-fp32 vs bf16 intermediates), so an output can differ by a few roundings.
-
-Limits, relative to the reference's own scale:
-- largest error <= 2^-6 of the largest reference value (8 worst-case roundings)
-- average error <= 2^-9 of the average reference value (one rounding)
-
-A real bug (wrong sign, wrong index, missing term) misses these by orders of
-magnitude. Never loosen these to make a test pass; find the difference instead.
-
-These limits apply to the plain parts. A part that gets its own kernel gets its
-own limit, set before the kernel is written: the difference between the
-reference's plain ops and the reference's kernel for that part, on recorded
-inputs. The kernel must land within it. Whole-model correctness is judged by
-test_quality.py, not by these limits.
-"""
+bfloat16 keeps 8 significant bits, so two correct orderings of the same math can differ by a
+few roundings. A real bug misses these limits by orders of magnitude. Never loosen them to make
+a test pass. Find the difference instead."""
 
 import mlx.core as mx
 

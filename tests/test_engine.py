@@ -33,10 +33,8 @@ def _decode(model, ids, prompt, steps, max_len=512):
 
 @pytest.mark.parametrize("layer", [3, 39])
 def test_attention_decode_path_matches_uncompiled(qwen4, capture, layer):
-    """The fixed-shape decode path (position as an array) against the uncompiled path,
-    one token at a time from the same state, on recorded hidden states: buffers
-    exactly equal, outputs within tolerance above the budget. Below it, see
-    _check_dense_rounding. With the long capture this crosses the indexer budget."""
+    """The decode path against the uncompiled path, a token at a time on recorded hidden states.
+    Buffers match exactly. Outputs pass the tolerance, or _check_dense_rounding below the budget."""
     import copy
 
     from breakaway.models.qwen4.cache import AttentionState
@@ -63,13 +61,8 @@ def test_attention_decode_path_matches_uncompiled(qwen4, capture, layer):
 
 
 def _check_dense_rounding(att, x, st, L, got):
-    """Below the budget the compiled step attends over a fixed number of rows with the
-    rest masked; the plain path attends over exactly L + 1 rows. Same math, different
-    summation order.
-    1. `got`, the decode path's real output, must equal the module output built here
-       from that masked attention, bit for bit (catches a wrong mask or row count).
-    2. Against attention computed in float32, the masked way must be no further off
-       than the plain way (with a little slack for ties in rounding)."""
+    """Below the budget the compiled step attends over masked fixed rows. `got` must equal that
+    masked attention bit for bit and be about as close to float32 attention as the plain path."""
     q, _, _, gate = att._qkv(x, L)
     n = min(att.indexer.budget, st.max_len)
     k, v = st.keys[:, :, :n], st.values[:, :, :n]
@@ -86,9 +79,8 @@ def _check_dense_rounding(att, x, st, L, got):
 
 @pytest.mark.parametrize("layer", [3, 39])
 def test_attention_decode_band_size(qwen4, capture, layer):
-    """How many key blocks the decode step scores (its band) must not change which
-    past positions it attends to: the smallest band that covers the position against
-    the whole cache, compared as sets of selected positions, exactly."""
+    """The decode step's band, how many key blocks it scores, must not change which past
+    positions it attends to. Checked against scoring the whole cache, as exact sets of positions."""
     import copy
 
     from breakaway.models.qwen4.cache import AttentionState
@@ -125,12 +117,8 @@ def test_compiled_decode_across_bands_above_the_budget(qwen4_with, plain, ids):
 @pytest.mark.parametrize("layer", [3, 39])
 @pytest.mark.parametrize("S", [2, 3, 4, 8, 16])
 def test_attention_multi_token_decode_path(qwen4, capture, layer, S):
-    """S tokens at once through the decode path (position as an array: checking
-    guesses) against the prompt path, on recorded hidden states, past the indexer
-    budget. Buffers exactly equal. Outputs: the two paths attend in different
-    orders (fixed masked rows or a per-token gather vs one causal or selection-masked
-    pass), so, as in _check_dense_rounding, both are measured against the same layer
-    run in float32 and the decode path may be no further off than the prompt path."""
+    """S tokens at once through the decode path against the prompt path, past the indexer budget.
+    Buffers match exactly, and the decode path is no further than the prompt path from float32."""
     import copy
 
     from breakaway.models.qwen4.cache import AttentionState
@@ -163,12 +151,8 @@ def test_attention_multi_token_decode_path(qwen4, capture, layer, S):
 
 @pytest.mark.parametrize("start", [1000, 2100], ids=["below_budget", "above_budget"])
 def test_compiled_multi_token_steps(qwen4_with, ids, start):
-    """Calls of 2, 3, 4, 8 and 16 tokens past the indexer budget use compiled steps
-    (position as data), equal bit for bit to the same step run uncompiled, logits and
-    every state array; within the budget they take the prompt path. (The
-    whole model's logits differ from the prompt path's by rounding amplified through
-    40 layers; each part is held to the tolerance in the test above and the kernel
-    tests, and the whole model by test_quality.)"""
+    """Calls of 2 to 16 tokens past the indexer budget use compiled steps equal to the same step
+    run uncompiled, bit for bit, logits and state. Within the budget they take the prompt path."""
     from breakaway.runtime import _empty_like, set_state_arrays, state_arrays
 
     model = qwen4_with(decode_band=1024)
@@ -194,9 +178,8 @@ def test_compiled_multi_token_steps(qwen4_with, ids, start):
 
 
 def test_growing_cache_matches_full_allocation(qwen4_with, ids):
-    """Buffers grown by the runtime mid-run (2,048 -> 3,072 rows, during decode
-    above the budget) give the same logits, bit for bit, as buffers allocated for
-    the whole run up front."""
+    """Buffers the runtime grows mid-run, during decode above the budget, give the same logits
+    bit for bit as buffers allocated for the whole run up front."""
     model = qwen4_with(decode_band=1024)  # shared instance: grow_by is reset below
     model.grow_by = 1024
     try:
@@ -209,10 +192,8 @@ def test_growing_cache_matches_full_allocation(qwen4_with, ids):
 
 
 def test_decode_memory_stays_bounded(qwen4, ids):
-    """Every decode step's peak memory stays small, including the step that crosses
-    the indexer budget. Guards against state the logits don't read (block keys below
-    the budget) being left queued: each queued step held its own copy of the buffers
-    (84 MB per step at this size) until the crossing step ran the whole backlog."""
+    """Every decode step's peak memory stays small, the budget-crossing step included. This
+    catches unread state left queued, each queued step holding a buffer copy."""
     cache = qwen4.make_cache(32768)
     y = mx.argmax(qwen4.forward(ids[:, :2000], cache)[:, -1:], -1)
     mx.eval(y)
@@ -231,9 +212,8 @@ def test_decode_memory_stays_bounded(qwen4, ids):
 
 
 def test_prompt_memory_does_not_grow_with_length(qwen4, ids):
-    """Through engine.prefill (chunks of 512), the prompt pass's memory high-water mark
-    must not grow with prompt length: 4,096 tokens may use at most 25% more than
-    1,024."""
+    """Through engine.prefill in 512-token chunks, the prompt pass's memory peak must not grow
+    with prompt length: 4,096 tokens may use at most 25% more than 1,024."""
     from breakaway.engine import prefill
 
     text = ids[0].tolist()
@@ -256,8 +236,8 @@ def test_prompt_memory_does_not_grow_with_length(qwen4, ids):
 
 @pytest.mark.parametrize("compiled", [True, False])
 def test_guess_restore_then_decode(qwen4, plain, ids, compiled):
-    """Phase 4's pattern above the budget: run several guessed tokens in one call,
-    restore, then decode one token at a time. Must equal never having guessed."""
+    """Above the budget, run several guessed tokens in one call, restore, then decode one at a
+    time. The result must equal never having guessed."""
     model = qwen4 if compiled else plain
 
     def run(guess):

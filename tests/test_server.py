@@ -97,9 +97,8 @@ def test_mid_conversation_system_messages_are_their_own_turns():
 
 
 def test_a_mid_conversation_system_message_renders_as_qwen_and_ollama_render_it(chat):
-    """The rendered prompt has the message as its own <|im_start|>system turn, after
-    the first system turn (effort line, tools) and the request's system prompt, with
-    the user turn around it unchanged."""
+    """The rendered prompt has the mid-conversation message as its own system turn, after the
+    first system turn and the request's system prompt, with the user turn around it unchanged."""
     messages, options = to_chat(
         {
             "system": "Be brief.",
@@ -356,9 +355,8 @@ def _ids(chat, text, **options):
 
 
 def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
-    """A prompt that extends an earlier one restores the earlier one's snapshot,
-    after that one's whole reply was decoded, and gives the tokens of a run that fed
-    the same pieces with nothing decoded in between."""
+    """A prompt that extends an earlier one restores that one's snapshot after its reply was
+    decoded, and gives the tokens of feeding the same pieces with nothing decoded between."""
     from breakaway import speculative as sp
     from breakaway.prefix_cache import PrefixCache, _Entry
 
@@ -492,7 +490,7 @@ def test_bad_parameters_get_json_errors(server):
 
 
 def test_concurrent_requests_get_their_solo_replies(server):
-    """Requests queue on the one worker; each reply is what it is alone."""
+    """Requests queue on the one worker, and each reply is what it would be alone."""
     bodies = [
         {
             "model": "qwen4",
@@ -518,9 +516,8 @@ def test_concurrent_requests_get_their_solo_replies(server):
 
 
 def test_prefix_cache_reuses_a_shared_start(qwen4, head, chat):
-    """Snapshots at chunk multiples: a prompt that shares only the start of an
-    earlier one (not all of it) restores the last multiple inside the shared part,
-    and gives the tokens of the same pieces fed directly."""
+    """A prompt sharing only the start of an earlier one restores the last chunk-multiple
+    snapshot inside the shared part, and gives the tokens of the same pieces fed directly."""
     from breakaway import speculative as sp
     from breakaway.prefix_cache import PrefixCache
 
@@ -634,8 +631,8 @@ def test_tool_calls_parse_by_the_schema():
 
 
 def test_tool_calls_parse_without_the_format_newlines():
-    """Newlines after the tags and before </parameter> are optional; one leading and one
-    trailing newline of a value are dropped, the rest kept (vLLM's qwen3_coder reading)."""
+    """Newlines after the tags and before </parameter> are optional. One leading and one trailing
+    newline of a value are dropped and the rest kept, as vLLM's qwen3_coder parser reads them."""
     from breakaway.api import parse_tool_call
 
     tools = {"get_weather": {"city": "string", "days": "integer"}}
@@ -758,8 +755,8 @@ def test_a_tool_round_trip(server):
 
 
 def test_assembler_tool_calls_after_thinking_first_and_twice(chat):
-    """Block indices run 0, 1, 2... with one start and one stop each, and no empty
-    text block: thinking then two calls; a call as the first output."""
+    """Block indices run in order with one start and one stop each and no empty text block, for
+    thinking then two calls, and for a call as the first output."""
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
     call = lambda city: (
         [chat.special["<tool_call>"]]
@@ -808,10 +805,8 @@ def test_prefix_cache_evicts_turn_ends_before_chunk_snapshots(qwen4):
 
 @pytest.mark.parametrize("slots", [2, 1])
 def test_a_side_request_leaves_the_conversation_warm(qwen4, head, slots):
-    """A conversation turn, an unrelated request (a client's side request), the
-    conversation's next turn: with two cache slots the side request takes the
-    other slot and the next turn restores the first turn's prompt; with one, the
-    side request rewrote it and the turn starts cold."""
+    """With two cache slots an unrelated side request takes the other slot, so the conversation's
+    next turn stays warm. With one, the side request overwrites it and the turn starts cold."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
@@ -859,12 +854,8 @@ def test_official_client_streams_text_and_tool_use(server):
 
 
 def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
-    """A request that shares only the conversation's start (a subagent: the same
-    system prompt, then its own task) would lose the conversation's cache past the
-    shared start in its slot: it goes to the other slot, rereads the start there
-    (here cold: hit 0),
-    and the conversation's next turn is still warm. Below route_after, a request
-    that diverges late stays in the slot."""
+    """A subagent sharing only the conversation's start takes the other slot, so the conversation
+    stays warm. Below route_after, a request that diverges late stays put."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
@@ -881,11 +872,8 @@ def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
 
 
 def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat):
-    """thinking.budget_tokens: after that many thinking tokens the server feeds
-    Qwen's early-exit text and "</think>" itself, and the model answers. Which
-    answer is not pinned: right after the forced close the first answer token is a
-    near-tie, where prefill and decode of the same text round differently, so token
-    identity with any reference would test rounding. PrefixCache.resume's state is tested below."""
+    """Once thinking reaches budget_tokens the server closes it itself and the model answers.
+    Which answer is not pinned, since the first token after the close is a near-tie."""
     budget = 48
     body = {
         "model": "qwen4",
@@ -907,16 +895,8 @@ def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat
 
 
 def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path):
-    """PrefixCache.resume after a closed stream, fed the tokens the stream would have
-    produced next, gives exactly the uninterrupted greedy continuation: the cache
-    and the head were left at the last yielded token, and the fed tokens land
-    after it. With nothing extra fed it simply goes on.
-
-    Resuming regroups the checking rounds, and a checking call rounds differently
-    from one-token calls (test_short_calls). So, as there, the two may part only at
-    a near-tie: up to the first token that differs they are equal, and at it plain
-    greedy's top-1 minus top-2 logit is within this checkpoint's frozen margin
-    (floor_dir/guess_check_margin.json)."""
+    """PrefixCache.resume after a closed stream goes on as uninterrupted greedy decoding. The two
+    may part only at a near-tie within the frozen margin, as checking calls round differently."""
     from breakaway.prefix_cache import PrefixCache
 
     from .reference import floor_dir
@@ -962,10 +942,8 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
 
 
 def test_resume_without_the_head_goes_on_exactly(qwen4_with):
-    """A plain stream (no --mtp) closed early has already fed its last token, so a
-    resume after a thinking cut must not feed it again. Exact short calls, so the resumed
-    run is the uninterrupted one token for token. Fed 1 and 3: the server feeds the close
-    of thinking; with nothing fed the cache can't go on (it reports None: reread)."""
+    """A plain stream (no --mtp) closed early has fed its last token, so a resume must not feed
+    it again. With exact short calls the resumed run equals the uninterrupted one."""
     from breakaway.prefix_cache import PrefixCache
 
     exact = qwen4_with(exact_short_calls=True)
@@ -991,12 +969,8 @@ def test_resume_without_the_head_goes_on_exactly(qwen4_with):
 
 
 def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with, mtp_path):
-    """The same resume with exact_short_calls, where a checking call rounds as one-token
-    calls do: no near-tie allowance, the resumed run is the uninterrupted one token for
-    token. What the test above allows is the checking calls' rounding, nothing in the
-    resume itself. Fed 0, 1 and 3: feeds of 1, 2 and 4 tokens, the calls
-    exact_short_calls makes exact (a feed of 8 at this position is not:
-    Qwen4Options.exact_short_calls)."""
+    """With exact_short_calls the resume equals the uninterrupted run token for token, with no
+    near-tie allowance. So the allowance above covers only the checking calls' rounding."""
 
     from breakaway.models.qwen4.mtp import load_mtp
     from breakaway.prefix_cache import PrefixCache
@@ -1041,10 +1015,8 @@ def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatc
 
 
 def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
-    """A long prompt makes more chunk snapshots than a slot keeps; the ones kept
-    stay spread over it, the shortest included, so a later prompt that shares only
-    its start (a compacted conversation: the same system prompt and tools) still
-    finds a snapshot near where they part, not none."""
+    """When a long prompt makes more snapshots than a slot keeps, the kept ones stay spread out,
+    shortest included, so a prompt sharing only its start finds one near the split."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
@@ -1062,9 +1034,8 @@ def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
 
 
 def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
-    """--slot-lens: a long slot for the conversation, a short one for side
-    requests. A request goes to the short slot only if its prompt and reply fit
-    there; a longer one stays in the long slot even when it is unrelated."""
+    """--slot-lens: a request goes to the short slot only if its prompt and reply fit there. A
+    longer one stays in the long slot even when it is unrelated."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
@@ -1091,8 +1062,8 @@ def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
 
 
 def test_default_effort_applies_only_when_the_request_names_none():
-    """--default-effort: a request without output_config.effort (Claude Code's)
-    gets it; one that names an effort keeps its own; thinking off stays off."""
+    """--default-effort applies to a request without output_config.effort. One that names an
+    effort keeps its own, and thinking off stays off."""
     msgs = [{"role": "user", "content": "x"}]
     assert to_chat({"messages": msgs}, "low")[1] == {"reasoning_effort": "low"}
     assert to_chat({"messages": msgs, "output_config": {"effort": "max"}}, "low")[1] == {"reasoning_effort": "xhigh"}
@@ -1101,10 +1072,8 @@ def test_default_effort_applies_only_when_the_request_names_none():
 
 
 def test_a_pinned_snapshot_at_the_system_prompt_end_is_kept(qwen4, head):
-    """start(pin=...) keeps a snapshot exactly at the end of the system prompt and
-    tools, outside the eviction count: a later prompt sharing just that start (a
-    compacted Claude Code conversation) restores all of it, not the chunk
-    multiple below."""
+    """start(pin=...) keeps a snapshot at the end of the system prompt and tools, outside
+    eviction, so a later prompt sharing just that start restores all of it."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
@@ -1121,9 +1090,8 @@ def test_a_pinned_snapshot_at_the_system_prompt_end_is_kept(qwen4, head):
 
 
 def test_a_rewind_stays_in_its_slot(qwen4, head):
-    """A conversation cut back (a rewind, an edited earlier turn) loses more than
-    route_after cached tokens, but the other slot holds none of its start: moving
-    would reread all of it, so it stays and reuses the start it has."""
+    """A rewind loses more than route_after cached tokens but stays in its slot, since the other
+    slot holds none of its start and moving would reread all of it."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
@@ -1143,11 +1111,8 @@ def test_a_rewind_stays_in_its_slot(qwen4, head):
 
 
 def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4, head, monkeypatch):
-    """A long conversation, a growing subagent, then the conversation again. With slots of equal
-    length the subagent never leaves its own slot; when the rows of both pass
-    held_cap, the conversation's slot gives back rows down to its longest snapshot
-    that fits, keeps its pin, and the conversation's next turn starts from there
-    and decodes what a cold engine does."""
+    """With equal slots a growing subagent keeps its slot. Past held_cap the conversation's slot
+    drops to its longest fitting snapshot, pin kept. Its next turn matches a cold engine."""
     from breakaway.prefix_cache import PrefixCache
 
     for m in (qwen4, head):  # rows come in grow_by steps: small ones, so a 4K slot grows and shrinks
@@ -1186,9 +1151,8 @@ def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4
 
 
 class _FakeEngine:
-    """The worker's view of a PrefixCache: start() streams `reply` then <|im_end|>. hold: start() waits until the
-    request's cancel event is set (a long prefill) and records that it was cancelled. bad_last: reading .last
-    raises that many times (a failure in the per-request numbers)."""
+    """The worker's view of a PrefixCache: start() streams `reply` then <|im_end|>. hold and
+    bad_last make it wait for a cancel or make reading .last fail."""
 
     head = None
 
@@ -1461,8 +1425,8 @@ def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_p
 
 
 def test_the_logged_peak_starts_after_loading():
-    """Loading sets a high-water mark (weights converted and freed, warm-up) serving never reaches
-    again; the peak --log reports is counted from the end of loading."""
+    """Loading sets a memory high-water mark that serving never reaches again, so the peak --log
+    reports is counted from the end of loading."""
     from breakaway.server import worker
 
     class Loaded:

@@ -1,9 +1,7 @@
 """Our Metal kernels, each against the reference on recorded real inputs.
 
-A kernel's limit comes from tests/data/part_limits.json: the difference between
-the reference's own plain ops and the reference's own kernel on that part,
-measured before our kernel was written (tools/measure_part_limit.py).
-"""
+A kernel's limit, in tests/data/part_limits.json, is the gap between the reference's plain ops
+and the reference's own kernel on that part (tools/measure_part_limit.py)."""
 
 import functools
 import json
@@ -86,9 +84,8 @@ def test_delta_rule_kernel_bf16_state_storage():
 
 
 def test_packed_kernel_is_the_references():
-    """Every call uses the packed layout ported from the pinned mlx-lm, one-token
-    calls included (as the reference): bit-identical to its packed kernel, y and
-    state, at several lengths."""
+    """Every call, one-token calls included, uses the packed layout ported from the pinned
+    mlx-lm. y and state equal its packed kernel bit for bit, at several lengths."""
     from mlx_lm.kernels.gated_delta import gated_delta_kernel
 
     from breakaway.kernels.delta_rule import delta_rule_kernel
@@ -108,9 +105,8 @@ def test_packed_kernel_is_the_references():
 
 @pytest.mark.parametrize("lanes", [1, 2, 4, 8, 16, 32])
 def test_packed_kernel_at_every_lanes_setting(lanes):
-    """LANES is a measured per-shape setting: every value that fits computes the
-    same math as delta_rule (the deltanet limit), y and state; 4 at Qwen4's shape is
-    the reference's own order (test above)."""
+    """Every LANES value that fits computes delta_rule's math within the deltanet limit, y and
+    state. LANES is a per-shape tuning setting, so each value must stay correct."""
     from breakaway.kernels.delta_rule import delta_rule_kernel, lanes_fit
     from breakaway.models.qwen4.model import delta_rule
 
@@ -164,9 +160,8 @@ def test_indexed_attention_is_the_references(variant, L, N, topk):
 
 @pytest.mark.parametrize("T", [2, 3, 4, 16])
 def test_steps_kernel_equals_chained_one_token_calls(T):
-    """The stepped kernel's output, final state and state after each token equal
-    T one-token calls chained, bit for bit (all on the packed layout at Qwen4's
-    shape)."""
+    """The stepped kernel's output, final state and per-token states equal T chained one-token
+    calls, bit for bit, on the packed layout at Qwen4's shape."""
     from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 
     mx.random.seed(T)
@@ -256,9 +251,8 @@ def test_streams_mix_is_the_separate_ops(rows, compiled):
 @pytest.mark.parametrize("ties", [False, True])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_route_is_the_separate_ops(rows, ties, compiled):
-    """Top 8 of 256 expert scores and their softmax weights, bit for bit as
-    argpartition + take_along_axis + softmax (MoE.__call__), order included; and
-    with stacked=True."""
+    """Top 8 of 256 expert scores and their softmax weights equal MoE.__call__'s argpartition,
+    take_along_axis and softmax bit for bit, order included, also with stacked=True."""
     from breakaway.kernels.router import route
 
     mx.random.seed(30 + rows)
@@ -312,10 +306,8 @@ def test_route_never_picks_an_expert_past_the_weights(row):
 
 
 def test_stacked_projections_are_the_separate_ones():
-    """stack_in_place: the parameters keep their values as views of one buffer,
-    and the stacked products (Experts' gate and up in one gather, the shared
-    expert's gate, up and gate row in one product) match the separate ones bit
-    for bit, at Qwen4's shapes and every row count each is used for."""
+    """stack_in_place keeps parameter values as views of one buffer, and stacked products equal
+    the separate ones bit for bit, at Qwen4's shapes and every row count each is used for."""
     from breakaway.nn import QExperts, QLinear, row_ids, stack_in_place
 
     mx.random.seed(5)
@@ -359,9 +351,8 @@ def test_stacked_projections_are_the_separate_ones():
 
 
 def test_experts_give_the_default_row_ids_once_per_shape():
-    """QExperts passes gather_qmm the lhs_indices MLX would build (an Arange per
-    call otherwise) on unsorted calls: same bits as leaving them out. Sorted calls
-    leave them out: there MLX takes another path when they are given."""
+    """Unsorted, QExperts passes gather_qmm the lhs_indices MLX would build, same bits as leaving
+    them out. Sorted, it leaves them out, since MLX takes another path when they are given."""
     import re
     import tempfile
     from pathlib import Path
@@ -389,9 +380,8 @@ def test_experts_give_the_default_row_ids_once_per_shape():
 @pytest.mark.parametrize("rows", [1, 2, 3, 7, 16, 64, 2048])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_moe_tail_is_the_separate_ops(rows, compiled):
-    """Weighted sum of the routed experts plus the gated shared expert, bit for bit
-    as multiply, sum, cast, sigmoid, multiply, add (MoE.__call__), with the gate
-    read in place from a wider product, as stacked models give it."""
+    """Routed experts' weighted sum plus the gated shared expert equal MoE.__call__'s separate
+    ops bit for bit, with the gate read in place from a wider product as stacked models give it."""
     from breakaway.kernels.moe_tail import moe_tail
 
     mx.random.seed(60 + rows)
@@ -458,10 +448,8 @@ def test_router_logits_score_each_token_as_alone(rows):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("stacked", [False, True])
 def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
-    """GatedDeltaNet.prep with the kernel equals the separate ops (join, window,
-    depthwise conv1d, SiLU, split, q/k RMS norms and scales) bit for bit, in and out
-    of mx.compile, with the inputs alone or as the first columns of a stacked
-    projection, from no window and from a past one."""
+    """GatedDeltaNet.prep with the kernel equals the separate ops bit for bit, in and out of
+    mx.compile, on plain or stacked inputs, from no window and from a past one."""
     import types
 
     from breakaway.models.qwen4.model import GatedDeltaNet
@@ -505,10 +493,8 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("kernels", [False, True])
 def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels):
-    """Attention._attend_selected_rows (S queries as batch entries, one gather and
-    one attention) equals one _attend_selected call per query, concatenated, bit
-    for bit: below and above MLX's 1,024-key switch to its two-pass kernel, in and
-    out of mx.compile, with unselected slots masked."""
+    """Attention._attend_selected_rows equals one _attend_selected call per query, bit for bit,
+    below and above MLX's 1,024-key kernel switch, in and out of mx.compile."""
     import types
 
     from breakaway.models.qwen4.model import Attention
@@ -547,9 +533,8 @@ def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("stacked", [False, True])
 def test_deltanet_norm_gate_is_the_separate_ops(S, compiled, stacked):
-    """GatedDeltaNet.norm_gate with the kernel (z read in place) equals rms_norm,
-    sigmoid(z) in float32, the multiply and the cast, bit for bit, in and out of
-    mx.compile, z alone or inside a stacked projection's output."""
+    """GatedDeltaNet.norm_gate with the kernel equals rms_norm, float32 sigmoid(z), multiply and
+    cast bit for bit, in and out of mx.compile, z alone or inside a stacked output."""
     import types
 
     from breakaway.models.qwen4.model import GatedDeltaNet
@@ -595,10 +580,8 @@ def test_deltanet_norm_gate_is_the_separate_ops(S, compiled, stacked):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("kernels", [False, True])
 def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled, kernels):
-    """Indexer._select over S rows at once equals one call per row, concatenated,
-    bit for bit: positions and validity, with many tied scores (relu zeros,
-    bf16-rounded values), masked blocks, across MLX's one- and multi-block sorts,
-    in and out of mx.compile."""
+    """Indexer._select over S rows at once equals one call per row, bit for bit, with many tied
+    scores and masked blocks, across MLX's one- and multi-block sorts, in and out of mx.compile."""
     import types
 
     from breakaway.models.qwen4.model import Indexer
@@ -675,11 +658,8 @@ def _moe_block(bits):
 @pytest.mark.parametrize("rows", [1, 2, 3, 7])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_fused_moe_is_the_separate_ops(bits, rows, compiled, monkeypatch):
-    """Routing, the picked experts, the shared expert and the tail in two kernels
-    (kernels.moe_fused), bit for bit as MoE.__call__'s separate ops: one-token calls,
-    and calls of several rows built a row at a time (checking calls). Bit widths as
-    the files use them: uniform 4-bit, and unsloth's (4-bit gate and up, 5-bit down,
-    8-bit shared expert)."""
+    """The fused MoE kernels equal MoE.__call__'s separate ops bit for bit, on one-token and
+    row-at-a-time calls, at the uniform 4-bit and mixed bit widths the files use."""
     from breakaway.kernels import moe_fused
     from breakaway.runtime import rows_apart
 
@@ -728,10 +708,8 @@ def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("lowrank", [256, 64])
 def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compiled, lowrank, monkeypatch):
-    """A hyper-connection read (the pending add, the norm, down, the gates, up, the
-    mix) in two kernels (kernels.hc_read), bit for bit as GatedResidual.read's ops, at
-    Qwen4's shapes (4 streams of 2,048, low rank 256: an up product MLX runs as
-    qmv_fast; 64: as qmv_quad), both bit widths the files use."""
+    """A hyper-connection read in two kernels (kernels.hc_read) equals GatedResidual.read's ops
+    bit for bit, at Qwen4's shapes, for both up-product paths MLX takes and both bit widths."""
     from types import SimpleNamespace
 
     from breakaway.kernels import hc_read
@@ -788,10 +766,8 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("bits", [4, 8])
 def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, monkeypatch):
-    """GatedDeltaNet between its projections in one kernel (kernels.deltanet_step), bit
-    for bit as the separate kernels: the output, the new state and window, and the
-    recorded steps of a checking call, from no state and from a past one, with the
-    in-projection stacked (short calls) or not (calls built a row at a time)."""
+    """GatedDeltaNet between its projections in one kernel equals the separate kernels bit for
+    bit: output, state, window and steps, stacked or not, with or without past state."""
     import types
 
     from breakaway import runtime
@@ -890,9 +866,8 @@ def test_attention_stack_is_the_four_products(bits, rows):
 @pytest.mark.parametrize("n", [2052, 1024, 3001, 9000])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_sparse_attend_is_gather_then_attention(n, dtype):
-    """kernels.sparse_attend: attention of one query a head over selected cache rows read in
-    place, bit for bit MLX's attention over the gathered rows with the selection as its mask,
-    at Qwen4's shapes (16 query heads, 2 kv heads, 256 dims), any rows, some masked."""
+    """kernels.sparse_attend reads selected cache rows in place and equals MLX attention over the
+    gathered rows, bit for bit, at Qwen4's shapes, with some rows masked."""
     from breakaway.kernels import sparse_attend
 
     mx.random.seed(n)
@@ -932,9 +907,8 @@ def _select_reference(scores, n_complete, last_visible, last_row, r, k):
 )
 @pytest.mark.parametrize("ties", [False, True])
 def test_block_select_is_argpartition_selection(n, k, S, ties):
-    """kernels.block_select: the indexer's selection, bit for bit the argpartition one, order
-    included (MLX's sort is stable: equal scores keep index order), with masked (-inf) blocks,
-    NaN, signed zeros and, with ties, many equal scores around the k-th."""
+    """kernels.block_select equals the argpartition selection bit for bit, order included, with
+    masked blocks, NaN, signed zeros and many ties around the k-th score."""
     from breakaway.kernels import block_select
 
     mx.random.seed(n + k + S)
@@ -959,9 +933,8 @@ def test_block_select_is_argpartition_selection(n, k, S, ties):
 
 @pytest.mark.parametrize("S", [2, 3, 4])
 def test_sparse_attend_rows_is_gather_then_attention(S):
-    """kernels.sparse_attend.attend_rows: S queries of one cache, each over its own selection,
-    bit for bit Attention._attend_selected_rows (the S queries as S batch entries of MLX's
-    attention over their gathered rows)."""
+    """kernels.sparse_attend.attend_rows, S queries each over its own selection, equals
+    Attention._attend_selected_rows bit for bit."""
     from breakaway.kernels import sparse_attend
 
     mx.random.seed(S)
@@ -992,10 +965,8 @@ def test_sparse_attend_rows_is_gather_then_attention(S):
     "heads,D,stride,first", [(16, 256, 512, 0), (2, 256, 256, 0), (4, 128, 128, 0), (1, 128, 128, 2048)]
 )
 def test_norm_rope_is_rms_norm_then_rope(heads, D, stride, first, pos, S, dtype):
-    """kernels.norm_rope: rms_norm, the transpose and rope (non-traditional, the first
-    64 dims rotated) in one launch, bit for bit as mx.fast.rms_norm then mx.fast.rope,
-    reading the heads in place from a wider row (stride, first: attention's q next to
-    its gate, the indexer's q next to its k); call lengths share one kernel."""
+    """kernels.norm_rope does rms_norm, transpose and rope in one launch, bit for bit as
+    mx.fast.rms_norm then mx.fast.rope, reading heads in place from a wider row."""
     from breakaway.kernels.norm_rope import norm_rope
 
     mx.random.seed(S + pos)

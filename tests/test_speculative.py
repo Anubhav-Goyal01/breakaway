@@ -89,8 +89,8 @@ def test_candidates_equal_a_full_sort_bit_for_bit(V):
 
 
 def test_accept_or_resample_on_candidates_is_distributed_as_p():
-    """The candidate form: p and q on different, partly overlapping token sets, in
-    no particular order. Emitted tokens still follow p; acceptance is sum(min(p, q))."""
+    """The candidate form, with p and q on different, partly overlapping token sets in no order.
+    Emitted tokens still follow p, and acceptance is sum(min(p, q))."""
     V, N = 12, 200_000
     rng = np.random.default_rng(1)
     p_ids, q_ids = np.array([7, 2, 9, 4, 11, 0]), np.array([4, 3, 7, 10, 2, 5, 8])  # overlap: 7, 2, 4
