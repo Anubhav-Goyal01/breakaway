@@ -338,14 +338,43 @@ class PrefixCache:
         )
 
 
+TABLES_MARGIN = 4 << 30
+
+
+def tables_fit(working_set: int, model_bytes: int, cache_bytes: int) -> bool:
+    """Whether the model with its n-gram tables in GPU memory, its caches and a margin fit the working set."""
+    return model_bytes + cache_bytes + TABLES_MARGIN <= working_set
+
+
 def load_engine(args) -> PrefixCache:
     import mlx.core as mx
 
     from breakaway.load import load
+    from breakaway.models import package_for
+    from breakaway.runtime import Cache
 
     # Unlimited, MLX keeps gigabytes of freed buffers the rest of the machine cannot use.
     mx.set_cache_limit(int(args.cache_limit_gb * (1 << 30)))
-    model = load(Path(args.model_dir))
+    path = Path(args.model_dir)
+    package = package_for(path)
+    mode = args.tables
+    resident = mode == "resident"
+    if mode == "auto":
+        # Sized on a model built without weights: arrays that are never evaluated take no memory.
+        probe = package.build(package.Config.from_file(path / "config.json"))
+        size = lambda n: sum(a.nbytes for a in Cache(n, probe.new_states(n)).arrays())
+        per_row, fixed = size(2) - size(1), 2 * size(1) - size(2)
+        lens = args.slot_lens or [args.max_len] * args.slots
+        rows = min(sum(lens), args.held_cap or sum(lens))
+        cache = rows * per_row + fixed * len(lens) * (args.snapshots + 2)
+        files = [*path.glob("model-0*.safetensors"), *([Path(args.mtp)] if args.mtp else [])]
+        working_set = mx.device_info()["max_recommended_working_set_size"]
+        resident = tables_fit(working_set, sum(f.stat().st_size for f in files), cache)
+        del probe
+    if resident:
+        model = load(path, options=package.Options(host_gather=False), map_host=False)
+    else:
+        model = load(path)
     head = None
     if args.mtp:
         from breakaway.models.qwen4.mtp import load_mtp
@@ -357,10 +386,10 @@ def load_engine(args) -> PrefixCache:
         args.max_len,
         args.snapshots,
         slots=args.slots,
-        depth=int(args.depth) if getattr(args, "depth", None) else None,
+        depth=int(args.depth) if args.depth else None,
         route_after=args.route_after,
         slot_lens=args.slot_lens,
         held_cap=args.held_cap or None,
     )
-    engine.keep_windows = getattr(args, "log_divergence", False)
+    engine.keep_windows = args.log_divergence
     return engine

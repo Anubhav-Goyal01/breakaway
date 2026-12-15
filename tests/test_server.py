@@ -1454,3 +1454,13 @@ def test_draft_depth_is_two_up_to_the_band_edge_unless_set():
     assert draft_depth(DEPTH_2_UP_TO + 1, None) == 1
     assert draft_depth(0, 1) == 1
     assert draft_depth(DEPTH_2_UP_TO + 1, 2) == 2
+
+
+@pytest.mark.parametrize("ram_gb, fits", [(32, False), (48, False), (64, True), (96, True), (128, True)])
+def test_auto_keeps_the_tables_in_gpu_memory_only_when_everything_fits(ram_gb, fits):
+    """--tables auto picks GPU memory from 64 GB up, for this model at the default cache sizes."""
+    from breakaway.prefix_cache import tables_fit
+
+    working_set = int(ram_gb * (1 << 30) * 0.75)  # macOS recommends about 75 to 78% of RAM for the GPU
+    model, cache = 34_500_000_000 + 544_000_000, 114_688 * 25_600 + 64_536_584 * 2 * 10
+    assert tables_fit(working_set, model, cache) is fits
