@@ -27,6 +27,7 @@ from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_ker
 from breakaway.kernels import router, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
+from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits
 from breakaway.runtime import (
     Runtime,
     index_range,
@@ -115,6 +116,32 @@ class GatedDeltaNet(nn.Module):
         if same_quantization(parts):
             object.__setattr__(self, "_in", stack_in_place(parts))
 
+    def prep(self, src: mx.array, mixed: mx.array, past: mx.array):
+        """From the in-projection's qkv part `mixed` (B, S, conv_dim) (src: the array
+        it is the first columns of) and the window `past` (B, kernel - 1, conv_dim):
+        the joined window, the next call's window, and q, k, v. With kernels, one
+        launch (kernels.deltanet_prep), bit-identical to the ops below."""
+        B, S, _ = mixed.shape
+        # L2-normalize q and k; fold the 1/sqrt(dk) read-out scale into q.
+        inv = self.dk**-0.5
+        eps = 1e-6 * inv**2
+        if self.use_kernels and self.dk == self.dv and prep_fits(self.conv_dim, self.key_dim, self.dk, self.kernel):
+            return deltanet_prep(src, past, self.conv1d.weight, self.key_dim, self.dk, eps, inv**2, inv)
+
+        # Short causal convolution over time, one filter per channel. It needs the
+        # last (kernel - 1) inputs of the previous call.
+        conv_in = mx.concatenate([past, mixed], axis=1)
+        window = mx.contiguous(conv_in[:, -(self.kernel - 1):])
+        conv_out = nn.silu(mx.conv1d(conv_in, self.conv1d.weight, groups=self.conv_dim))
+
+        q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
+        q = q.reshape(B, S, self.n_k, self.dk)
+        k = k.reshape(B, S, self.n_k, self.dk)
+        v = v.reshape(B, S, self.n_v, self.dv)
+        q = inv**2 * mx.fast.rms_norm(q, None, eps)
+        k = inv * mx.fast.rms_norm(k, None, eps)
+        return conv_in, window, q, k, v
+
     def __call__(self, x: mx.array, state: DeltaNetState) -> mx.array:
         B, S, _ = x.shape
         stacked = self.__dict__.get("_in")
@@ -124,33 +151,20 @@ class GatedDeltaNet(nn.Module):
             at = [self.conv_dim, self.conv_dim + self.n_v * self.dv, self.conv_dim + self.n_v * self.dv + self.n_v]
             mixed, z, b, a = mx.split(out, at, axis=-1)
             z = z.reshape(B, S, self.n_v, self.dv)
+            src = out
         else:
             mixed = self.in_proj_qkv(x)
             z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
             b = self.in_proj_b(x)
             a = self.in_proj_a(x)
+            src = mixed
 
-        # Short causal convolution over time, one filter per channel. It needs the
-        # last (kernel - 1) inputs of the previous call.
         past = state.conv
         if past is None:
             past = mx.zeros((B, self.kernel - 1, self.conv_dim), dtype=x.dtype)
-        conv_in = mx.concatenate([past, mixed], axis=1)
-        state.conv = mx.contiguous(conv_in[:, -(self.kernel - 1):])
+        conv_in, state.conv, q, k, v = self.prep(src, mixed, past)
         if keeping_steps():
             record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
-        conv_out = nn.silu(mx.conv1d(conv_in, self.conv1d.weight, groups=self.conv_dim))
-
-        q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
-        q = q.reshape(B, S, self.n_k, self.dk)
-        k = k.reshape(B, S, self.n_k, self.dk)
-        v = v.reshape(B, S, self.n_v, self.dv)
-
-        # L2-normalize q and k; fold the 1/sqrt(dk) read-out scale into q.
-        inv = self.dk**-0.5
-        eps = 1e-6 * inv**2
-        q = inv**2 * mx.fast.rms_norm(q, None, eps)
-        k = inv * mx.fast.rms_norm(k, None, eps)
 
         beta = mx.sigmoid(b)  # how much of each new value to write, per head
         decay = mx.exp(-mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(a + self.dt_bias))
