@@ -50,6 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from breakaway import __version__
 from breakaway.chat import ChatFormat
 
 MAX_BODY = 32 * 1024 * 1024  # the Messages API's own request size limit
@@ -1263,6 +1264,7 @@ def stop(server, timeout: float = 60.0) -> None:
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--version", action="version", version=f"breakaway {__version__}")
     p.add_argument("model_dir")
     p.add_argument("--mtp", help="the model's draft head (Qwen4: mtp.* tensors), for speculative decoding")
     p.add_argument("--draft-lm-head-bits", type=int, default=4,
