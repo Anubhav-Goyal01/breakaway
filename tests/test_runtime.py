@@ -87,13 +87,15 @@ def test_snapshot_keeps_only_recurrent_state():
     assert len(snap.arrays) == 1 and snap.arrays[0] is cache.states[0].total
 
 
-def test_restore_replays_exactly():
-    model = Toy()
+@pytest.mark.parametrize("grow_by", [None, 4], ids=["full", "across_growths"])
+def test_restore_replays_exactly(grow_by):
+    model = Toy() if grow_by is None else _grown(grow_by)  # 4: the tokens after the snapshot grow it 4 -> 8 -> 12
     cache = model.make_cache(32)
     model.forward(TOKENS[:, :4], cache)
     snap = model.snapshot(cache)
     first = [model.forward(TOKENS[:, t : t + 1], cache) for t in range(4, 8)]
     model.forward(TOKENS[:, 8:12], cache)  # different tokens over the same positions
+    assert grow_by is None or cache.capacity == 12
     model.restore(cache, snap)
     again = [model.forward(TOKENS[:, t : t + 1], cache) for t in range(4, 8)]
     for x, y in zip(first, again):
@@ -173,18 +175,6 @@ def test_growth_keeps_the_steps_other_caches_use():
     model.forward(TOKENS[:, 5:9], a)  # grows a to 12: no live cache at 4 or 8
     model.forward(TOKENS[:, 9:10], a)
     assert a.capacity == 12 and {k[0] for k in model._compiled_steps} == {12}
-
-
-def test_restore_replays_exactly_across_a_growth():
-    model = _grown(4)
-    cache = model.make_cache(32)
-    model.forward(TOKENS[:, :3], cache)
-    snap = model.snapshot(cache)
-    first = [model.forward(TOKENS[:, t : t + 1], cache) for t in range(3, 9)]  # grows 4 -> 8 -> 12
-    model.restore(cache, snap)
-    again = [model.forward(TOKENS[:, t : t + 1], cache) for t in range(3, 9)]
-    for x, y in zip(first, again):
-        assert mx.array_equal(x, y).item()
 
 
 def test_growth_refused_without_free_memory():
