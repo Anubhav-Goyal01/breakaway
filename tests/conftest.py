@@ -76,8 +76,8 @@ def assert_same_stacks(model, served) -> None:
     """Every stacked buffer the served model holds, this instance holds too, the same
     buffer: it runs the served paths."""
     n = 0
-    for mine, theirs in zip(model.model.layers, served.model.layers):
-        for (dst, attr), (src, _) in zip(layer_stacks(mine), layer_stacks(theirs)):
+    for mine, theirs in zip(model.model.layers, served.model.layers, strict=True):
+        for (dst, attr), (src, _) in zip(layer_stacks(mine), layer_stacks(theirs), strict=True):
             if attr in src.__dict__:
                 assert dst.__dict__.get(attr) is src.__dict__[attr], f"{type(dst).__name__}.{attr} not shared"
                 n += 1

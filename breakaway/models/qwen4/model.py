@@ -1183,14 +1183,15 @@ class Qwen4(Runtime, nn.Module):
         (_layer_stack_groups), and checks each part it reads stacked is a view of them."""
         if not (self.options.use_kernels and self.options.stack_projections):
             return
-        for mine, theirs in zip(self.model.layers, other.model.layers):
-            for (dst, attr, parts), (src, _, their_parts) in zip(_layer_stack_groups(mine), _layer_stack_groups(theirs)):
+        for mine, theirs in zip(self.model.layers, other.model.layers, strict=True):
+            for (dst, attr, parts), (src, _, their_parts) in zip(_layer_stack_groups(mine), _layer_stack_groups(theirs),
+                                                                 strict=True):
                 stacked = src.__dict__.get(attr)
                 if stacked is None and not same_quantization(their_parts):
                     continue  # never stacked: the parts differ in bits (_stack)
                 if stacked is None:
                     raise ValueError(f"the other instance is not stacked ({type(src).__name__}.{attr})")
-                for m, o in zip(parts, their_parts):
+                for m, o in zip(parts, their_parts, strict=True):
                     if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
                         raise ValueError(f"not loaded on the other instance's parameters ({type(src).__name__}.{attr})")
                 object.__setattr__(dst, attr, stacked)
