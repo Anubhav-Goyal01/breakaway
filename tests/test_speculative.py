@@ -121,9 +121,10 @@ def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
     assert len(tokens) == 6
 
 
-def test_with_fallback_switches_once_speculation_loses():
+def test_switching_one_way_when_plain_has_no_check():
     """When losing() first says so, the speculative stream is closed and the plain
-    one continues from its last token, for the rest of n; never asked again."""
+    one continues from its last token, for the rest of n; with no regained check
+    it runs to the end, never asked again."""
     from breakaway import speculative as sp
 
     stats = sp.Stats()
@@ -146,7 +147,7 @@ def test_with_fallback_switches_once_speculation_loses():
         return len(asked) == 28
 
     got = []
-    for t in sp.with_fallback(spec(), plain, losing, stats):
+    for t in sp.switching(spec(), losing, lambda last, k: (plain(last, k), None), stats=stats):
         got.append(t)
     assert closed and stats.fell_back_at == 28 and len(asked) == 28
     assert got[:28] == [1000 + r for r in range(1, 29)] and got[28:] == list(range(28, 40))

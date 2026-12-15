@@ -123,7 +123,7 @@ class Stats:
     rounds: int = 0
     accepted: int = 0  # guesses accepted (one a round at most at depth 1)
     tokens: list = field(default_factory=list)
-    fell_back_at: int | None = None  # with_fallback: the round after which decoding first went plain
+    fell_back_at: int | None = None  # switching: the round after which decoding first went plain
     switches: list = field(default_factory=list)  # switching: (round, tokens emitted) at each switch
     # The head's pending row (see feed) once the stream is closed: what feeding the
     # tokens after the last one yielded pairs with that token.
@@ -659,28 +659,19 @@ def speculative_sample(
     return stats.tokens, stats
 
 
-def with_fallback(spec, plain, losing, stats: "Stats | None" = None):
-    """Yield from the speculative stream `spec` until losing() says it is slower than
-    plain decoding would be (asked after every token), then close it and continue
-    with plain(last_token, tokens_yielded) for the rest, one way (switching, both
-    ways). Closing leaves the cache holding every token yielded but the last, so
-    plain(last, k) feeds that one and goes on as if it had decoded from there
-    (test_short_calls checks the continuation). `stats.fell_back_at` records the round.
-
-    Whether speculation pays depends on the text (acceptance on a story prompt 0.55,
-    on the eval text 0.89) and on the context (a round costs 1.81 plain steps at 36
-    tokens, 1.63 at 2,116, sampling), so it is only known while decoding."""
-    return switching(spec, losing, lambda last, k: (plain(last, k), None), stats=stats)
-
-
 def switching(spec, losing, to_plain, to_spec=None, stats: "Stats | None" = None, limit: int = 8):
-    """with_fallback both ways. `spec` runs while losing() (asked after every token)
-    says no; then it is closed and to_plain(last, k) -> (stream, regained) goes on
-    from its last token (k tokens yielded so far), while regained() says no; then
+    """Speculative decoding with a fallback to plain decoding, both ways. `spec` runs
+    while losing() (asked after every token) says no; then it is closed and
+    to_plain(last, k) -> (stream, regained) goes on from its last token (k tokens
+    yielded so far; closing leaves the cache holding every token yielded but the
+    last, so the plain stream feeds that one), while regained() says no; then
     to_spec(last, k) -> (stream, losing), and so on. Each check None: that stream
     runs to the end. After `limit` switches the current stream runs to the end.
     stats: fell_back_at, the round of the first switch to plain; switches, (round,
-    tokens yielded) at each."""
+    tokens yielded) at each.
+
+    Whether speculation pays depends on the text (acceptance on a story prompt 0.55,
+    on the eval text 0.89) and on the context, so it is only known while decoding."""
     cur, check, speculating, emitted, switches = spec, losing, True, 0, 0
     try:
         while True:
