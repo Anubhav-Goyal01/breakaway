@@ -914,9 +914,9 @@ class _FakeEngine:
 
     head = None
 
-    def __init__(self, reply: list, eos: int, hold=False, bad_last=0):
+    def __init__(self, reply: list, eos: int, hold=False, bad_last=0, trickle=False):
         self.mx, self.reply, self.eos, self.hold, self.bad_last = mx, reply, eos, hold, bad_last
-        self.cancelled, self.calls = [], 0
+        self.cancelled, self.calls, self.trickle, self.stopped = [], 0, trickle, []
 
     @property
     def last(self):
@@ -934,6 +934,16 @@ class _FakeEngine:
             return None, 0
 
         def stream():
+            if self.trickle:  # a long reply, a token every 20 ms (until the worker stops reading)
+                self.trickle = False
+                import time
+                try:
+                    for i in range(1500):
+                        time.sleep(0.02)
+                        yield self.reply[i % len(self.reply)]
+                finally:
+                    self.stopped.append(time.perf_counter())
+                return
             yield from self.reply
             yield self.eos
 
@@ -996,6 +1006,30 @@ def test_a_client_gone_during_prefill_cancels_it_and_the_next_request_runs(chat,
         assert engine.cancelled == [True]  # the prefill saw the cancel, from the disconnect alone
         assert reply["content"] == [{"type": "text", "text": "Hello."}]
         assert time.perf_counter() - t0 < 5  # the disconnect is noticed within the handler's 1 s wait step
+    finally:
+        srv.shutdown()
+
+
+def test_a_client_gone_while_tokens_flow_stops_the_reply(chat, qwen4_path):
+    """F26: a non-streamed request whose client leaves mid-reply, while a token arrives every
+    20 ms (so the event queue is never idle for the old 1 s wait), is cancelled within about
+    the handler's check interval, not after max_tokens; the next request then runs."""
+    import socket
+    import time
+
+    engine = _FakeEngine(chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], trickle=True)
+    srv, url = _fake_server(qwen4_path, engine)
+    try:
+        body = json.dumps(dict(SHORT, max_tokens=4000)).encode()
+        s = socket.create_connection(srv.server_address)
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n"
+                  b"content-length: %d\r\n\r\n%s" % (len(body), body))
+        time.sleep(1.0)  # tokens flowing
+        s.close()
+        t0 = time.perf_counter()
+        reply = json.loads(_post(url + "/v1/messages", SHORT).read())
+        assert engine.stopped and engine.stopped[0] - t0 < 2.0, (engine.stopped, t0)
+        assert reply["content"] == [{"type": "text", "text": "Hello."}]
     finally:
         srv.shutdown()
 

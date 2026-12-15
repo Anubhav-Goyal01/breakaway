@@ -1287,15 +1287,22 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             job.cancel.set()  # done, failed or the client went away: stop generating
 
+    CHECK_EVERY = 0.5  # s between the worker / client checks, whether or not events are flowing
+
     def _next_event(self, job):
-        """The job's next event. Waits in 1 s steps, and between them checks that the worker is alive (else an
-        error event: a dead worker must not hang every request) and that the client is still connected (else
-        the job is cancelled: a client gone during prefill stops it within one chunk)."""
+        """The job's next event. At least every CHECK_EVERY seconds, also while tokens are flowing, checks that
+        the worker is alive (else an error event: a dead worker must not hang every request) and that the
+        client is still connected (else the job is cancelled). Tokens arrive ~20 ms apart, so a check made
+        only when the queue is idle never ran while a non-streamed reply or a tool call (the Assembler sends
+        nothing until </tool_call>) was being generated: a client gone then held the worker to max_tokens."""
         while True:
-            try:
-                return job.events.get(timeout=1.0)
-            except queue.Empty:
-                pass
+            wait = getattr(self, "_checked", 0.0) + self.CHECK_EVERY - time.perf_counter()
+            if wait > 0:
+                try:
+                    return job.events.get(timeout=wait)
+                except queue.Empty:
+                    pass
+            self._checked = time.perf_counter()
             worker = getattr(self.server, "worker", None)
             if worker is not None and not worker.is_alive():
                 return ("error", RuntimeError("the model worker stopped; restart the server"))
