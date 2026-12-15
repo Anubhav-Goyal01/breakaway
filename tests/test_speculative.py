@@ -4,7 +4,15 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from breakaway.speculative import Sampling, accept_or_resample, accept_or_resample_candidates, probabilities
+from breakaway.speculative import (
+    Sampling,
+    _top_p,
+    accept_or_resample,
+    accept_or_resample_candidates,
+    candidates,
+    draw_candidate,
+    probabilities,
+)
 
 
 def test_accepted_or_resampled_token_is_distributed_as_p():
@@ -39,9 +47,10 @@ def test_probabilities_keep_top_k_then_top_p(top_k, top_p, expect):
     assert abs(float(p.sum()) - 1) < 1e-6
 
 
-def test_probabilities_match_a_full_sort_with_ties():
-    """The pooled top-k equals masking the whole vocabulary at the k-th value,
-    ties included (bf16 logits tie often)."""
+@pytest.mark.parametrize("V", [4096, 248320])
+def test_candidates_equal_a_full_sort_bit_for_bit(V):
+    """Candidates found block by block equal the top of the whole vocabulary sorted by value
+    then id, bit for bit, ties included (bf16 logits tie often): the same key draws the same token."""
 
     def full_sort(logits, s):
         x = logits.astype(mx.float32) / s.temperature
@@ -59,10 +68,23 @@ def test_probabilities_match_a_full_sort_with_ties():
     ties = 0
     for top_p in (1.0, 0.95, 0.5):
         s = Sampling(temperature=1.0, top_k=20, top_p=top_p)
-        x = (mx.random.normal((8, 2, 4096)) * 4).astype(mx.bfloat16)  # coarse values: ties at the 20th
+        x = (mx.random.normal((4, 2, V)) * 4).astype(mx.bfloat16)  # coarse values: ties at the 20th
+        x32 = np.array(x.astype(mx.float32)).reshape(-1, V)
+        ref = np.stack([np.lexsort((np.arange(V), -row))[:40] for row in x32]).reshape(4, 2, 40)
         kth = mx.sort(x.astype(mx.float32), axis=-1)[..., -20:-19]
         ties += int(((x.astype(mx.float32) >= kth).sum(axis=-1) > 20).sum().item())
+        idx, p = candidates(x, s)
+        ref_cand = mx.take_along_axis(x.astype(mx.float32), mx.array(ref), axis=-1)
+        ref_p = _top_p(mx.softmax(mx.where(ref_cand < kth, -mx.inf, ref_cand), axis=-1), top_p)
+        support = np.array(ref_cand >= kth)  # below the k-th value the pool's ids may differ; their p is 0
+        assert np.array_equal(np.array(idx)[support], ref[support])
+        assert np.array_equal(np.array(p), np.array(ref_p))
         assert mx.allclose(probabilities(x, s), full_sort(x, s), atol=1e-6)
+        for key in range(8):
+            k = mx.random.key(key)
+            assert np.array_equal(
+                np.array(draw_candidate(idx, p, k)), np.array(draw_candidate(mx.array(ref), ref_p, k))
+            )
     assert ties > 0  # the case this test is for happened
 
 
