@@ -28,6 +28,7 @@ from breakaway.kernels import hc_read, moe_fused, router, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits, norm_gate
+from breakaway.kernels.deltanet_step import deltanet_step, fits as step_fits
 from breakaway.runtime import (
     Runtime,
     index_range,
@@ -162,6 +163,24 @@ class GatedDeltaNet(nn.Module):
         past = state.conv
         if past is None:
             past = mx.zeros((B, self.kernel - 1, self.conv_dim), dtype=x.dtype)
+        keep = keeping_steps()
+        if (self.use_kernels and self.gate_act is mx.sigmoid and not (keep and S == 1)
+                and step_fits(S, self.key_dim, self.n_k, self.n_v, self.dk, self.dv, self.kernel, x.dtype, state.state)):
+            # A few tokens: everything between the two projections in one launch
+            # (kernels.deltanet_step), bit for bit the ops below.
+            if src is mixed:
+                zba = ((z, 0), (b, 0), (a, 0))
+            else:
+                zv = self.conv_dim + self.n_v * self.dv
+                zba = ((src, self.conv_dim), (src, zv), (src, zv + self.n_v))
+            inv = self.dk**-0.5
+            out, state.state, state.conv, conv_in, *steps = deltanet_step(
+                src, past, self.conv1d.weight, self.key_dim, self.n_k, self.n_v, self.dk, 1e-6 * inv**2, inv**2, inv,
+                *zba, self.A_log, self.dt_bias, state.state, self.norm.weight, self.norm.eps, steps=keep)
+            if keep:
+                record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
+                record_steps(state, "state", steps[0])
+            return self.out_proj(out)
         conv_in, state.conv, q, k, v = self.prep(src, mixed, past)
         if keeping_steps():
             record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))

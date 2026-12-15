@@ -697,3 +697,70 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
         assert a.dtype == b.dtype and a.shape == b.shape
         assert mx.array_equal(a, b).item(), (a != b).sum()
 
+
+@pytest.mark.parametrize("S", [1, 2, 3])
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("rowwise", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, monkeypatch):
+    """GatedDeltaNet between its projections in one kernel (kernels.deltanet_step), bit
+    for bit as the separate kernels: the output, the new state and window, and the
+    recorded steps of a checking call, from no state and from a past one, with the
+    in-projection stacked (short calls) or not (calls built a row at a time)."""
+    import types
+
+    from breakaway import runtime
+    from breakaway.models.qwen4 import model as qm
+    from breakaway.models.qwen4.cache import DeltaNetState
+
+    if keep and S == 1:
+        pytest.skip("checking calls have 2 or more tokens")
+    mx.random.seed(110 + S + bits)
+    c = types.SimpleNamespace(linear_num_key_heads=16, linear_key_head_dim=128, linear_num_value_heads=32,
+                              linear_value_head_dim=128, hidden_size=2048, group_size=64, bits=bits,
+                              linear_conv_kernel_dim=4, rms_norm_eps=1e-6, output_gate_type="sigmoid")
+    layer = qm.GatedDeltaNet(c)
+    for p in (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_a, layer.in_proj_b, layer.out_proj):
+        shape = p.weight.shape[:-1] + (p.weight.shape[-1] * 32 // p.bits,)
+        p.weight, p.scales, p.biases = mx.quantize((mx.random.normal(shape) * shape[-1] ** -0.5).astype(mx.bfloat16), 64, bits)
+    layer.conv1d.weight = (0.5 * mx.random.normal(layer.conv1d.weight.shape)).astype(mx.bfloat16)
+    layer.A_log = mx.random.normal((32,)).astype(mx.bfloat16)
+    layer.dt_bias = mx.random.normal((32,)).astype(mx.bfloat16)
+    layer.norm.weight = (1 + 0.1 * mx.random.normal((128,))).astype(mx.bfloat16)
+    layer.stack()
+    x = mx.random.normal((1, S, 2048)).astype(mx.bfloat16)
+    pasts = [(None, None), ((3 * mx.random.normal((1, 3, layer.conv_dim))).astype(mx.bfloat16),
+                            0.3 * mx.random.normal((1, 32, 128, 128)))]
+    mx.eval(layer.parameters(), x, pasts)
+
+    def run(conv, st):
+        def f(x, conv, st):
+            state = DeltaNetState(conv=conv, state=st)
+            out = layer(x, state)
+            rec = state.__dict__.get("_steps", {})
+            return [out, state.conv, state.state] + [rec[k] for k in sorted(rec)]
+        f2 = mx.compile(f) if compiled else f
+        token = runtime._KEEPING.set(keep)
+        try:
+            with runtime.rows_apart(rowwise and S > 1):
+                outs = f2(x, conv, st) if conv is not None else f(x, None, None)
+        finally:
+            runtime._KEEPING.reset(token)
+        mx.eval(outs)
+        return outs
+
+    calls = []
+    real = qm.deltanet_step
+    for conv, st in pasts:
+        monkeypatch.setattr(qm, "deltanet_step", lambda *a, **k: calls.append(1) or real(*a, **k))
+        one = run(conv, st)
+        assert calls
+        monkeypatch.setattr(qm, "step_fits", lambda *a: False)
+        sep = run(conv, st)
+        monkeypatch.undo()
+        calls.clear()
+        assert len(one) == len(sep)
+        for a, b in zip(one, sep):
+            assert a.dtype == b.dtype and a.shape == b.shape
+            assert mx.array_equal(a, b).item(), (a != b).sum()
