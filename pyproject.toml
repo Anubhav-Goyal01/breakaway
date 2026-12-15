@@ -18,12 +18,10 @@ dependencies = [
     # On Linux the mlx wheel has no backend of its own; the cpu extra adds it (used by CI).
     "mlx[cpu]==0.32.5; sys_platform == 'linux'",
     "numpy>=2",  # host tables are memory maps (breakaway.tables)
+    "tokenizers>=0.23",
+    "jinja2>=3.1.6",  # 3.1.6 closes known sandbox escapes in chat templates
+    "huggingface-hub>=1",
 ]
-
-[project.optional-dependencies]
-# breakaway.server: the chat template and tokenizer (jinja2 3.1.6 closes known sandbox escapes);
-# tools/prepare_qwen4.py: the model download
-server = ["tokenizers>=0.23", "jinja2>=3.1.6", "huggingface-hub>=1"]
 
 [dependency-groups]
 dev = [
@@ -39,7 +37,7 @@ Source = "https://github.com/Anubhav-Goyal01/breakaway"
 Issues = "https://github.com/Anubhav-Goyal01/breakaway/issues"
 
 [project.scripts]
-breakaway = "breakaway.server:main"
+breakaway = "breakaway.cli:main"
 
 [tool.hatch.version]
 path = "breakaway/__init__.py"

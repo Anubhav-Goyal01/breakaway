@@ -79,15 +79,11 @@ name = "breakaway"
 source = { editable = "." }
 default-groups = []
 dependencies = [
+    { name = "huggingface-hub" },
+    { name = "jinja2" },
     { name = "mlx" },
     { name = "mlx", extra = ["cpu"], marker = "sys_platform == 'linux'" },
     { name = "numpy" },
-]
-
-[package.optional-dependencies]
-server = [
-    { name = "huggingface-hub" },
-    { name = "jinja2" },
     { name = "tokenizers" },
 ]
 
@@ -100,14 +96,13 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "huggingface-hub", marker = "extra == 'server'", specifier = ">=1" },
-    { name = "jinja2", marker = "extra == 'server'", specifier = ">=3.1.6" },
+    { name = "huggingface-hub", specifier = ">=1" },
+    { name = "jinja2", specifier = ">=3.1.6" },
     { name = "mlx", specifier = "==0.32.5" },
     { name = "mlx", extras = ["cpu"], marker = "sys_platform == 'linux'", specifier = "==0.32.5" },
     { name = "numpy", specifier = ">=2" },
-    { name = "tokenizers", marker = "extra == 'server'", specifier = ">=0.23" },
+    { name = "tokenizers", specifier = ">=0.23" },
 ]
-provides-extras = ["server"]
 
 [package.metadata.requires-dev]
 dev = [
