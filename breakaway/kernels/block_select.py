@@ -31,9 +31,7 @@ _SOURCE = """
         uint key = 0xFFFFFFFFu;
         if (idx < NB) {
             float v = -s[idx];
-            if (metal::isnan(v)) {
-                key = 0xFFFFFFFFu;
-            } else {
+            if (!metal::isnan(v)) {
                 uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
                 key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
             }
