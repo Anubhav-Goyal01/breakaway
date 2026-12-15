@@ -17,10 +17,10 @@ dependencies = [
     "mlx==0.32.5",
     # On Linux the mlx wheel has no backend of its own; the cpu extra adds it (used by CI).
     "mlx[cpu]==0.32.5; sys_platform == 'linux'",
-    "numpy>=2",  # host tables are memory maps (breakaway.tables)
-    "tokenizers>=0.23",
-    "jinja2>=3.1.6",  # 3.1.6 closes known sandbox escapes in chat templates
-    "huggingface-hub>=1",
+    "numpy>=2,<3",  # host tables are memory maps (breakaway.tables)
+    "tokenizers>=0.23,<1",  # 1.0 drops Tokenizer.encode
+    "jinja2>=3.1.6,<4",  # 3.1.6 closes known sandbox escapes in chat templates
+    "huggingface-hub>=1,<3",
 ]
 
 [dependency-groups]
