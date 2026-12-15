@@ -158,13 +158,13 @@ class GatedDeltaNet(nn.Module):
                 record_steps(state, "state", steps[0])
             return self.out_proj(out)
         conv_in, state.conv, q, k, v = self.prep(src, mixed, past)
-        if keeping_steps():
+        if keep:
             record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
 
         beta = mx.sigmoid(b)
         decay = mx.exp(-mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(a + self.dt_bias))
 
-        if keeping_steps():
+        if keep:
             # Per row, the same arithmetic as one-token steps.
             rule = delta_rule_steps_kernel if self.use_kernels else partial(delta_rule, steps=True)
             out, state.state, steps = rule(q, k, v, decay, beta, state.state)
@@ -211,6 +211,10 @@ def delta_rule(q, k, v, decay, beta, state, steps: bool = False):
     return mx.stack(ys, axis=1), state
 
 
+def _rope(self, x: mx.array, offset: int) -> mx.array:
+    return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
+
+
 class Indexer(nn.Module):
     """Scores blocks of past tokens so QSA attends to the best ones only."""
 
@@ -225,8 +229,7 @@ class Indexer(nn.Module):
         self.budget, self.r = c.indexer_budget, c.indexer_compress_ratio
         self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
 
-    def rope(self, x: mx.array, offset: int) -> mx.array:
-        return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
+    rope = _rope
 
     def _add_keys(self, raw_k: mx.array, st: AttentionState, L: int) -> mx.array:
         S, r = raw_k.shape[1], self.r
@@ -374,8 +377,7 @@ class Attention(nn.Module):
         self.scale = c.head_dim**-0.5
         self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
 
-    def rope(self, x: mx.array, offset: int) -> mx.array:
-        return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
+    rope = _rope
 
     def allocate(self, st: AttentionState, capacity: int, batch: int, dtype) -> None:
         """Every buffer for `capacity` positions (the runtime grows them later)."""
@@ -683,9 +685,10 @@ class NGramEmbedding(nn.Module):
         self.ngram_embedding = [QEmbedding(rows, dims, c.group_size, c.bits, host=True) for rows in table_rows]
         self.n, self.heads, self.eos = c.ngram_size, c.heads_per_ngram, c.eos_token_id
         seed = ngram.layer_seed(c.ngram_seed, ple_index)
-        self._mults = mx.array(ngram.multipliers(c.vocab_size, c.ngram_size, seed), dtype=mx.int64)
+        mults = ngram.multipliers(c.vocab_size, c.ngram_size, seed)
+        self._mults = mx.array(mults, dtype=mx.int64)
         self._rows = mx.array(table_rows, dtype=mx.int64)
-        self._np_mults = np.array(ngram.multipliers(c.vocab_size, c.ngram_size, seed), dtype=np.int64)
+        self._np_mults = np.array(mults, dtype=np.int64)
         self._np_rows = np.array(table_rows, dtype=np.int64)
 
     def rows(self, ids: mx.array, st: PLEState) -> mx.array:
