@@ -973,7 +973,8 @@ def load_engine(args) -> Engine:
 
 
 def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
-    """Runs jobs one at a time; make_engine() is called here, on this thread."""
+    """Runs jobs one at a time; make_engine() is called here, on this thread. A None
+    job stops it (stop(server)), and the engine goes with it."""
     try:
         engine = make_engine()
     except Exception as e:  # noqa: BLE001 - reported to the main thread
@@ -990,6 +991,8 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
     ready["event"].set()
     while True:
         job = jobs.get()
+        if job is None:
+            return
         try:
             _run_job(engine, job, eos)
         except Exception as e:  # noqa: BLE001 - _run_job has already ended the job (its finally); keep the worker alive
@@ -1375,6 +1378,15 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
     log = getattr(args, "log", None)
     server.log, server.log_lock = (open(log, "a") if log else None), threading.Lock()
     return server
+
+
+def stop(server, timeout: float = 60.0) -> None:
+    """Stop a server from serve(): no new requests, then the worker after the job it is
+    running, so its engine (the slots' caches) is freed."""
+    server.shutdown()
+    server.server_close()
+    server.jobs.put(None)
+    server.worker.join(timeout)
 
 
 def main(argv=None):
