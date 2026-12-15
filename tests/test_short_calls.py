@@ -279,7 +279,7 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head):
     replies were decoded. It gives the tokens, rounds and acceptances of the stream
     functions fed the same pieces directly, so the head's pending row survives the
     pieces and the restores (a misaligned row would only lower acceptance)."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
     from breakaway.speculative import Stats, feed, speculative_greedy_stream
 
     ids = eval_ids()[:40]
@@ -290,7 +290,7 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head):
             _, pending = feed(exact, mtp_head, x[:, a:b], cache, head_cache, pending)
         want = Stats()
         tokens = list(speculative_greedy_stream(exact, mtp_head, x[:, 39:], cache, head_cache, stats=want, n=48, pending=pending))
-        engine = Engine(exact, mtp_head, max_len=4096)
+        engine = PrefixCache(exact, mtp_head, max_len=4096)
         if first:
             s, _ = engine.start(first, 32, 0.0, 0, 1.0, 0)
             list(s)
@@ -344,18 +344,18 @@ def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, 
 
 
 def test_the_server_at_depth_2_emits_plain_greedys_tokens(exact, mtp_head):
-    """Engine(depth=2): two chained guesses a round; the reply is plain greedy's."""
-    from breakaway.prefix_cache import Engine
+    """PrefixCache(depth=2): two chained guesses a round; the reply is plain greedy's."""
+    from breakaway.prefix_cache import PrefixCache
 
-    engine = Engine(exact, mtp_head, max_len=4096, depth=2)
+    engine = PrefixCache(exact, mtp_head, max_len=4096, depth=2)
     ids = eval_ids()[:2116]
     stream, _ = engine.start(ids, 96, 0.0, 0, 1.0, 0)
     assert list(stream) == _greedy_after(exact, ids, 96)
 
 
 def test_the_server_takes_depth_1_or_2():
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     for bad in (3, "auto"):
         with pytest.raises(ValueError):
-            Engine(None, None, depth=bad)
+            PrefixCache(None, None, depth=bad)

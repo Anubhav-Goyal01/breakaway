@@ -23,11 +23,11 @@ class _Slot:
     head_cache: object
     empty: _Entry
     entries: list = field(default_factory=list)
-    used: int = 0  # when it last served a request (Engine.clock)
+    used: int = 0  # when it last served a request (PrefixCache.clock)
     max_len: int = 0  # positions its cache holds
 
 
-class Engine:
+class PrefixCache:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
     def __init__(self, model, head=None, max_len=65536, snapshots=8, chunk=None, slots=2, route_after=8192,
@@ -276,7 +276,7 @@ class Engine:
                                             pending=pending, depth=self.depth)
 
 
-def load_engine(args) -> Engine:
+def load_engine(args) -> PrefixCache:
     import mlx.core as mx
 
     from breakaway.load import load
@@ -289,7 +289,7 @@ def load_engine(args) -> Engine:
         from breakaway.models.qwen4.mtp import load_mtp
 
         head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
-    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots,
+    engine = PrefixCache(model, head, args.max_len, args.snapshots, slots=args.slots,
                     depth=int(getattr(args, "depth", "1")),
                     route_after=args.route_after, slot_lens=args.slot_lens, held_cap=args.held_cap or None)
     engine.keep_windows = getattr(args, "log_divergence", False)

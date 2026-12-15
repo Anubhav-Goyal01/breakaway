@@ -250,9 +250,9 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
     after that one's whole reply was decoded, and gives the tokens of a run that fed
     the same pieces with nothing decoded in between."""
     from breakaway import speculative as sp
-    from breakaway.prefix_cache import Engine, _Entry
+    from breakaway.prefix_cache import PrefixCache, _Entry
 
-    engine = Engine(qwen4, head, max_len=8192)
+    engine = PrefixCache(qwen4, head, max_len=8192)
     first = _ids(chat, "Name three rivers in Europe.", enable_thinking=False)
     stream, hit = engine.start(first, 40, 0.0, 0, 1.0, 0)
     reply = list(stream)
@@ -279,11 +279,11 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
 
 @pytest.fixture(scope="module")
 def server(qwen4, head, qwen4_path):
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
     from breakaway.server import serve, stop
 
     args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8, verbose=False)
-    srv = serve(args, make_engine=lambda: Engine(qwen4, head, 8192))
+    srv = serve(args, make_engine=lambda: PrefixCache(qwen4, head, 8192))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
     stop(srv)  # the worker and its two-slot engine too, not only the HTTP side
@@ -374,11 +374,11 @@ def test_prefix_cache_reuses_a_shared_start(qwen4, head, chat):
     earlier one (not all of it) restores the last multiple inside the shared part,
     and gives the tokens of the same pieces fed directly."""
     from breakaway import speculative as sp
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
     a, b = ids[:100], ids[:70] + ids[200:230]
-    engine = Engine(qwen4, head, max_len=4096, chunk=32)
+    engine = PrefixCache(qwen4, head, max_len=4096, chunk=32)
     s, hit = engine.start(a, 8, 0.0, 0, 1.0, 0)
     list(s)
     assert hit == 0 and [len(e.ids) for e in engine.entries] == [32, 64, 96, 99]
@@ -561,14 +561,14 @@ def test_assembler_tool_calls_after_thinking_first_and_twice(chat):
 
 
 def test_prefix_cache_evicts_turn_ends_before_chunk_snapshots(qwen4):
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
-    engine = Engine(qwen4, None, max_len=4096, snapshots=3, chunk=32)
+    engine = PrefixCache(qwen4, None, max_len=4096, snapshots=3, chunk=32)
     for n in (40, 50, 70):  # one conversation growing: ends at 39, 49, 69; multiples 32, 64
         list(engine.start(ids[:n], 1, 0.0, 0, 1.0, 0)[0])
     assert [len(e.ids) for e in engine.entries] == [32, 64, 69]
-    engine = Engine(qwen4, None, max_len=4096, snapshots=0, chunk=32)
+    engine = PrefixCache(qwen4, None, max_len=4096, snapshots=0, chunk=32)
     list(engine.start(ids[:40], 1, 0.0, 0, 1.0, 0)[0])
     assert engine.entries == []
 
@@ -579,10 +579,10 @@ def test_a_side_request_leaves_the_conversation_warm(qwen4, head, slots):
     conversation's next turn: with two cache slots the side request takes the
     other slot and the next turn restores the first turn's prompt; with one, the
     side request rewrote it and the turn starts cold."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
-    engine = Engine(qwen4, head, max_len=4096, slots=slots)
+    engine = PrefixCache(qwen4, head, max_len=4096, slots=slots)
     for prompt, want_hit, want_slot in ((ids[:300], 0, 0), (ids[1000:1200], 0, 1), (ids[:450], 299, 0)):
         s, hit = engine.start(prompt, 8, 0.0, 0, 1.0, 0)
         list(s)
@@ -621,10 +621,10 @@ def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
     (here cold: hit 0),
     and the conversation's next turn is still warm. Below route_after, a request
     that diverges late stays in the slot."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
-    engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=16)  # routing, not eviction: keep every chunk snapshot
+    engine = PrefixCache(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=16)  # routing, not eviction: keep every chunk snapshot
     main, sub = ids[:900], ids[:128] + ids[1500:1700]
     late = ids[:960] + ids[2000:2100]  # leaves the conversation at 960 (a chunk multiple): loses 39 cached tokens
     for prompt, want_hit, want_slot in ((main, 0, 0), (sub, 0, 1), (ids[:1000], 899, 0), (late, 960, 0)):
@@ -639,7 +639,7 @@ def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat
     Qwen's early-exit text and "</think>" itself, and the model answers. Which
     answer is not pinned: right after the forced close the first answer token is a
     near-tie, where prefill and decode of the same text round differently, so token
-    identity with any reference would test rounding. Engine.resume's state is tested below."""
+    identity with any reference would test rounding. PrefixCache.resume's state is tested below."""
     budget = 48
     body = {"model": "qwen4", "max_tokens": 160, "temperature": 0, "thinking": {"type": "enabled", "budget_tokens": budget},
             "messages": [{"role": "user", "content": "Is 391 a prime number? Think it through."}]}
@@ -654,7 +654,7 @@ def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat
 
 
 def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path):
-    """Engine.resume after a closed stream, fed the tokens the stream would have
+    """PrefixCache.resume after a closed stream, fed the tokens the stream would have
     produced next, gives exactly the uninterrupted greedy continuation: the cache
     and the head were left at the last yielded token, and the fed tokens land
     after it. With nothing extra fed it simply goes on.
@@ -664,7 +664,7 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
     a near-tie: up to the first token that differs they are equal, and at it plain
     greedy's top-1 minus top-2 logit is within this checkpoint's frozen margin
     (floor_dir/guess_check_margin.json)."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     from .reference import floor_dir
 
@@ -681,7 +681,7 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
         return (top2.max() - top2.min()).item()
 
     ids = eval_ids()[:700]
-    engine = Engine(qwen4, head, max_len=4096)
+    engine = PrefixCache(qwen4, head, max_len=4096)
     # Up to 90 tokens no pick after the cut is a near tie that the order of rounds could flip.
     N = 90
     s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
@@ -713,11 +713,11 @@ def test_resume_without_the_head_goes_on_exactly(qwen4_with):
     resume after a thinking cut must not feed it again. Exact short calls, so the resumed
     run is the uninterrupted one token for token. Fed 1 and 3: the server feeds the close
     of thinking; with nothing fed the cache can't go on (it reports None: reread)."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     exact = qwen4_with(exact_short_calls=True)
     ids = eval_ids()[:700]
-    engine = Engine(exact, None, max_len=4096)
+    engine = PrefixCache(exact, None, max_len=4096)
     N = 90
     s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
     whole = list(s)
@@ -746,11 +746,11 @@ def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with, mtp_path):
     Qwen4Options.exact_short_calls)."""
 
     from breakaway.models.qwen4.mtp import load_mtp
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     exact = qwen4_with(exact_short_calls=True)
     ids = eval_ids()[:700]
-    engine = Engine(exact, load_mtp(exact, mtp_path, bits=4), max_len=4096)
+    engine = PrefixCache(exact, load_mtp(exact, mtp_path, bits=4), max_len=4096)
     N = 90
     s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
     whole = list(s)
@@ -795,10 +795,10 @@ def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
     stay spread over it, the shortest included, so a later prompt that shares only
     its start (a compacted conversation: the same system prompt and tools) still
     finds a snapshot near where they part, not none."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
-    engine = Engine(qwen4, head, max_len=4096, snapshots=6, chunk=64, slots=1)
+    engine = PrefixCache(qwen4, head, max_len=4096, snapshots=6, chunk=64, slots=1)
     s, _ = engine.start(ids[:1500], 2, 0.0, 0, 1.0, 0)
     list(s)
     s.close()
@@ -815,10 +815,10 @@ def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
     """--slot-lens: a long slot for the conversation, a short one for side
     requests. A request goes to the short slot only if its prompt and reply fit
     there; a longer one stays in the long slot even when it is unrelated."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
-    engine = Engine(qwen4, head, chunk=64, slot_lens=[2048, 512])
+    engine = PrefixCache(qwen4, head, chunk=64, slot_lens=[2048, 512])
     assert engine.max_len == 2048 and [s.max_len for s in engine.slots] == [2048, 512]
     # The conversation; an unrelated short request; another (the short slot again,
     # not the conversation's); the conversation goes on, still warm.
@@ -850,10 +850,10 @@ def test_a_pinned_snapshot_at_the_system_prompt_end_is_kept(qwen4, head):
     tools, outside the eviction count: a later prompt sharing just that start (a
     compacted Claude Code conversation) restores all of it, not the chunk
     multiple below."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
-    engine = Engine(qwen4, head, max_len=4096, snapshots=3, chunk=64, slots=1)
+    engine = PrefixCache(qwen4, head, max_len=4096, snapshots=3, chunk=64, slots=1)
     s, _ = engine.start(ids[:1500], 2, 0.0, 0, 1.0, 0, pin=301)
     list(s)
     s.close()
@@ -869,10 +869,10 @@ def test_a_rewind_stays_in_its_slot(qwen4, head):
     """A conversation cut back (a rewind, an edited earlier turn) loses more than
     route_after cached tokens, but the other slot holds none of its start: moving
     would reread all of it, so it stays and reuses the start it has."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
-    engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=32)  # routing, not eviction
+    engine = PrefixCache(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=32)  # routing, not eviction
     side = ids[1000:1100]  # an unrelated request (another start): takes the other slot
     # The conversation is the most recent: the other slot is the least recently used.
     for prompt, want_hit, want_slot in ((ids[:1500], 0, 0), (side, 0, 1), (ids[:1510], 1499, 0), (ids[:900] + ids[2000:2050], 896, 0)):
@@ -888,7 +888,7 @@ def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4
     held_cap, the conversation's slot gives back rows down to its longest snapshot
     that fits, keeps its pin, and the conversation's next turn starts from there
     and decodes what a cold engine does."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
     for m in (qwen4, head):  # rows come in grow_by steps: small ones, so a 4K slot grows and shrinks
         monkeypatch.setattr(m, "grow_by", 256)
@@ -896,7 +896,7 @@ def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4
     other = ids[::-1]  # the subagent's own text after the shared start
     main = ids[:2250]
     sub = [ids[:64] + other[:236], ids[:64] + other[:636], ids[:64] + other[:1266]]
-    engine = Engine(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=8, held_cap=3072)
+    engine = PrefixCache(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=8, held_cap=3072)
 
     def run(prompt, eng=engine, n=4):
         s, hit = eng.start(prompt, n, 0.0, 0, 1.0, 0, pin=301 if prompt[:301] == ids[:301] else None, reserve=n)
@@ -918,7 +918,7 @@ def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4
     back = main + other[1500:1550]  # the conversation's next turn
     hit, out = run(back, n=8)
     assert (engine.last["slot"], hit) == (0, cut[0]["tokens"]), engine.last
-    cold = Engine(qwen4, head, max_len=4096, chunk=64, snapshots=8, slots=1)
+    cold = PrefixCache(qwen4, head, max_len=4096, chunk=64, snapshots=8, slots=1)
     assert out == run(back, cold, n=8)[1]
 
 
@@ -926,7 +926,7 @@ def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4
 
 
 class _FakeEngine:
-    """The worker's view of an Engine: start() streams `reply` then <|im_end|>. hold: start() waits until the
+    """The worker's view of a PrefixCache: start() streams `reply` then <|im_end|>. hold: start() waits until the
     request's cancel event is set (a long prefill) and records that it was cancelled. bad_last: reading .last
     raises that many times (a failure in the per-request numbers)."""
 
@@ -1121,9 +1121,9 @@ def test_a_client_gone_while_tokens_flow_stops_the_reply(chat, qwen4_path):
 
 
 def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
-    engine = Engine(qwen4, head, 8192, chunk=256)
+    engine = PrefixCache(qwen4, head, 8192, chunk=256)
     ids = chat.encode([{"role": "user", "content": "word " * 900}])
     cancel = threading.Event()
     cancel.set()
@@ -1136,9 +1136,9 @@ def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
 
 def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, head, chat):
     """A job whose client left while it was queued changes nothing in the warm conversation's slot."""
-    from breakaway.prefix_cache import Engine
+    from breakaway.prefix_cache import PrefixCache
 
-    engine = Engine(qwen4, head, 4096, chunk=256, slots=1)
+    engine = PrefixCache(qwen4, head, 4096, chunk=256, slots=1)
     warm = chat.encode([{"role": "user", "content": "word " * 900}])
     stream, _ = engine.start(warm, 4, 0.0, 0, 1.0, 0)
     list(stream)

@@ -45,7 +45,7 @@ class Job:
     think_budget: int | None = None
     think_end: int | None = None
     think_close: tuple = ()
-    pin: int | None = None  # Engine.start's pin: where the system prompt and tools end
+    pin: int | None = None  # PrefixCache.start's pin: where the system prompt and tools end
     events: queue.Queue = field(default_factory=queue.Queue)
     cancel: threading.Event = field(default_factory=threading.Event)
 
