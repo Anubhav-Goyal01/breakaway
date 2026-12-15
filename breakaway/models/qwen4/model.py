@@ -447,7 +447,10 @@ class Attention(nn.Module):
             p = self.q_proj
             out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
             nq, nk = self.q_proj.weight.shape[0], self.k_proj.weight.shape[0]
-            return mx.split(out, [nq, nq + nk, nq + 2 * nk], axis=-1)
+            q, k, v, qk = mx.split(out, [nq, nq + nk, nq + 2 * nk], axis=-1)
+            # Checking guesses, the indexer computes its product per row (_decode: rows_apart),
+            # which a several-row product does not give bit for bit (measured: other tokens).
+            return q, k, v, (None if keeping_steps() and x.size > x.shape[-1] else qk)
         return self.q_proj(x), self.k_proj(x), self.v_proj(x), None
 
     def _qkv(self, x, offset, proj=None):
