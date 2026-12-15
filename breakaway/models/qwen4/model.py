@@ -52,7 +52,7 @@ class Qwen4Options:
     compile_decode: bool = True
     # Positions per compiled variant of the decode step above the indexer budget.
     decode_band: int = 8192
-    # Calls of 2 to 4 tokens give each token exactly what a one-token call gives, so
+    # Calls of 2 to 16 tokens give each token exactly what a one-token call gives, so
     # checked guesses match plain greedy output. Slower: some weights are read once per row.
     exact_short_calls: bool = False
     stack_projections: bool = True
