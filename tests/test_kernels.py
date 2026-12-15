@@ -457,3 +457,39 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
         for a, b in zip(*runs):
             assert a.dtype == b.dtype and a.shape == b.shape
             assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("n_sel", [512, 2048])
+@pytest.mark.parametrize("S", [2, 3, 5])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled):
+    """Attention._attend_selected_rows (S queries as batch entries, one gather and
+    one attention) equals one _attend_selected call per query, concatenated, bit
+    for bit: below and above MLX's 1,024-key switch to its two-pass kernel, in and
+    out of mx.compile, with unselected slots masked."""
+    import types
+
+    from breakaway.models.qwen4.model import Attention
+
+    mx.random.seed(n_sel + S)
+    H, n_kv, D, T = 16, 2, 256, 4096
+    att = types.SimpleNamespace(n_kv=n_kv, scale=D**-0.5)
+    q = mx.random.normal((1, H, S, D)).astype(mx.bfloat16)
+    keys = mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16)
+    values = mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16)
+    tok = mx.random.randint(0, T, (1, S, n_sel))
+    valid = mx.random.uniform(shape=(1, S, n_sel)) < 0.9
+
+    def per_row(q, keys, values, tok, valid):
+        return mx.concatenate(
+            [Attention._attend_selected(att, q[:, :, i : i + 1], keys, values, tok[:, i : i + 1], valid[:, i : i + 1])
+             for i in range(S)], axis=2)
+
+    def rows(q, keys, values, tok, valid):
+        return Attention._attend_selected_rows(att, q, keys, values, tok, valid)
+
+    if compiled:
+        per_row, rows = mx.compile(per_row), mx.compile(rows)
+    a, b = per_row(q, keys, values, tok, valid), rows(q, keys, values, tok, valid)
+    assert a.shape == b.shape == (1, H, S, D) and a.dtype == b.dtype
+    assert mx.array_equal(a, b).item()

@@ -479,7 +479,9 @@ class Attention(nn.Module):
             )
         elif S == 1:
             out = self._attend_selected(q, st.keys, st.values, *selection)
-        else:  # each token gathers its own selection
+        elif B == 1:  # each token gathers its own selection: the tokens as batch entries, one gather and one attention
+            out = self._attend_selected_rows(q, st.keys, st.values, *selection)
+        else:
             tok, valid = selection
             out = mx.concatenate(
                 [self._attend_selected(q[:, :, i : i + 1], st.keys, st.values, tok[:, i : i + 1], valid[:, i : i + 1])
@@ -488,6 +490,23 @@ class Attention(nn.Module):
             )
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
         return self.o_proj(out * mx.sigmoid(gate))
+
+    def _attend_selected_rows(self, q, keys, values, tok, valid):
+        """_attend_selected for each of S queries (batch 1), each over its own
+        selection, in one gather and one attention call: the S queries become S
+        batch entries. MLX's attention kernels work per (batch entry, kv head), and
+        which kernel and block count it picks depends on the key count, head counts
+        and head size, not the batch (scaled_dot_product_attention.cpp, MLX
+        v0.32.5), so each row is what its own call gives, bit for bit."""
+        _, _, T, D = keys.shape
+        first = index_range(0, self.n_kv * T, T).reshape(1, -1, 1)
+        rows = first + tok[0][:, None, :]  # (S, n_kv, n_sel)
+        k = mx.take(keys.reshape(-1, D), rows, axis=0)
+        v = mx.take(values.reshape(-1, D), rows, axis=0)
+        out = mx.fast.scaled_dot_product_attention(
+            q.transpose(2, 1, 0, 3), k, v, scale=self.scale, mask=valid[0][:, None, None, :]
+        )
+        return out.transpose(2, 1, 0, 3)  # (1, heads, S, head_dim)
 
     def _attend_selected(self, q, keys, values, tok, valid):
         """One query: gather only the selected positions' keys and values."""
