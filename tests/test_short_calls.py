@@ -265,13 +265,6 @@ def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mt
     assert list(again) == plain[k : k + 16]
 
 
-def _story_ids(qwen4_path):
-    from breakaway.chat import ChatFormat
-
-    chat = ChatFormat(qwen4_path)
-    return chat.encode([{"role": "user", "content": "Write a long story about a lighthouse keeper and a storm."}], enable_thinking=False)
-
-
 def _greedy_after(model, ids, n):
     from breakaway.engine import prefill
     from breakaway.speculative import greedy_stream
@@ -279,77 +272,6 @@ def _greedy_after(model, ids, n):
     cache = model.make_cache(4096)
     prefill(model, mx.array(ids[:-1])[None], cache)
     return list(greedy_stream(model, mx.array(ids[-1:])[None], cache, n=n))
-
-
-# Round costs, in plain steps, that make speculation lose or win for sure: the verdict
-# itself (Engine._losing on round logs) is tested without a GPU in test_server.py. Measured
-# on the story prompt, the gain sat at 0.97 to 1.08 against the 0.95 line, so a calibrated
-# r0 made these tests flip with whatever else the suite had run (F9).
-_LOSES = {"greedy": [(0, 6.0)], "sample": [(0, 6.0)]}
-_WINS = {"greedy": [(0, 0.5)], "sample": [(0, 0.5)]}
-
-
-def _engine(exact, mtp_head, r0):
-    from breakaway.server import Engine
-
-    engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
-    engine.r0_points = r0
-    return engine
-
-
-def test_server_falls_back_to_plain_decoding_where_guesses_miss(exact, mtp_head, qwen4_path):
-    """Speculation judged losing (r0 forced): the server's stream goes plain for 256
-    tokens, tries speculation again, goes plain for 512, and still gives plain greedy's
-    tokens (fed with the same call boundaries)."""
-    ids = _story_ids(qwen4_path)
-    engine = _engine(exact, mtp_head, _LOSES)
-    stream, _ = engine.start(ids, 1100, 0.0, 0, 1.0, 0)
-    got = list(stream)
-    at = [k for _, k in engine.stats.switches]
-    assert len(at) >= 3 and at[1] - at[0] == 256 and (len(at) == 3 or at[3] - at[2] == 512), at
-    assert got == _greedy_after(exact, ids, 1100)
-
-
-def test_a_stall_or_an_idle_gpu_keeps_the_tokens(exact, mtp_head):
-    """A 2 s stall in a run where speculation wins, and a request that starts after the
-    GPU sat idle (a client's tool running): plain greedy's tokens throughout. That the
-    verdict ignores a stall and a slowed clock: test_server.test_losing_reads_acceptance_and_round_times."""
-    import time
-
-    engine = _engine(exact, mtp_head, _WINS)
-    ids = eval_ids()[:2116]
-    stream, _ = engine.start(ids, 400, 0.0, 0, 1.0, 0)
-    got = []
-    for i, t in enumerate(stream):
-        got.append(t)
-        if i == 100:
-            time.sleep(2)
-    assert got == _greedy_after(exact, ids, 400)
-    time.sleep(5)
-    stream, _ = engine.start(ids, 300, 0.0, 0, 1.0, 0)
-    assert list(stream) == got[:300]
-
-
-def test_a_stall_right_after_going_back_to_speculation(exact, mtp_head):
-    """Speculation made to lose at first, then to win: after 256 plain tokens it
-    speculates again, a 2 s stall lands right after it does, and it keeps speculating;
-    the tokens are plain greedy's throughout."""
-    import time
-
-    ids = eval_ids()[:2116]
-    engine = _engine(exact, mtp_head, _LOSES)
-    stream, _ = engine.start(ids, 700, 0.0, 0, 1.0, 0)
-    got, stalled = [], False
-    for t in stream:
-        got.append(t)
-        switches = engine.stats.switches
-        if len(switches) == 1:
-            engine.r0_points = _WINS
-        if len(switches) == 2 and not stalled:
-            time.sleep(2)
-            stalled = True
-    assert stalled and len(engine.stats.switches) == 2, engine.stats.switches
-    assert got == _greedy_after(exact, ids, 700)
 
 
 def test_server_path_keeps_the_head_aligned(exact, mtp_head):
@@ -438,5 +360,3 @@ def test_the_server_takes_depth_1_or_2():
     for bad in (3, "auto"):
         with pytest.raises(ValueError):
             Engine(None, None, depth=bad)
-    with pytest.raises(ValueError):
-        Engine(None, None, depth=2, fallback=True)

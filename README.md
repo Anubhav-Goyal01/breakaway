@@ -57,7 +57,6 @@ In Claude Code sessions (prompts of 20K to 90K tokens, sampled), decode ran at a
 - At 32K tokens of context, speculative greedy output can differ from plain greedy output
   after some tokens (each step is checked against the model, so this is a numerics question, not
   lost quality); under investigation.
-- `--fallback` is experimental.
 - Memory: the model, its draft head, the n-gram tables (memory-mapped) and two 64K cache slots fit in
   48 GB. Smaller machines are untested.
 

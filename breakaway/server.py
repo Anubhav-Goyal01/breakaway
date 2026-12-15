@@ -27,13 +27,8 @@ of it, or with none, to the least recently used, so an unrelated request (a
 client's side request) leaves the other slot's conversation warm. Within a slot a
 snapshot is lost once its tokens are rewritten.
 
-With --fallback (off by default), speculation is judged every 16 rounds from its
-last 64: acceptance and the rounds' own times against a round's calibrated cost
-in plain steps (speculative.round_gain). Below break-even it goes plain for 256
-tokens, then tries again; each further fallback doubles the stretch, up to 1,024.
-
 --log FILE appends one JSON line of numbers per request (prompt size, cache hit,
-time to first token, tokens per second, acceptance, switches, tool calls that did
+time to first token, tokens per second, acceptance, tool calls that did
 not parse, status); never bodies or headers.
 """
 
@@ -501,7 +496,7 @@ class _Slot:
 class Engine:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
-    def __init__(self, model, head=None, max_len=65536, snapshots=8, chunk=None, slots=2, fallback=False, route_after=8192,
+    def __init__(self, model, head=None, max_len=65536, snapshots=8, chunk=None, slots=2, route_after=8192,
                  slot_lens=None, held_cap=None, depth=1):
         import mlx.core as mx
 
@@ -509,17 +504,10 @@ class Engine:
 
         self.mx, self.model, self.head = mx, model, head
         self.max_len, self.keep, self.chunk = max_len, snapshots, chunk or PREFILL_CHUNK
-        # Off by default: judged by wall time, it misfired in all 13 Claude Code
-        # requests where it fired (each switched back at its first check; each
-        # request starts after the GPU idled while a tool ran) and stuck in plain
-        # for 3,680 tokens of one reply (requests-session.jsonl).
-        self.fallback, self.route_after = fallback, route_after
-        # Guesses the head chains a round, 1 or 2. The fallback's verdict (round_gain) reads
-        # depth-1 rounds only.
+        self.route_after = route_after
+        # Guesses the head chains a round, 1 or 2.
         if depth not in (1, 2):
             raise ValueError(f"depth: 1 or 2, not {depth!r}")
-        if depth != 1 and fallback:
-            raise ValueError("fallback judges depth-1 rounds only: use depth 1 with it")
         self.depth = depth
         self.keep_windows = False  # _divergence: keep the tokens around the split (--log-divergence)
         # slot_lens: each slot's length, for slots of different sizes (one long for the
@@ -534,9 +522,6 @@ class Engine:
         # rows, least recently used first, down to their longest snapshot that fits.
         self.held_cap = held_cap
         self.slot, self.clock, self.last = self.slots[0], 0, {}
-        # Until calibrate(): a round costs one plain step, so speculation never loses.
-        self.plain_points = {"greedy": [(0, float("nan"))], "sample": [(0, float("nan"))]}
-        self.r0_points = {"greedy": [(0, 1.0)], "sample": [(0, 1.0)]}
 
     def _new_slot(self, n: int) -> _Slot:
         cache = self.model.make_cache(n)
@@ -757,7 +742,7 @@ class Engine:
             self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin))
             a = b
         self._evict()
-        return self._stream(P, x[:, P - 1 :], n, temperature, top_k, top_p, seed, pending), hit
+        return self._stream(x[:, P - 1 :], n, temperature, top_k, top_p, seed, pending), hit
 
     def resume(self, position: int, tokens: list, n: int, temperature: float, top_k: int, top_p: float, seed: int):
         """A stream that goes on from where the last one was closed: the cache (and
@@ -765,11 +750,11 @@ class Engine:
         rest of tokens are fed after it, then decoding goes on from the last.
         position: the length of the text so far, tokens included. The worker uses
         it to close thinking that ran over its budget without rereading the
-        thinking. None when the head may be behind (a fallback stream switched)."""
+        thinking. None when the head may be behind."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
-        if self.head and (self.fallback or self.stats.switches or self.stats.pending is None):
+        if self.head and self.stats.pending is None:
             return None
         # A closed speculative stream rolls back to before tokens[0]; a plain one closed early
         # has already fed tokens[0] (its next step was queued: speculative.greedy_stream), one
@@ -788,172 +773,22 @@ class Engine:
                 prefill(self.model, x[:, :-1], self.cache, self.chunk)
         elif self.head:
             pending = self.stats.pending
-        return self._stream(position, x[:, -1:], n, temperature, top_k, top_p, seed, pending)
+        return self._stream(x[:, -1:], n, temperature, top_k, top_p, seed, pending)
 
-    def _stream(self, P: int, last, n: int, temperature: float, top_k: int, top_p: float, seed: int, pending):
+    def _stream(self, last, n: int, temperature: float, top_k: int, top_p: float, seed: int, pending):
         from breakaway import speculative as sp
 
-        mx = self.mx
         sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
-        mode = "sample" if sampling else "greedy"
-
-        def plain(prompt, n, seed, trace=None):
-            if sampling:
-                return sp.sample_stream(self.model, prompt, sampling, self.cache, seed=seed, n=n, trace=trace)
-            return sp.greedy_stream(self.model, prompt, self.cache, n=n, trace=trace)
-
         if not self.head:
-            return plain(last, n, seed)
-        self.stats = stats = sp.Stats(round_log=[])
-
-        def spec(prompt, n, seed, pending=None, fed=None):
             if sampling:
-                return sp.speculative_sample_stream(
-                    self.model, self.head, prompt, sampling, self.cache, self.head_cache, seed=seed, stats=stats, n=n,
-                    pending=pending, fed=fed, depth=self.depth,
-                )
-            return sp.speculative_greedy_stream(
-                self.model, self.head, prompt, self.cache, self.head_cache, stats=stats, n=n, pending=pending, fed=fed,
-                depth=self.depth,
-            )
-
-        trace, at, gains = {}, {}, []
-        judge = [self._losing(P, mode, stats)]  # the current speculative stretch's
-
-        def to_plain(t, done):
-            # The head is left as the closed stream left it; its pending row pairs
-            # with t. Plain for 256 tokens, then speculation is tried again; each
-            # further fallback doubles the stretch, up to 1,024.
-            at.update(t=t, pending=stats.pending)
-            gains.append(round(judge[0].gain, 3))
-            stretch = min(256 * 2 ** (len(stats.switches) // 2), 1024)  # 1, 3, 5.. switches so far: 256, 512, 1,024
-            count = iter(range(stretch - 1))
-            return plain(mx.array([[t]]), n - done, seed + len(stats.switches), trace), lambda: next(count, None) is None
-
-        def to_spec(t, done):
-            # The plain stream fed t0 (the last speculative token) and every token it
-            # yielded; the head gets their rows now, from the hidden states it kept.
-            ids = mx.array([[at["t"], *trace["tokens"]]])
-            hidden = mx.concatenate([at["pending"], *trace["hidden"][:-1]], axis=1)
-            for a in range(0, ids.shape[1], self.chunk):
-                mx.eval(self.head.forward(ids[:, a : a + self.chunk], self.head_cache, inputs=(hidden[:, a : a + self.chunk],)))
-            fed = (trace["logits"], trace["hidden"][-1])
-            judge[0] = self._losing(P + done, mode, stats)
-            return spec(None, n - done, seed + len(stats.switches), fed=fed), judge[0]
-
-        self.gains = gains  # round_gain at each fallback (the request log)
-        if not self.fallback:
-            return spec(last, n, seed, pending)
-        return sp.switching(spec(last, n, seed, pending), judge[0], to_plain, to_spec, stats, limit=64)
-
-    def _losing(self, position: int, mode: str, stats, window: int = 64, every: int = 16, margin: float = 0.05):
-        """losing() for switching: every `every` rounds, once `window` rounds have
-        run in this stretch, whether speculation's speed over plain decoding
-        (speculative.round_gain, from the rounds' own times and acceptance) is
-        below 1 - margin. Wall time against a calibrated plain step misfired in 13
-        of 27 Claude Code requests: each starts after the GPU idled while a tool ran,
-        and the first rounds after an idle run slow (requests-session.jsonl)."""
-        from breakaway.speculative import round_gain
-
-        start, last = len(stats.round_log), 0
-
-        def losing() -> bool:
-            nonlocal last
-            k = len(stats.round_log) - start
-            if k <= window or k - last < every:
-                return False
-            last = k
-            log = stats.round_log[-window - 1 :]
-            at = position + 2 * k  # about: a round gives 1 to 2 tokens
-            losing.gain = round_gain(log, self.r0(at, mode))
-            return losing.gain < 1 - margin
-
-        losing.gain = None
-        return losing
-
-    def calibrate(self, positions=(64, 2048, 16384, 32768, 49152), steps=24, rounds=96, reps=3) -> None:
-        """For with fallback: at a few positions up to max_len, r0, a speculative
-        round after an acceptance in plain steps (speculative.round_gain), greedy
-        and sampled: the median over `reps` runs of plain steps (pipelined, as
-        greedy_stream and sample_stream run them) and of rounds. The ids are
-        arbitrary (arange): plain step times do not depend on them (within 0.03 ms
-        at 2K-16K), and a round costs the same whatever it guesses."""
-        from breakaway import speculative as sp
-
-        # 8 warm-up steps, the timed ones, then 8 more the stream must still queue:
-        # a pipelined stream's last steps come free (nothing is queued after them),
-        # and timing them read plain steps ~3% fast (stream-drift.log).
-        mx, n = self.mx, steps + 16
-        positions = [p for p in positions if p + 2 * rounds + n < self.max_len]
-        self.plain_points, self.r0_points = {"greedy": [], "sample": []}, {"greedy": [], "sample": []}
-        self.calibration = []  # (position, mode, plain ms, round ms, acceptance) per run
-        size = max(positions) + 2 * rounds + n + 2
-        cache, head_cache = self.model.make_cache(size), self.head.make_cache(size)
-        ids = mx.arange(1000, 1000 + max(positions))[None] % self.model.vocab_size
-        a, pending = 0, None
-        for p in positions:  # one cache pair: feed up to p, measure from snapshots there, go on feeding
-            _, pending = sp.feed(self.model, self.head, ids[:, a:p], cache, head_cache, pending, self.chunk)
-            snap, head_snap, a = self.model.snapshot(cache), self.head.snapshot(head_cache), p
-            plain, rnd = {"greedy": [], "sample": []}, {"greedy": [], "sample": []}
-            for _ in range(reps):
-                for mode in plain:
-                    self.model.restore(cache, snap)
-                    one = mx.array([[1000]])
-                    stream = sp.sample_stream(self.model, one, sp.Sampling(), cache, n=n) if mode == "sample" else (
-                        sp.greedy_stream(self.model, one, cache, n=n))
-                    for _ in range(8):  # warm up
-                        next(stream)
-                    t0 = time.perf_counter()
-                    for _ in range(steps):
-                        next(stream)
-                    plain[mode].append((time.perf_counter() - t0) / steps * 1e3)
-                    stream.close()
-
-                    self.model.restore(cache, snap)
-                    self.head.restore(head_cache, head_snap)
-                    st = sp.Stats(round_log=[])
-                    if mode == "sample":
-                        stream = sp.speculative_sample_stream(self.model, self.head, one, sp.Sampling(), cache, head_cache,
-                                                              stats=st, pending=pending)
-                    else:
-                        stream = sp.speculative_greedy_stream(self.model, self.head, one, cache, head_cache, stats=st, pending=pending)
-                    for _ in stream:
-                        if len(st.round_log) >= rounds + 8:  # 8 more queued after the timed ones
-                            break
-                    stream.close()
-                    log = st.round_log[8:rounds]
-                    after_ok = [t1 - t0 for (t0, prev), (t1, _) in zip(log, log[1:]) if prev]
-                    if len(after_ok) < 8:
-                        raise RuntimeError(f"calibration at {p}: {len(after_ok)} accepted rounds to time, need 8")
-                    rnd[mode].append(statistics.median(after_ok) * 1e3)
-                    self.calibration.append((p, mode, plain[mode][-1], rnd[mode][-1], sum(ok for _, ok in log) / len(log)))
-            for mode in plain:
-                pm, rm = statistics.median(plain[mode]), statistics.median(rnd[mode])
-                self.plain_points[mode].append((p, pm))
-                self.r0_points[mode].append((p, rm / pm))
-            self.model.restore(cache, snap)
-            self.head.restore(head_cache, head_snap)
-        del cache, head_cache
-        mx.clear_cache()
-
-    @staticmethod
-    def _interpolate(pts, position: int) -> float:
-        """Linear between calibrated points; held flat outside them (beyond the
-        indexer budget, attention reads a fixed number of rows)."""
-        if position <= pts[0][0]:
-            return pts[0][1]
-        for (p0, m0), (p1, m1) in zip(pts, pts[1:]):
-            if position <= p1:
-                return m0 + (m1 - m0) * (position - p0) / (p1 - p0)
-        return pts[-1][1]
-
-    def plain_ms(self, position: int, mode: str = "greedy") -> float:
-        """A plain step's time at `position` (calibrated)."""
-        return self._interpolate(self.plain_points[mode], position)
-
-    def r0(self, position: int, mode: str = "greedy") -> float:
-        """A speculative round after an acceptance, in plain steps, at `position` (calibrated)."""
-        return self._interpolate(self.r0_points[mode], position)
+                return sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n)
+            return sp.greedy_stream(self.model, last, self.cache, n=n)
+        self.stats = stats = sp.Stats(round_log=[])
+        if sampling:
+            return sp.speculative_sample_stream(self.model, self.head, last, sampling, self.cache, self.head_cache,
+                                                seed=seed, stats=stats, n=n, pending=pending, depth=self.depth)
+        return sp.speculative_greedy_stream(self.model, self.head, last, self.cache, self.head_cache, stats=stats, n=n,
+                                            pending=pending, depth=self.depth)
 
 
 def load_engine(args) -> Engine:
@@ -970,14 +805,10 @@ def load_engine(args) -> Engine:
         from breakaway.models.qwen4.mtp import load_mtp
 
         head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
-    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots, fallback=args.fallback,
+    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots,
                     depth=int(getattr(args, "depth", "1")),
                     route_after=args.route_after, slot_lens=args.slot_lens, held_cap=args.held_cap or None)
     engine.keep_windows = getattr(args, "log_divergence", False)
-    if head and args.fallback:
-        engine.calibrate()
-        r0 = {m: [(p, round(r, 3)) for p, r in pts] for m, pts in engine.r0_points.items()}
-        print(f"breakaway: a round after an acceptance, in plain steps: {r0}", flush=True)
     return engine
 
 
@@ -1081,8 +912,6 @@ def _job_info(engine, think: dict, logs: list) -> dict:
                 cache_gb=round(mx.get_cache_memory() / 1e9, 2))
     if engine.head is not None:
         info.update(rounds=sum(x["rounds"] for x in logs), accepted=sum(x["accepted"] for x in logs),
-                    fell_back_at=logs[0]["fell_back_at"], switches=sum((x["switches"] for x in logs), []),
-                    gains=sum((x["gains"] for x in logs), []),
                     **_round_times(sum((x["round_log"] for x in logs), [])))
     return info
 
@@ -1093,8 +922,7 @@ def _stats_of(engine) -> dict:
     st = getattr(engine, "stats", None) if engine.head is not None else None
     if st is None:
         return {}
-    return dict(rounds=st.rounds, accepted=st.accepted, fell_back_at=st.fell_back_at, switches=list(st.switches),
-                gains=list(getattr(engine, "gains", [])), round_log=list(st.round_log or []))
+    return dict(rounds=st.rounds, accepted=st.accepted, round_log=list(st.round_log or []))
 
 
 def _round_times(log) -> dict:
@@ -1417,9 +1245,7 @@ def main(argv=None):
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--depth", choices=["1", "2"], default="1",
-                   help="guesses the head chains a round: 2 is faster on short contexts; it can't be combined with "
-                        "--fallback")
-    p.add_argument("--fallback", action="store_true", help="go plain where speculation loses (judged by acceptance; experimental)")
+                   help="guesses the head chains a round: 2 is faster on short contexts")
     p.add_argument("--log-divergence", action="store_true",
                    help="with --log: also record the prompt's tokens around where it leaves the longest cached prompt "
                         "(prompt content: for debugging the prefix cache)")
