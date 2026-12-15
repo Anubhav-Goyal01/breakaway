@@ -29,10 +29,10 @@ sys.path.insert(0, str(REPO))
 
 from tests.reference import (  # noqa: E402
     DATA,
-    floor_dir,
     LONG_STEPS,
     LONG_WINDOWS,
     chunked_feed,
+    floor_dir,
     quality_windows,
     set_reference_kernels,
     teacher_forced_windows,
@@ -42,7 +42,7 @@ from tests.reference import (  # noqa: E402
 def reference_windows(ref, ids, kernels: bool):
     set_reference_kernels(ref, kernels)
     cache = ref.make_cache()
-    call = lambda x: ref(x, cache=cache)  # noqa: E731
+    call = lambda x: ref(x, cache=cache)
     out = teacher_forced_windows(chunked_feed(call, 2048), call, ids)
     set_reference_kernels(ref, True)
     mx.clear_cache()

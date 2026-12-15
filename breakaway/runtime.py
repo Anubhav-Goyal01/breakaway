@@ -9,7 +9,6 @@ import os
 import re
 import subprocess
 import weakref
-
 from dataclasses import dataclass, field, fields, is_dataclass
 
 import mlx.core as mx
@@ -218,7 +217,7 @@ def available_memory() -> int:
         return int(re.search(r"MemAvailable:\s+(\d+) kB", text).group(1)) * 1024
     out = subprocess.run(["vm_stat"], capture_output=True, text=True, check=True).stdout
     page = int(re.search(r"page size of (\d+)", out).group(1))
-    count = lambda name: int(re.search(name + r":\s+(\d+)", out).group(1))  # noqa: E731
+    count = lambda name: int(re.search(name + r":\s+(\d+)", out).group(1))
     return page * sum(count(n) for n in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"))
 
 

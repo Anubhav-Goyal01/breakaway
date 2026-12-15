@@ -78,9 +78,9 @@ def _check_dense_rounding(att, x, st, L, got):
     expected = att.o_proj(dense.transpose(0, 2, 1, 3).reshape(1, 1, -1) * mx.sigmoid(gate))
     assert mx.array_equal(got, expected).item(), f"position {L}: decode output is not the masked attention"
     plain = sdpa(q, k[:, :, : L + 1], v[:, :, : L + 1], scale=att.scale)
-    f32 = lambda t: t.astype(mx.float32)  # noqa: E731
+    f32 = lambda t: t.astype(mx.float32)
     exact = sdpa(f32(q), f32(k[:, :, : L + 1]), f32(v[:, :, : L + 1]), scale=att.scale)
-    err = lambda t: mx.abs(f32(t) - exact).mean().item()  # noqa: E731
+    err = lambda t: mx.abs(f32(t) - exact).mean().item()
     assert err(dense) <= 1.25 * err(plain), f"position {L}: compiled {err(dense):.2e} vs plain {err(plain):.2e}"
 
 
@@ -148,12 +148,12 @@ def test_attention_multi_token_decode_path(qwen4, capture, layer, S):
         ya = att(x[:, L : L + S], a, L)
         yb = att(x[:, L : L + S], b, mx.array([L], dtype=mx.int32), n_blocks)
         mx.eval(ya, yb, a.arrays(), b.arrays())
-        f32 = lambda t: t.astype(mx.float32)  # noqa: E731
+        f32 = lambda t: t.astype(mx.float32)
         sf = AttentionState()
         att.allocate(sf, 4096, 1, mx.float32)
         att(f32(x[:, :L]), sf, 0)
         exact = att(f32(x[:, L : L + S]), sf, L)
-        err = lambda t: mx.abs(f32(t) - exact).mean().item()  # noqa: E731
+        err = lambda t: mx.abs(f32(t) - exact).mean().item()
         print(f"layer {layer} S={S} at {L}: decode {err(yb):.3e}, prompt path {err(ya):.3e}")
         assert err(yb) <= 1.25 * err(ya), f"layer {layer} S={S} at {L}: decode {err(yb):.2e} vs prompt {err(ya):.2e}"
         for name in ("keys", "values", "index_keys", "block_keys"):

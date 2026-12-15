@@ -23,8 +23,8 @@ sys.path.insert(0, str(REPO))
 
 from tests.reference import (  # noqa: E402
     DATA,
-    REFERENCE_DIR,
     LONG_WINDOWS,
+    REFERENCE_DIR,
     _sha256,
     chunked_feed,
     floor_dir,
@@ -66,7 +66,7 @@ def main(model_dir: str, name: str) -> None:
         raw = (DATA / "long_eval_ids.json").read_text()
         ids = mx.array(json.loads(raw))[None]
         ref_cache = ref.make_cache()
-        ref_call = lambda x: ref(x, cache=ref_cache)  # noqa: E731
+        ref_call = lambda x: ref(x, cache=ref_cache)
         base = teacher_forced_windows(chunked_feed(ref_call, 2048), ref_call, ids)
         shas, shapes = [], []
         for P, (lp, _) in zip(LONG_WINDOWS, base, strict=True):

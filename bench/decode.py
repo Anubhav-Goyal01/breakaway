@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 
 import mlx.core as mx
@@ -120,12 +121,12 @@ def main():
 
             model = load_reference(args.model_dir)[0]
             set_reference_kernels(model, True)
-            make = lambda: reference_step(model)  # noqa: E731
+            make = partial(reference_step, model)
         else:
             from breakaway.load import load
 
             model = load(Path(args.model_dir))
-            make = lambda: our_step(model, args.max_len)  # noqa: E731
+            make = partial(our_step, model, args.max_len)
         mx.reset_peak_memory()
         swap0 = swapped_out_bytes()
         t = time.perf_counter()

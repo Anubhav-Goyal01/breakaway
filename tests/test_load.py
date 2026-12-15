@@ -6,7 +6,6 @@ from mlx.utils import tree_flatten
 from breakaway.load import load
 from breakaway.models.qwen4 import check_layout
 
-
 # These tests make a file's pages cold with drop_cached (msync MS_INVALIDATE). That
 # drops them from the OS cache on macOS; Linux keeps its page cache, so there is no
 # cold table to observe.

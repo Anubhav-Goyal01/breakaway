@@ -662,7 +662,7 @@ class Engine:
                          "rows_to": self._rows(self.slot), "ms": round((time.perf_counter() - t0) * 1000, 1)})
         room = self.held_cap - max(self._rows(self.slot), self._round(rows))
         others = sorted((s for s in self.slots if s is not self.slot), key=lambda s: s.used)
-        for i, slot in enumerate(others):
+        for slot in others:
             over = sum(self._rows(s) for s in others) - room
             if over <= 0:
                 break

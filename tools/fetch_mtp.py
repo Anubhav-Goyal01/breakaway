@@ -28,7 +28,7 @@ def get(url, start=None, end=None, retries=5):
         try:
             data = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120).read()
             if start is not None and len(data) != end - start:
-                raise IOError(f"got {len(data)} bytes, wanted {end - start}")
+                raise OSError(f"got {len(data)} bytes, wanted {end - start}")
             return data
         except Exception as e:  # network errors: retry with a pause
             if attempt == retries - 1:

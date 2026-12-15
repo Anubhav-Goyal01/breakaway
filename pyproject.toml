@@ -28,3 +28,13 @@ dev = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# Kernel sources use printf formatting so their braces stay literal; math names (I, l) and
+# lambdas match the papers and references; closures here are called inside their loop.
+ignore = ["E501", "E731", "E741", "B023", "B905", "UP031"]

@@ -251,8 +251,8 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
     """A prompt that extends an earlier one restores the earlier one's snapshot,
     after that one's whole reply was decoded, and gives the tokens of a run that fed
     the same pieces with nothing decoded in between."""
-    from breakaway.server import Engine, _Entry
     from breakaway import speculative as sp
+    from breakaway.server import Engine, _Entry
 
     engine = Engine(qwen4, head, max_len=8192)
     first = _ids(chat, "Name three rivers in Europe.", enable_thinking=False)
@@ -374,8 +374,8 @@ def test_prefix_cache_reuses_a_shared_start(qwen4, head, chat):
     """Snapshots at chunk multiples: a prompt that shares only the start of an
     earlier one (not all of it) restores the last multiple inside the shared part,
     and gives the tokens of the same pieces fed directly."""
-    from breakaway.server import Engine
     from breakaway import speculative as sp
+    from breakaway.server import Engine
 
     ids = eval_ids()
     a, b = ids[:100], ids[:70] + ids[200:230]
@@ -1001,7 +1001,8 @@ def test_a_dead_worker_gets_an_error_not_a_hang(chat, qwen4_path):
     srv, url = _fake_server(qwen4_path, engine)
     try:
         srv.worker = threading.Thread(target=lambda: None)  # a worker thread that is not running
-        srv.worker.start(); srv.worker.join()
+        srv.worker.start()
+        srv.worker.join()
         srv.jobs = __import__("queue").Queue()  # nobody takes jobs from it
         with pytest.raises(urllib.error.HTTPError) as e:
             _post(url + "/v1/messages", SHORT)
@@ -1079,7 +1080,7 @@ def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, hea
     warm = chat.encode([{"role": "user", "content": "word " * 900}])
     stream, _ = engine.start(warm, 4, 0.0, 0, 1.0, 0)
     list(stream)
-    state = lambda: (engine.clock, [s.used for s in engine.slots], [e.ids for e in engine.entries],  # noqa: E731
+    state = lambda: (engine.clock, [s.used for s in engine.slots], [e.ids for e in engine.entries],
                      [len(s.entries) for s in engine.slots], engine.cache.position)
     before = state()
     other = chat.encode([{"role": "user", "content": "other " * 3000}])  # would need the room the warm one holds

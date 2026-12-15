@@ -9,7 +9,6 @@ import mlx.core as mx
 
 from .indexed_attention import gpu_architecture
 
-
 _PASS1 = """
     constexpr int BD = 32;
     constexpr int qk_per_thread = D / BD;
