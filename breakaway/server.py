@@ -1,36 +1,8 @@
-"""An HTTP server for one model, speaking the Anthropic Messages API:
+"""An HTTP server for one model, speaking the Anthropic Messages API (POST /v1/messages, count_tokens).
 
-    POST /v1/messages                  text and thinking blocks, streamed (SSE) or not
-    POST /v1/messages/count_tokens
-
-    python -m breakaway.server MODEL_DIR [--mtp MTP_FILE] [--port 8080] [--max-len 65536]
-
-Requests queue and run one at a time on a single worker thread that owns the
-model: MLX evaluates an array only on the thread whose stream built it (0.32.5:
-"There is no Stream(gpu, 0) in current thread"), so loading and every forward
-call happen there. The HTTP threads turn tokens into content blocks.
-
-Prompts end in "<think>" unless thinking is off, so output starts as a thinking
-block; "</think>" ends it and the rest is a text block; "<|im_end|>" ends the
-turn. Custom tools (tool_choice auto or none): each <tool_call>...</tool_call>
-the model writes becomes a tool_use block, and the turn stops with "tool_use";
-tool_result blocks go back to the template as tool messages.
-
-Prefix cache: while feeding a prompt (all but its last token), the worker keeps a
-snapshot of both caches (and the head's pending row) at every multiple of 2,048
-tokens and at the end. A later prompt that starts with a kept one restores the
-longest and feeds only the rest. A follow-up turn hits at
-the previous prompt, not after the reply: the template re-renders assistant turns
-(trimmed), so the reply's tokens need not match what was generated. There are
-two cache slots (--slots): a request goes to the slot holding the longest start
-of it, or with none, to the least recently used, so an unrelated request (a
-client's side request) leaves the other slot's conversation warm. Within a slot a
-snapshot is lost once its tokens are rewritten.
-
---log FILE appends one JSON line of numbers per request (prompt size, cache hit,
-time to first token, tokens per second, acceptance, tool calls that did
-not parse, status); never bodies or headers.
-"""
+Requests run one at a time on a worker thread that owns the model, since MLX evaluates an array only
+on the thread whose stream built it. A prefix cache keeps snapshots of earlier prompts in two slots,
+so a follow-up request feeds only what is new. usage: python -m breakaway.server MODEL_DIR [--mtp]"""
 
 import argparse
 import ast
@@ -91,9 +63,7 @@ def _text(content, where) -> str:
 
 
 def _tools(body: dict) -> tuple[list | None, str | None]:
-    """The request's tools as the template's function specs (None: no tools), and for
-    tool_choice any or tool the line asking the model to call one. The template has no
-    forced calls: the model is asked in its last turn, which keeps the cached prompt."""
+    """The request's tools as template function specs, and for tool_choice any or tool, the line asking for a call."""
     tools = body.get("tools")
     if not tools:
         return None, None
@@ -131,9 +101,7 @@ def _tool_result_text(b: dict, where: str) -> str:
 
 
 def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], dict]:
-    """The request's conversation as chat-template messages, and template options
-    (the tools among them). default_effort (an API effort): used when thinking is
-    on and the request names no output_config.effort (Claude Code names none)."""
+    """The request's conversation as chat-template messages, and the template options."""
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise RequestError("messages: expected a non-empty list")
@@ -145,10 +113,8 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
             raise RequestError(f"messages.{i}: expected an object")
         role, content = m.get("role"), m.get("content")
         if role == "system":
-            # Mid-conversation operator instructions (Claude Code sends its environment
-            # block as messages[1]): a system turn of its own where it sits, as Qwen's
-            # encoder renders every system message (encoding_qwen4.py, the render loop)
-            # and as Ollama does. Folding it into a user turn changed the prompt.
+            # A system message mid-conversation stays a system turn where it sits, as Qwen's
+            # own encoder renders it.
             chat.append({"role": "system", "content": _text(content, f"messages.{i}")})
             continue
         if role not in ("user", "assistant"):
@@ -224,8 +190,7 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
 
 
 class Detokenizer:
-    """Text for a growing list of ids, a piece at a time. A piece that would end in
-    an incomplete UTF-8 character is held until the character is complete."""
+    """Text for a growing list of ids, a piece at a time; an incomplete UTF-8 character is held back."""
 
     def __init__(self, tokenizer):
         self.tok, self.ids, self.prefix, self.read = tokenizer, [], 0, 0
@@ -240,8 +205,7 @@ class Detokenizer:
         return now[len(before) :]
 
     def flush(self) -> str:
-        """The text held for an incomplete character, as it decodes (U+FFFD where it is
-        cut): at the end of a block nothing more will complete it."""
+        """The text held for an incomplete character, as it decodes, at the end of a block."""
         if self.read == len(self.ids):
             return ""
         before = self.tok.decode(self.ids[self.prefix : self.read], skip_special_tokens=False)
@@ -251,10 +215,7 @@ class Detokenizer:
 
 
 class Assembler:
-    """Tokens in, Messages API stream events out: (event name, data). Leading and
-    trailing whitespace of each block is dropped (the template trims both when it
-    renders the turn back). Stop sequences end the text block before them; text
-    that could be the start of one is held until it cannot."""
+    """Tokens in, Messages API stream events (name, data) out, with stop sequences and tool calls."""
 
     def __init__(self, chat: ChatFormat, thinking: bool, stop_sequences=(), tools=None):
         self.chat, self.stops = chat, [s for s in stop_sequences if s]
@@ -340,16 +301,14 @@ class Assembler:
         return ev
 
     def _tool_use(self, text: str) -> list:
-        """A tool_use block from the text between <tool_call> and </tool_call>; text
-        that does not parse as a call to one of the request's tools stays text."""
+        """A tool_use block from the text inside <tool_call>; text that does not parse stays text."""
         call = parse_tool_call(text, self.tools)
         if call is None:
             self.bad_calls += 1
             return self._emit("<tool_call>" + text + "</tool_call>") + self._close()
         name, args = call
         if any(k not in args for k in self.required.get(name, ())):
-            # Sent on all the same: the client answers with a tool error the model can act on,
-            # which beats leaving the call as text. Counted, so --log shows it.
+            # Sent anyway: the client answers with a tool error the model can act on.
             self.bad_calls += 1
             self.missing_required += 1
         i = len(self.content)
@@ -370,9 +329,7 @@ class Assembler:
         return [("content_block_stop", {"type": "content_block_stop", "index": i})]
 
     def finish(self) -> list:
-        """Close the open block; held text that turned out not to start a stop
-        sequence is emitted (its trailing whitespace dropped). A tool call cut off
-        before </tool_call> is dropped."""
+        """Close the open block: emit held text that did not start a stop sequence, drop a cut-off tool call."""
         self.call = None
         ev = [] if self.stop_sequence else self._add(self.detok.flush())
         ev += [] if self.stop_sequence else self._emit(self.pending.rstrip())
@@ -380,9 +337,8 @@ class Assembler:
         return ev + self._close()
 
 
-# Newlines around names and values are optional (models drop them now and then); one
-# leading and one trailing newline of a value are the format's, the rest is the value's
-# (as vLLM's qwen3_coder parser reads it).
+# Newlines around names and values are optional; one leading and one trailing newline of a
+# value belong to the format (as vLLM's qwen3_coder parser reads it).
 _FUNCTION = re.compile(r"\s*<function=([^>\n]*)>(.*?)</function>\s*", re.DOTALL)
 _PARAMETER = re.compile(r"<parameter=([^>\n]*)>(.*?)</parameter>", re.DOTALL)
 
@@ -393,17 +349,7 @@ def _strip_newline(v: str) -> str:
 
 
 def parse_tool_call(text: str, tools: dict):
-    """(name, input) from a call as the template asks for it:
-
-        <function=NAME>
-        <parameter=KEY>
-        VALUE
-        </parameter>
-        </function>
-
-    (tokenizer_config.json's response_template, xml-inline). Values are text; one
-    whose schema type is not string is read as JSON when it parses. None if the
-    text is not a call to one of `tools`."""
+    """(name, input) from a <function=NAME><parameter=KEY>VALUE</parameter></function> call, or None."""
     m = _FUNCTION.fullmatch(text)
     name = m.group(1).strip() if m else None
     if name not in (tools or {}):
@@ -416,9 +362,7 @@ def parse_tool_call(text: str, tools: dict):
 
 
 def _types(schema) -> set:
-    """The JSON types a parameter's schema allows: its "type" (a name or a list), those
-    of anyOf/oneOf/allOf branches, and what enum/const values are. A type name instead
-    of a schema is taken as {"type": name}; empty: nothing said."""
+    """The JSON types a parameter's schema allows, from type, anyOf/oneOf/allOf, enum and const."""
     if isinstance(schema, str):
         return {schema}
     if not isinstance(schema, dict):
@@ -434,10 +378,7 @@ def _types(schema) -> set:
 
 
 def _coerce(value: str, types: set):
-    """A parameter's text as the value its schema wants. Strings stay text when the
-    schema allows a string (or says nothing); otherwise the text is read as JSON, and an
-    array or object that is not JSON (Python's quotes, True/None) as a Python literal.
-    Text that reads as neither stays text, for the client to refuse."""
+    """A parameter's text as the value its schema wants: JSON or a Python literal when not a string."""
     if not types or "string" in types:
         return value
     try:
@@ -465,9 +406,8 @@ class Job:
     top_k: int
     top_p: float
     seed: int
-    # Thinking budget: after `think_budget` tokens with no "</think>" (think_end),
-    # `think_close` (text ending in "</think>") is fed and the reply goes on from
-    # there: Qwen's documented way to cap thinking. None: no budget.
+    # After think_budget tokens with no think_end, think_close is fed and the reply goes on:
+    # Qwen's documented way to cap thinking. None: no budget.
     think_budget: int | None = None
     think_end: int | None = None
     think_close: tuple = ()
@@ -487,8 +427,7 @@ class _Entry:
 
 @dataclass(eq=False)  # compared by identity (its fields hold arrays)
 class _Slot:
-    """One physical cache pair and the snapshots taken in it (snapshots copy no
-    positional rows, so they restore only into the cache they were taken from)."""
+    """One cache pair and the snapshots taken in it; a snapshot restores only into its own cache."""
 
     cache: object
     head_cache: object
@@ -515,16 +454,13 @@ class Engine:
             raise ValueError(f"depth: 1 or 2, not {depth!r}")
         self.depth = depth
         self.keep_windows = False  # _divergence: keep the tokens around the split (--log-divergence)
-        # slot_lens: each slot's length, for slots of different sizes (one long for the
-        # conversation, a short one for side requests and subagents); else `slots`
-        # slots of max_len. max_len becomes the longest.
+        # slot_lens: slots of different sizes (a long one for the conversation, a short one for
+        # side requests); else `slots` slots of max_len.
         lens = list(slot_lens) if slot_lens else [max_len] * max(slots, 1)
         self.max_len = max(lens)
         self.slots = [self._new_slot(n) for n in lens]
-        # held_cap: cache rows allocated across all slots (memory follows rows, ~34 KB
-        # each with the head's; slot lengths cost nothing up front). A request reserves
-        # its prompt and `reserve` reply rows; past the cap, the other slots give back
-        # rows, least recently used first, down to their longest snapshot that fits.
+        # held_cap: cache rows allocated across all slots; past it, the other slots give rows
+        # back, least recently used first.
         self.held_cap = held_cap
         self.slot, self.clock, self.last = self.slots[0], 0, {}
 
@@ -541,21 +477,7 @@ class Engine:
     entries = property(lambda self: self.slot.entries)
 
     def _choose(self, ids: list, need: int = 0) -> _Slot:
-        """The slot whose snapshots hold the longest start of ids; on a tie, the one
-        that loses fewest cached tokens to it, then the most recently used. With no
-        start held anywhere, the least recently used slot: an unrelated request (a
-        client's side request) leaves the other slot's conversation warm. The same
-        when the best slot would lose more than route_after cached tokens past the
-        match: a Claude Code subagent shares the conversation's system prompt (4K
-        tokens) and then diverges, and in the conversation's slot it rewrote 16K
-        of it, so the conversation's next turn started cold (requests-long.jsonl).
-        Only slots of at least `need` positions (prompt and reply) are considered:
-        with slots of different lengths a request goes to a short one only if it
-        fits; the longest always fits (the request was checked against it).
-        In the other slot it rereads the shared start instead. Only when that
-        costs little: the other slot's match is within route_after of the best's.
-        A rewind (a conversation cut back from 50K to 30K) also loses more than
-        route_after, but nothing else holds its 30K start, so it stays."""
+        """The slot holding the longest start of ids, else the least recently used one."""
         P = len(ids)
 
         def match(slot):
@@ -569,19 +491,15 @@ class Engine:
             held = max((len(e.ids) for e in slot.entries), default=0)
             scored.append((m, -(held - m), slot.used, slot))
         best = max(scored, key=lambda x: x[:3])
-        # The other place to go: the shortest slot that fits, then the least recently
-        # used (equal slots: just the LRU), so with a long and a short slot an
-        # unrelated request takes the short one and the conversation stays warm.
+        # Otherwise the shortest slot that fits, then the least recently used, so an unrelated
+        # request leaves the conversation's slot warm.
         lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
         if best[0] == 0 or (-best[1] > self.route_after and best[0] - lru[0] <= self.route_after):
             best = lru
         return best[3]
 
     def _divergence(self, ids: list, window: int = 24) -> dict:
-        """Where ids leave the longest prompt the chosen slot has held (its longest
-        snapshot): the index of the first differing token, and when keep_windows is
-        set, the tokens around it on both sides, to see what a client changed (a
-        compacted Claude Code prompt shared no cached start at all)."""
+        """Where ids leave the longest prompt the chosen slot has held, and with keep_windows the tokens around it."""
         longest = max((e.ids for e in self.entries), key=len, default=())
         if not longest:
             return {}
@@ -594,16 +512,7 @@ class Engine:
         return out
 
     def _evict(self) -> None:
-        """Down to `keep` snapshots in the current slot: first the ends of earlier
-        prompts (a later prompt extends them, and its end is kept), oldest first;
-        then, of the chunk snapshots, the one whose neighbours are closest, so the
-        rest stay evenly spread over the conversation, the shortest and the longest
-        always kept. Snapshots at chunk multiples outlive turn ends: they are what a
-        new conversation with the same system prompt or document reuses. Dropping
-        the shortest instead lost the system prompt's: a cold 48.7K prompt made 24,
-        the 8 shortest (2K-16K) went, and Claude Code's compacted prompt, which
-        shares only the system prompt and tools (10.6K), matched nothing
-        (requests-long3.jsonl, requests 1 and 36)."""
+        """Down to `keep` snapshots in the current slot, keeping the rest evenly spread over the conversation."""
         entries = self.slot.entries
         while len([e for e in entries if not e.pinned]) > max(self.keep, 0):
             ends = [e for e in entries[:-1] if len(e.ids) % self.chunk and not e.pinned]
@@ -626,9 +535,7 @@ class Engine:
         return max(g, -(-n // g) * g)
 
     def _truncate(self, slot, length: int) -> dict:
-        """Cut a slot back to its longest snapshot of at most `length` tokens (its
-        pinned one, the end of the system prompt and tools, is kept even past it)
-        and give back the rows after it."""
+        """Cut a slot back to its longest snapshot of at most `length` tokens, its pinned one kept."""
         t0, rows = time.perf_counter(), self._rows(slot)
         pin = max((len(e.ids) for e in slot.entries if e.pinned), default=0)
         keep = max(length, pin)
@@ -651,10 +558,7 @@ class Engine:
                 "ms": round((time.perf_counter() - t0) * 1000, 1)}
 
     def _make_room(self, rows: int) -> list:
-        """Keep the slots' allocated rows within held_cap with this request's `rows`
-        reserved in the current slot: the current slot first gives back rows past
-        its reservation (rows past the cache hit are about to be rewritten anyway),
-        then the others, least recently used first, are cut back."""
+        """Keep allocated rows within held_cap with `rows` reserved in the current slot."""
         if not self.held_cap:
             return []
         done = []
@@ -686,19 +590,12 @@ class Engine:
 
     def start(self, ids: list, n: int, temperature: float, top_k: int, top_p: float, seed: int, pin: int | None = None,
               reserve: int | None = None, cancel=None):
-        """A token stream for the reply to ids, and how many prompt tokens came from
-        the prefix cache. pin: a position to keep a snapshot at for good (the end
-        of the system prompt and tools, which a client's later prompts share).
-        reserve: reply rows to hold room for under held_cap (default n): a thinking
-        budget plus some answer, not a client's max_tokens. cancel: an Event checked
-        between prompt chunks; once set, prefill stops and the stream is None."""
+        """A token stream for the reply to ids, and how many prompt tokens came from the prefix cache."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
         if cancel is not None and cancel.is_set():
-            # Cancelled while queued: touch nothing. Choosing a slot, restoring, pruning its
-            # snapshots and making room (which can cut other slots back) would throw away a
-            # warm conversation's state for a request nobody is waiting for.
+            # Cancelled while queued: touch nothing, so no warm conversation is cut back for it.
             return None, 0
         mx, P = self.mx, len(ids)
         x = mx.array(ids)[None]
@@ -720,18 +617,16 @@ class Engine:
         if start is self.empty:
             self._restore(self.empty)
         hit, pending = len(start.ids), start.pending
-        # Rows from `hit` on are about to be rewritten, and rows before it hold this
-        # prompt: only snapshots of a start of it stay valid (snapshots copy no
-        # rows, so the kept ones are always one path, shortest first).
+        # Rows from `hit` on are about to be rewritten: only snapshots of a start of this
+        # prompt stay valid.
         path = tuple(ids[:hit])
         self.slot.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
         self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": held - hit, **div}
         truncated = self._make_room(P + (n if reserve is None else min(reserve, n)) + 2)
         if truncated:
             self.last["truncated"] = truncated
-        # Feed up to the last token in pieces ending at multiples of the chunk, and
-        # keep a snapshot after each: prompts sharing a long start (a system prompt,
-        # a document) reuse it even when they differ before the end.
+        # A snapshot at every chunk multiple lets prompts that share a long start reuse it
+        # even when they differ before the end.
         ends = list(range((hit // self.chunk + 1) * self.chunk, P - 1, self.chunk)) + [P - 1]
         if pin is not None and hit < pin < P - 1 and pin not in ends:
             ends = sorted(ends + [pin])
@@ -750,20 +645,14 @@ class Engine:
         return self._stream(x[:, P - 1 :], n, temperature, top_k, top_p, seed, pending), hit
 
     def resume(self, position: int, tokens: list, n: int, temperature: float, top_k: int, top_p: float, seed: int):
-        """A stream that goes on from where the last one was closed: the cache (and
-        the head) hold everything before its last yielded token, tokens[0]; the
-        rest of tokens are fed after it, then decoding goes on from the last.
-        position: the length of the text so far, tokens included. The worker uses
-        it to close thinking that ran over its budget without rereading the
-        thinking. None when the head may be behind."""
+        """A stream that goes on from where the last one was closed, feeding `tokens` first; None if it can't."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
         if self.head and self.stats.pending is None:
             return None
-        # A closed speculative stream rolls back to before tokens[0]; a plain one closed early
-        # has already fed tokens[0] (its next step was queued: speculative.greedy_stream), one
-        # that ran to its n has not. Read which from the cache, never assume it.
+        # Whether tokens[0] is already in the cache depends on how the last stream ended:
+        # read it from the cache.
         held = self.cache.position - (position - len(tokens))
         if held == 1 and not self.head and len(tokens) > 1:
             tokens = tokens[1:]
@@ -801,8 +690,7 @@ def load_engine(args) -> Engine:
 
     from breakaway.load import load
 
-    # Freed buffers MLX keeps for reuse; unlimited, one 16K-token prompt leaves 5.4 GB
-    # of them (cache-mem.log), memory the rest of the machine cannot use.
+    # Unlimited, MLX keeps gigabytes of freed buffers the rest of the machine cannot use.
     mx.set_cache_limit(int(args.cache_limit_gb * (1 << 30)))
     model = load(Path(args.model_dir))
     head = None
@@ -818,8 +706,7 @@ def load_engine(args) -> Engine:
 
 
 def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
-    """Runs jobs one at a time; make_engine() is called here, on this thread. A None
-    job stops it (stop(server)), and the engine goes with it."""
+    """Run jobs one at a time on this thread, which builds the engine; a None job stops it."""
     try:
         engine = make_engine()
     except Exception as e:  # noqa: BLE001 - reported to the main thread
@@ -828,8 +715,7 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
         return
     mx = getattr(engine, "mx", None)
     if mx is not None:
-        # Loading (weights converted and freed, the warm-up) sets a high-water mark serving never
-        # reaches again: start the peak --log reports from here, so it is serving's own.
+        # Loading sets a high-water mark serving never reaches: --log's peak starts here.
         print(f"breakaway: loaded, peak {mx.get_peak_memory() / 1e9:.2f} GB, in use {mx.get_active_memory() / 1e9:.2f} GB",
               flush=True)
         mx.reset_peak_memory()
@@ -849,8 +735,7 @@ def _run_job(engine, job, eos: set) -> None:
     stream, out, think, logs = None, [], {}, []
     try:
         try:
-            # Room held under the slots' row cap: the thinking budget and 2K of answer, not
-            # the client's max_tokens (Claude Code asks 16K-32K; most replies are short).
+            # Hold room for the thinking budget and some answer, not the client's max_tokens.
             reserve = job.think_budget + 2048 if job.think_budget else None
             stream, hit = engine.start(job.ids, job.n, job.temperature, job.top_k, job.top_p, job.seed, pin=job.pin,
                                        reserve=reserve, cancel=job.cancel)
@@ -871,9 +756,7 @@ def _run_job(engine, job, eos: set) -> None:
                         break
                 if not cut:
                     break
-                # Over budget: close the thinking ourselves and answer from there. The
-                # closed stream leaves the cache at the last thinking token: feed the
-                # closing text into it and go on (Engine.resume), no rereading.
+                # Over budget: feed the closing text into the cache and answer from there.
                 stream.close()
                 logs.append(_stats_of(engine))
                 stream = None
@@ -922,8 +805,7 @@ def _job_info(engine, think: dict, logs: list) -> dict:
 
 
 def _stats_of(engine) -> dict:
-    """The speculation counters of the stream just closed (a reply cut at its
-    thinking budget runs two streams)."""
+    """The speculation counters of the stream just closed."""
     st = getattr(engine, "stats", None) if engine.head is not None else None
     if st is None:
         return {}
@@ -1071,8 +953,7 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError(f"chat template: {e}") from None
 
     def _think_budget(self, requested):
-        """Thinking tokens before the server closes the thinking: the smaller of the
-        request's thinking.budget_tokens and --think-budget (0: no server cap)."""
+        """Thinking tokens before the server closes the thinking: the request's budget or --think-budget."""
         cap = getattr(self.server, "think_budget", 0) or None
         given = [b for b in (requested, cap) if b]
         return min(given) if given else None
@@ -1181,11 +1062,7 @@ class Handler(BaseHTTPRequestHandler):
     CHECK_EVERY = 0.5  # s between the worker / client checks, whether or not events are flowing
 
     def _next_event(self, job):
-        """The job's next event. At least every CHECK_EVERY seconds, also while tokens are flowing, checks that
-        the worker is alive (else an error event: a dead worker must not hang every request) and that the
-        client is still connected (else the job is cancelled). Tokens arrive ~20 ms apart, so a check made
-        only when the queue is idle never ran while a non-streamed reply or a tool call (the Assembler sends
-        nothing until </tool_call>) was being generated: a client gone then held the worker to max_tokens."""
+        """The job's next event, checking every CHECK_EVERY seconds that the worker lives and the client is there."""
         while True:
             wait = getattr(self, "_checked", 0.0) + self.CHECK_EVERY - time.perf_counter()
             if wait > 0:
@@ -1210,8 +1087,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def _stream_start(self):
-        """send(name, data) for an SSE response; the headers go out with the first
-        event, so an error before it can still get its own status."""
+        """send(name, data) for an SSE response; headers go out with the first event."""
         opened = False
 
         def send(name, data):
@@ -1233,8 +1109,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(args, make_engine=None) -> ThreadingHTTPServer:
-    """The server, its worker started (make_engine defaults to loading args.model_dir);
-    call serve_forever() on it."""
+    """The server with its worker started; call serve_forever() on it."""
     chat = ChatFormat(Path(args.model_dir))
     jobs: queue.Queue = queue.Queue()
     ready = {"event": threading.Event()}
@@ -1257,8 +1132,7 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
 
 
 def stop(server, timeout: float = 60.0) -> None:
-    """Stop a server from serve(): no new requests, then the worker after the job it is
-    running, so its engine (the slots' caches) is freed."""
+    """Stop a server from serve(): no new requests, then the worker after its current job."""
     server.shutdown()
     server.server_close()
     server.jobs.put(None)
@@ -1279,11 +1153,9 @@ def main(argv=None):
                         "needed to listen on an address other than localhost")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--max-len", type=int, default=65536, help="context length, in tokens (the quality bar checks to 64K)")
-    # 8, not 16: snapshots are ~99 MB each with the head's (mem-ab3.log), and with two slots
-    # deep 16 each put MLX past its gc line (0.95 x the recommended working set, 38.19 GB on
-    # a 48 GB M5 Pro), where every step allocates fresh buffers: 22.8 vs 20.5 ms a round.
+    # 8 snapshots per slot keep two slots under MLX's memory limit on a 48 GB Mac.
     p.add_argument("--snapshots", type=int, default=8,
-                   help="prompt snapshots kept per cache slot (Qwen4 with its head: ~99 MB each), "
+                   help="prompt snapshots kept per cache slot, "
                         "beside one pinned at the end of the system prompt and tools")
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
@@ -1303,8 +1175,7 @@ def main(argv=None):
     p.add_argument("--slot-lens", type=lambda v: [int(x) for x in v.split(",")], default=None,
                    help="slots of these lengths instead (e.g. 98304,24576: a long one for the conversation, a short one "
                         "for side requests and subagents); --max-len becomes the longest")
-    # 112K rows: two 96K slots holding 120K tokens with 8 snapshots each stayed at 37.35 GB,
-    # under MLX's gc line (38.19 GB on a 48 GB M5 Pro; mem-ab4.log).
+    # 112K rows keep two full slots under MLX's memory limit on a 48 GB Mac.
     p.add_argument("--held-cap", type=int, default=114688,
                    help="cache rows allocated across all slots; past it the least recently used slot is cut back "
                         "to a snapshot that fits (0: no cap)")

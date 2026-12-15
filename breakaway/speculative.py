@@ -1,24 +1,8 @@
-"""Speculative decoding with a draft head: the head guesses the next token from the
-main model's hidden state, the main model checks the guess and its own next token
-in one two-token call, and keeps what matches.
+"""Speculative decoding with a draft head: the head guesses the next token from the main model's
+hidden state, and the main model checks that guess and its own next token in one call.
 
-Shared by every model whose draft head is a Runtime called as
-head.forward(ids, cache, inputs=(hidden,)) on the main model's
-forward(..., with_hidden=True) output (Qwen4: models/qwen4/mtp.py).
-
-Greedy, one guess per round. Row p of the head's cache pairs the main model's
-hidden state at p with the token at p + 1, and is written only once both are
-final, so the head's cache never goes back. Per round:
-
-1. head: rows still pending -> guess d for the position after the next token t
-2. main: [t, d] in one call, keeping per-token state -> its picks a0, a1
-3. a0 == d: both kept, emit d and a1; else keep only t (Runtime.keep), emit a0
-
-The guess is fed to the main model as an array, so the two calls are queued
-together; the host waits once per round, for (d, a0, a1). With the model's
-exact_short_calls, the output equals plain greedy decoding token for token;
-without it, the two-token call rounds differently and a near tie can go the other way.
-"""
+Row p of the head's cache pairs the main model's hidden state at p with the token at p + 1. With
+the model's exact_short_calls, greedy output equals plain greedy decoding token for token."""
 
 import time
 from dataclasses import dataclass, field
@@ -30,9 +14,7 @@ from breakaway.engine import PREFILL_CHUNK
 
 @dataclass(frozen=True)
 class Sampling:
-    """How tokens are drawn: temperature, then the top_k most likely, then the
-    smallest set of those holding top_p of the probability. Qwen4's checkpoint
-    recommends temperature 1.0, top_k 20, top_p 0.95 (generation_config.json)."""
+    """Temperature, then the top_k most likely tokens, then the smallest set of those holding top_p."""
 
     temperature: float = 1.0
     top_k: int = 20
@@ -40,11 +22,7 @@ class Sampling:
 
 
 def candidates(logits: mx.array, s: Sampling) -> tuple[mx.array, mx.array]:
-    """The distribution tokens are drawn from, as its candidates: token ids (..., n)
-    and their probabilities (..., n), float32; tokens outside have probability 0.
-    With top_k, n = 2 * top_k (a partition, not a sort of the vocabulary: 2x
-    cheaper per row, measured). Every token tied with the k-th value is kept (the
-    usual top-k mask, x < k-th value); the pool holds up to top_k more of them."""
+    """Token ids and float32 probabilities (..., 2 * top_k) a draw picks from; other tokens have p = 0."""
     x = logits.astype(mx.float32) / s.temperature
     V = x.shape[-1]
     if not s.top_k or s.top_k >= V:
@@ -86,11 +64,7 @@ def draw(p: mx.array, key=None) -> mx.array:
 
 
 def accept_or_resample(p: mx.array, q: mx.array, d: mx.array, key=None):
-    """One step of speculative sampling (Leviathan et al. 2023; Chen et al. 2023).
-    The guess d was drawn from q; p is the main model's distribution at the same
-    position. Keep d with probability min(1, p(d) / q(d)); otherwise draw from
-    max(0, p - q), renormalized. The token that results is distributed exactly as
-    p. p, q (..., vocab); d (...). Returns (accepted, replacement token)."""
+    """Keep guess d ~ q with probability min(1, p(d) / q(d)), else draw from max(0, p - q): exact for p."""
     k1, k2 = mx.random.split(key) if key is not None else (None, None)
     pd = mx.take_along_axis(p, d[..., None], axis=-1)[..., 0]
     qd = mx.take_along_axis(q, d[..., None], axis=-1)[..., 0]
@@ -102,10 +76,7 @@ def accept_or_resample(p: mx.array, q: mx.array, d: mx.array, key=None):
 
 
 def accept_or_resample_candidates(p_idx, p, q_idx, q, d, key=None):
-    """accept_or_resample on candidates (token ids and probabilities, (..., n) and
-    (..., m)), never touching the vocabulary: p(d) and q(d) by id match, and the
-    residual max(0, p - q) lives on p's candidates (outside them p is 0). Builds
-    an n x m comparison: for small candidate sets (top-k), not whole vocabularies."""
+    """accept_or_resample on candidate ids and probabilities, never the whole vocabulary."""
     k1, k2 = mx.random.split(key) if key is not None else (None, None)
     pd = mx.where(p_idx == d[..., None], p, 0).sum(axis=-1)
     qd = mx.where(q_idx == d[..., None], q, 0).sum(axis=-1)
@@ -122,11 +93,8 @@ class Stats:
     rounds: int = 0
     accepted: int = 0  # guesses accepted (one a round at most at depth 1)
     tokens: list = field(default_factory=list)
-    # The head's pending row (see feed) once the stream is closed: what feeding the
-    # tokens after the last one yielded pairs with that token.
-    pending: object = None
-    # When a list: (time.perf_counter(), accepted) appended as each round's result is read.
-    round_log: list | None = None
+    pending: object = None  # the head's pending row (see feed) once the stream is closed
+    round_log: list | None = None  # when a list: (time.perf_counter(), accepted) per round
 
     @property
     def acceptance(self) -> float:
@@ -136,10 +104,7 @@ class Stats:
 def greedy_stream(
     model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None
 ):
-    """Plain greedy decoding, pipelined (the next step is queued before the host
-    reads this one): yields the tokens after `prompt` (1, P), n of them or until
-    closed. Ending at n, the cache holds the prompt and every token but the last;
-    closed before that, it holds the last one too (its step was already queued)."""
+    """Plain greedy decoding, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
     last = None
     for s in range(0, prompt.shape[1], chunk):
@@ -167,8 +132,7 @@ def sample_stream(
     model, prompt: mx.array, sampling: Sampling = Sampling(), cache=None, chunk: int = PREFILL_CHUNK, seed=0,
     n: int | None = None,
 ):
-    """Plain sampling, pipelined: yields the tokens after `prompt` (1, P), n of them
-    or until closed. The cache afterwards as in greedy_stream."""
+    """Plain sampling, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
     key = mx.random.key(seed)
     for s in range(0, prompt.shape[1], chunk):
@@ -195,8 +159,7 @@ def sample(model, prompt: mx.array, n: int, sampling: Sampling = Sampling(), cac
 
 
 def _mark(cache):
-    """What a rollback needs: the cache's arrays (references, not copies), position
-    and pending kept steps."""
+    """What a rollback needs: the cache's arrays (references), position and pending kept steps."""
     return cache.arrays(), cache.position, cache.pending
 
 
@@ -206,11 +169,7 @@ def _back(cache, mark) -> None:
 
 
 def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: int = PREFILL_CHUNK):
-    """Run tokens (1, S) through the main model and the head, in chunks. Row p of the
-    head's cache pairs the main model's hidden state at p with the token at p + 1,
-    so after this the head holds every row but the last, whose hidden state is
-    returned: pass it back as `pending` to feed more. Returns (logits of the last
-    token (1, 1, vocab), pending (1, 1, D))."""
+    """Run tokens (1, S) through the model and the head; returns the last logits and the head's pending row."""
     S = tokens.shape[1]
     for s in range(0, S, chunk):
         logits, hidden = model.forward(tokens[:, s : s + chunk], cache, with_hidden=True, last_logits=True)
@@ -226,16 +185,7 @@ def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: 
 
 
 def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n):
-    """The decoding loop shared by speculative_greedy_stream and
-    speculative_sample_stream, after the first token t (already drawn, not yet
-    yielded) and the head's pending row.
-
-    Pipelined: while the GPU runs a round, the host builds the round that follows
-    an acceptance (from its bonus token, still on the device); on a reject it rolls
-    both caches back and builds the other round. The host waits once per round.
-    When the generator is closed, or ends at n, the queued round is rolled back as
-    on a reject, and the cache holds the prompt and every token yielded but the last
-    (the last is fed by the next call)."""
+    """The pipelined round loop at depth 1, after the first token t; rolls back whatever a close leaves queued."""
     if n is not None and n < 1:
         return
     stats.pending = pending
@@ -252,11 +202,8 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
 
     defer = getattr(model, "deferring", None)
     if defer is not None:
-        # A model that gathers rows on the host (Qwen4 host_gather) would wait for a
-        # round's tokens while building it, so the round after an acceptance, built
-        # before the guess is judged, ran its head and its gather even when the guess
-        # was then rejected. Deferred, both are paid only for a round that is
-        # dispatched (fill, below).
+        # A model that gathers rows on the host defers that work to fill(), so a round
+        # that is built but then discarded costs nothing on the host.
         build = round_
 
         def round_(*a):
@@ -312,11 +259,8 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
                 keys = next_keys()
             undo(mark, keep=True)
             mark = None
-            # Drop the discarded round before building its replacement: its graph
-            # still takes the cache arrays as inputs, and an array with a second
-            # reference is copied, not written in place (MLX donates only at
-            # use_count 1), so each KV write after a reject copied the whole buffer:
-            # +8.2 ms per such round at 32K, -11% tok/s on a story (reject-ab.log).
+            # Drop the discarded round first: MLX writes a cache array in place only when
+            # nothing else holds it, otherwise the next write copies the whole buffer.
             nxt = None
             stats.pending = cur.hidden[:, :1]
             yield r_val
@@ -340,8 +284,7 @@ class _Round:
 
 
 def _drop(cache, n: int) -> None:
-    """Forget the last n rows of a cache that only has positional fields (the head's):
-    later calls rewrite them."""
+    """Forget the last n rows of the head's cache; later calls rewrite them."""
     if n:
         cache.position -= n
         cache.restores.append(cache.position)
@@ -359,16 +302,7 @@ class _DeepRound:
 
 
 def _speculate_deep(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n, depth):
-    """_speculate for D = depth >= 2 chained guesses per round. A round of k accepted
-    guesses yields k + 1 tokens: the guesses, then nexts[k]. The round after is built
-    before this one is read, as if all D are accepted (its inputs: nexts[D] and the
-    D + 1 hidden rows); any other outcome rolls both caches back, keeps k + 1 rows of
-    the checking call and builds the round from there, with the same keys. The head's
-    chained guesses write rows a later round rewrites: each round drops them right
-    after building (_drop), so between rounds the head holds only rows that pair the
-    main model's hidden state with the real next token.
-    Closed (or ending at n) after yielding the j-th token of a round, the cache keeps
-    t and the j guesses before it, and the head gets their rows (as feed would)."""
+    """The round loop for depth >= 2 chained guesses: k accepted guesses yield k + 1 tokens."""
     if n is not None and n < 1:
         return
     stats.pending = pending
@@ -384,8 +318,7 @@ def _speculate_deep(model, head, cache, head_cache, round_, next_keys, t, pendin
             return r
 
     def settle(cur, j):
-        """After yielding token j (0-based) of cur's round and stopping there: keep t and
-        the j guesses before it, give the head their rows."""
+        """Stop after token j of cur's round: keep t and the j guesses before it, and give the head their rows."""
         model.keep(cache, j + 1)
         if j:
             mx.eval(head.forward(cur.d[:, :j], head_cache, inputs=(cur.hidden[:, :j],)))
@@ -438,8 +371,7 @@ def _speculate_deep(model, head, cache, head_cache, round_, next_keys, t, pendin
                     back(mark)
                 settle(cur, j)
                 return
-        # No rollback from here: drop the second reference to every cache array before
-        # the next round is dispatched (an array with two is copied, not written in place).
+        # No rollback from here: drop the mark's references so the next round writes in place.
         mark = None
         if nxt is None:
             model.keep(cache, k + 1)
@@ -453,9 +385,7 @@ def _speculate_deep(model, head, cache, head_cache, round_, next_keys, t, pendin
 
 
 def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick):
-    """depth guesses: the first from the head's rows for pending_ids, each next one
-    from the head's own hidden state and the guess before (pick(scores, i) -> (1, 1)).
-    The chained rows are dropped from the head's cache once built (_drop)."""
+    """depth guesses, each from the head's hidden state and the guess before; their rows are dropped."""
     q, hh = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=True)
     ds = [pick(q[:, -1], 0)]
     for i in range(1, depth):
@@ -476,10 +406,7 @@ def speculative_greedy_stream(
     model, head, prompt: mx.array, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK,
     stats: "Stats | None" = None, n: int | None = None, pending=None, depth: int = 1,
 ):
-    """Greedy speculative decoding: yields the tokens after `prompt` (1, P), n of
-    them or until closed. `pending`: the head's pending row from an earlier feed
-    when the caches already hold tokens (see feed).
-    Counts rounds in `stats`; once closed, stats.pending is the head's pending row."""
+    """Greedy speculative decoding: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
     head_cache = head_cache or head.make_cache(cache.max_len)
     stats = stats if stats is not None else Stats()
@@ -521,8 +448,7 @@ def speculative_greedy_stream(
 
 def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK,
                        depth: int = 1):
-    """n tokens after `prompt` (1, P) by greedy speculative decoding, depth chained
-    guesses a round. Returns (tokens, Stats)."""
+    """n tokens after `prompt` (1, P) by greedy speculative decoding; returns (tokens, Stats)."""
     stats = Stats()
     stats.tokens = list(speculative_greedy_stream(model, head, prompt, cache, head_cache, chunk, stats, n, depth=depth))
     return stats.tokens, stats
@@ -533,13 +459,7 @@ def speculative_sample_stream(
     chunk: int = PREFILL_CHUNK, seed=0, stats: "Stats | None" = None, n: int | None = None, pending=None,
     depth: int = 1,
 ):
-    """Speculative sampling with one guess per round (depth: that many chained): yields the tokens after
-    `prompt` (1, P), each distributed exactly as plain sampling's, n of them or
-    until closed. The head proposes d ~ q; the main model's two-token call gives p
-    after t and after d; accept_or_resample decides; on acceptance a bonus token is
-    drawn from p after d. Each round draws its keys from one split of the seed's
-    key, whichever way the round goes, so a seed gives the same tokens however the
-    rounds are pipelined. `pending` and `stats` as in speculative_greedy_stream."""
+    """Speculative sampling: tokens after `prompt` (1, P), each distributed exactly as plain sampling's."""
     cache = cache or model.make_cache()
     head_cache = head_cache or head.make_cache(cache.max_len)
     stats = stats if stats is not None else Stats()
@@ -555,8 +475,7 @@ def speculative_sample_stream(
         return k_draft, k_check, k_bonus
 
     def round_(t, pending_h, pending_ids, keys):
-        """Draw a guess, check [t, guess] in one call, accept or resample, draw the
-        bonus token: built, not evaluated."""
+        """Draw a guess, check [t, guess] in one call, accept or resample, draw the bonus: built, not run."""
         k_draft, k_check, k_bonus = keys
         q_idx, q = candidates(head.forward(pending_ids, head_cache, inputs=(pending_h,))[:, -1], sampling)
         d = draw_candidate(q_idx, q, k_draft)[:, None]
@@ -583,11 +502,7 @@ def speculative_sample_stream(
         return mx.random.split(k_draft, depth), k_check, k_bonus
 
     def deep_round(t, pending_h, pending_ids, keys, depth):
-        """Draw depth chained guesses, each from the head's distribution after the one
-        before; check [t, guesses] in one call; accept or resample at every position
-        (the first rejection ends the round: its replacement is the next token); the
-        bonus after the last guess. Chained guesses keep speculative sampling exact:
-        each guess's q is its own head distribution given the guesses before it."""
+        """Draw depth chained guesses, check [t, guesses] in one call, accept or resample each: built, not run."""
         k_draft, k_check, k_bonus = keys
         qs = []
 
