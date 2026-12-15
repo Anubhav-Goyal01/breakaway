@@ -1,7 +1,7 @@
 """Host gather (Qwen4Options.host_gather): the n-gram rows the host computes in numpy are
 the rows the graph computes (NGramEmbedding.rows), bit for bit, with end-of-sequence
 blocking in the new tokens and in the history. CPU only; the model check is in
-test_host_gather_logits_match (needs BREAKAWAY_QWEN4)."""
+test_host_gathered_rows_give_the_same_logits (needs BREAKAWAY_QWEN4)."""
 
 import types
 
