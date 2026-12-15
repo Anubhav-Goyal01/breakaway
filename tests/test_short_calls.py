@@ -88,16 +88,18 @@ def mtp_head(exact):
     return load_mtp(exact, Path(path), bits=4)
 
 
+@pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
-def test_speculative_greedy_equals_greedy(exact, mtp_head, text):
+def test_speculative_greedy_equals_greedy(exact, mtp_head, text, depth):
     """With exact short calls, speculative decoding emits plain greedy's tokens,
-    whatever the head guesses: accepted rounds and rejected ones (keep)."""
+    whatever the head guesses: accepted rounds and rejected ones (keep), one guess
+    a round or several chained (the head guessing from its own hidden state)."""
     from breakaway.speculative import greedy, speculative_greedy
 
     prompt = mx.array(json.loads((DATA / text).read_text())[:2116])[None]
     plain = greedy(exact, prompt, 96, exact.make_cache(8192))
-    spec, stats = speculative_greedy(exact, mtp_head, prompt, 96, exact.make_cache(8192))
-    assert stats.rounds > stats.accepted > 0  # both kinds of round happened
+    spec, stats = speculative_greedy(exact, mtp_head, prompt, 96, exact.make_cache(8192), depth=depth)
+    assert stats.rounds * depth > stats.accepted > 0  # both kinds of round happened
     assert spec == plain
 
 
@@ -133,8 +135,9 @@ def batched_head(pair):
     return load_mtp(pair[1], Path(path), bits=4)
 
 
+@pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
-def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, text, qwen4_path):
+def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, text, qwen4_path, depth):
     """Without exact_short_calls, checking calls round differently from one-token
     calls. Speculative greedy may then leave plain greedy, but only where plain
     greedy's top two logits were within the frozen margin
@@ -145,7 +148,7 @@ def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, 
     allowed = json.loads((floor_dir(qwen4_path) / "guess_check_margin.json").read_text())["allowed_margin"]
     prompt = mx.array(json.loads((DATA / text).read_text())[:2116])[None]
     plain = greedy(ours, prompt, 128, ours.make_cache(8192))
-    spec, _ = speculative_greedy(ours, batched_head, prompt, 128, ours.make_cache(8192))
+    spec, _ = speculative_greedy(ours, batched_head, prompt, 128, ours.make_cache(8192), depth=depth)
     i = next((i for i, (a, b) in enumerate(zip(plain, spec)) if a != b), None)
     if i is None:
         return
@@ -243,22 +246,31 @@ def test_pipelined_speculative_sample_draws_the_same_tokens(pair, batched_head, 
     assert got == want
 
 
+@pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("k", [1, 2, 3, 5, 8, 13])
-def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mtp_head, k):
+def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mtp_head, k, depth):
     """Closed after k tokens, mid-round or not, speculative_greedy_stream leaves the
     cache holding the prompt and the first k - 1 tokens: queued rounds are rolled
-    back. Greedy decoding from there continues plain greedy's tokens."""
-    from breakaway.speculative import greedy, greedy_stream, speculative_greedy_stream
+    back. Greedy decoding from there continues plain greedy's tokens, and speculating
+    from there (the head fed as the stream left it: stats.pending) does too."""
+    from breakaway.speculative import Stats, greedy, greedy_stream, speculative_greedy_stream
 
     prompt = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2116])[None]
-    plain = greedy(exact, prompt, k + 8, exact.make_cache(8192))
-    cache = exact.make_cache(8192)
-    stream = speculative_greedy_stream(exact, mtp_head, prompt, cache, mtp_head.make_cache(8192))
+    plain = greedy(exact, prompt, k + 24, exact.make_cache(8192))
+    cache, head_cache, stats = exact.make_cache(8192), mtp_head.make_cache(8192), Stats()
+    stream = speculative_greedy_stream(exact, mtp_head, prompt, cache, head_cache, stats=stats, depth=depth)
     got = [next(stream) for _ in range(k)]
     stream.close()
     assert got == plain[:k]
     assert cache.position == prompt.shape[1] + k - 1
+    if depth != 1:  # every row but the pending one (depth 1 can lose one: see PROGRESS 12-15, close after a bonus)
+        assert head_cache.position == cache.position - 1
+    snap = exact.snapshot(cache)
     assert list(greedy_stream(exact, mx.array([[got[-1]]]), cache, n=8)) == plain[k : k + 8]
+    exact.restore(cache, snap)
+    again = speculative_greedy_stream(exact, mtp_head, mx.array([[got[-1]]]), cache, head_cache, n=16,
+                                      pending=stats.pending, depth=depth)
+    assert list(again) == plain[k : k + 16]
 
 
 def _story_ids(qwen4_path):
@@ -390,3 +402,49 @@ def test_short_calls_are_row_by_row(exact, ids, position):
         exact.restore(cache, snap)
         apart = mx.concatenate([exact.forward(x[:, i : i + 1], cache) for i in range(S)], axis=1)
         assert mx.array_equal(together, apart).item(), S
+
+
+@pytest.mark.parametrize("depth", [2, 3])
+def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, batched_head, depth):
+    """Chained guesses, sampled: each round's keys come from the seed in round order,
+    so a stream that stops at 48 tokens (its last rounds built one at a time) draws
+    the first 48 of one that goes on to 80 (rounds built ahead and rolled back), and
+    closing mid-round leaves the cache at the tokens yielded."""
+    from breakaway.speculative import Sampling, Stats, speculative_sample, speculative_sample_stream
+
+    ours = pair[1]
+    prompt = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2116])[None]
+    long, stats = speculative_sample(ours, batched_head, prompt, 80, Sampling(), ours.make_cache(8192),
+                                     batched_head.make_cache(8192), seed=3, depth=depth)
+    short, _ = speculative_sample(ours, batched_head, prompt, 48, Sampling(), ours.make_cache(8192),
+                                  batched_head.make_cache(8192), seed=3, depth=depth)
+    assert 0 < stats.accepted < stats.rounds * depth
+    assert short == long[:48]
+    cache, head_cache = ours.make_cache(8192), batched_head.make_cache(8192)
+    stream = speculative_sample_stream(ours, batched_head, prompt, Sampling(), cache, head_cache, seed=3,
+                                       stats=Stats(), depth=depth)
+    got = [next(stream) for _ in range(29)]
+    stream.close()
+    assert got == long[:29]
+    assert cache.position == prompt.shape[1] + 28
+    assert head_cache.position == cache.position - 1
+
+
+def test_the_server_at_depth_2_emits_plain_greedys_tokens(exact, mtp_head):
+    """Engine(depth=2): two chained guesses a round; the reply is plain greedy's."""
+    from breakaway.server import Engine
+
+    engine = Engine(exact, mtp_head, max_len=4096, depth=2)
+    ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
+    stream, _ = engine.start(ids, 96, 0.0, 0, 1.0, 0)
+    assert list(stream) == _greedy_after(exact, ids, 96)
+
+
+def test_the_server_takes_depth_1_or_2():
+    from breakaway.server import Engine
+
+    for bad in (3, "auto"):
+        with pytest.raises(ValueError):
+            Engine(None, None, depth=bad)
+    with pytest.raises(ValueError):
+        Engine(None, None, depth=2, fallback=True)

@@ -29,7 +29,7 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 
 from breakaway.nn import Norm, QLinear, set_quantization
-from breakaway.runtime import Runtime, last_logits_only
+from breakaway.runtime import Runtime, last_logits_only, returning_hidden
 
 from .cache import AttentionState, LayerState
 from .model import DecoderLayer, GatedResidual, Qwen4
@@ -75,9 +75,11 @@ class Qwen4MTP(Runtime, nn.Module):
         n = self.pre_fc_norm_hidden(hidden)
         x = self.fc_hidden(n.reshape(*n.shape[:-1], self.hc, self.d)) + e[..., None, :]
         x = self.layers[0](x.reshape(*n.shape), ids, states[0], pos, n_blocks or 0)
+        hidden = x  # the head's own state before its mixer: what a chained guess reads as h_p
         if last_logits_only():  # rows fed only to fill the head's cache: their scores are never read
             x = x[:, -1:]
-        return self.__dict__.get("_draft_lm_head", main.lm_head)(self.hyper_connection_mixer(x))
+        logits = self.__dict__.get("_draft_lm_head", main.lm_head)(self.hyper_connection_mixer(x))
+        return (logits, hidden) if returning_hidden() else logits
 
 
 def _with_bits(c, bits):

@@ -502,7 +502,7 @@ class Engine:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
     def __init__(self, model, head=None, max_len=65536, snapshots=8, chunk=None, slots=2, fallback=False, route_after=8192,
-                 slot_lens=None, held_cap=None):
+                 slot_lens=None, held_cap=None, depth=1):
         import mlx.core as mx
 
         from breakaway.engine import PREFILL_CHUNK
@@ -514,6 +514,13 @@ class Engine:
         # request starts after the GPU idled while a tool ran) and stuck in plain
         # for 3,680 tokens of one reply (requests-session.jsonl).
         self.fallback, self.route_after = fallback, route_after
+        # Guesses the head chains a round, 1 or 2. The fallback's verdict (round_gain) reads
+        # depth-1 rounds only.
+        if depth not in (1, 2):
+            raise ValueError(f"depth: 1 or 2, not {depth!r}")
+        if depth != 1 and fallback:
+            raise ValueError("fallback judges depth-1 rounds only: use depth 1 with it")
+        self.depth = depth
         self.keep_windows = False  # _divergence: keep the tokens around the split (--log-divergence)
         # slot_lens: each slot's length, for slots of different sizes (one long for the
         # conversation, a short one for side requests and subagents); else `slots`
@@ -803,10 +810,11 @@ class Engine:
             if sampling:
                 return sp.speculative_sample_stream(
                     self.model, self.head, prompt, sampling, self.cache, self.head_cache, seed=seed, stats=stats, n=n,
-                    pending=pending, fed=fed,
+                    pending=pending, fed=fed, depth=self.depth,
                 )
             return sp.speculative_greedy_stream(
-                self.model, self.head, prompt, self.cache, self.head_cache, stats=stats, n=n, pending=pending, fed=fed
+                self.model, self.head, prompt, self.cache, self.head_cache, stats=stats, n=n, pending=pending, fed=fed,
+                depth=self.depth,
             )
 
         trace, at, gains = {}, {}, []
@@ -963,6 +971,7 @@ def load_engine(args) -> Engine:
 
         head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
     engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots, fallback=args.fallback,
+                    depth=int(getattr(args, "depth", "1")),
                     route_after=args.route_after, slot_lens=args.slot_lens, held_cap=args.held_cap or None)
     engine.keep_windows = getattr(args, "log_divergence", False)
     if head and args.fallback:
@@ -1407,6 +1416,9 @@ def main(argv=None):
                         "beside one pinned at the end of the system prompt and tools")
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
+    p.add_argument("--depth", choices=["1", "2"], default="1",
+                   help="guesses the head chains a round: 2 is faster on short contexts; it can't be combined with "
+                        "--fallback")
     p.add_argument("--fallback", action="store_true", help="go plain where speculation loses (judged by acceptance; experimental)")
     p.add_argument("--log-divergence", action="store_true",
                    help="with --log: also record the prompt's tokens around where it leaves the longest cached prompt "
