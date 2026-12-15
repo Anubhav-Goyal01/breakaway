@@ -183,7 +183,9 @@ def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: 
             ids, h = mx.concatenate([tokens[:, :1], ids], axis=1), mx.concatenate([pending, h], axis=1)
             pending = None
         if ids.shape[1] > 0:
-            mx.eval(head.forward(ids, head_cache, inputs=(h,), last_logits=True))
+            # Only the head's cache is read later: evaluating it alone skips attention, the MoE and lm_head.
+            head.forward(ids, head_cache, inputs=(h,))
+            mx.eval(head_cache.arrays())
         mx.eval(logits, hidden)
     return logits[:, -1:], hidden[:, -1:]
 

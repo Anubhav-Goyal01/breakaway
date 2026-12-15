@@ -354,6 +354,27 @@ def _ids(chat, text, **options):
     return chat.encode([{"role": "user", "content": text}], **options)
 
 
+def test_feeding_writes_the_head_cache_the_whole_head_writes(qwen4, head):
+    """feed evaluates only the head's cache, past the indexer budget too; it matches evaluating the whole head."""
+    from types import SimpleNamespace
+
+    from breakaway import speculative as sp
+
+    def whole(*a, **k):
+        out = head.forward(*a, **k)
+        mx.eval(out)
+        return out
+
+    x = mx.array(eval_ids())[None]
+    got, want = [], []
+    for h, out in ((head, got), (SimpleNamespace(forward=whole), want)):
+        cache, head_cache = qwen4.make_cache(4096), head.make_cache(4096)
+        _, pending = sp.feed(qwen4, h, x, cache, head_cache, chunk=1024)
+        out += [head_cache.position, pending, *head_cache.arrays()]
+    assert got[0] == want[0] == x.shape[1] - 1
+    assert all(mx.array_equal(g, w).item() for g, w in zip(got[1:], want[1:], strict=True))
+
+
 def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
     """A prompt that extends an earlier one restores that one's snapshot after its reply was
     decoded, and gives the tokens of feeding the same pieces with nothing decoded between."""
