@@ -140,10 +140,53 @@ _MIX_SOURCE = """
     WRITE_INJECT
 """
 
+# The mix where the up product's input is a multiple of qmv_fast's block (Qwen4: low
+# rank 256): MLX runs it as qmv_fast, so bx_rows, one simdgroup per channel (its rows
+# s * D + c, one per stream), MIX_SG channels per threadgroup sharing the gate inputs.
+_MIX_SG_SOURCE = """
+    uint row = threadgroup_position_in_grid.y;
+    uint lane = thread_index_in_simdgroup;
+    uint c = threadgroup_position_in_grid.x * MIX_SG + simdgroup_index_in_threadgroup;
+    const device T* dr = down + size_t(row) * NDOWN;
+
+    // The low-rank gate: silu(down / STREAMS), all LOWRANK inputs, shared.
+    threadgroup T xs[LOWRANK];
+    for (uint i = thread_position_in_threadgroup.x; i < LOWRANK; i += MIX_SG * 32) {
+        T a = T(float(dr[i]) / float(STREAMS));
+        auto y = 1 / (1 + metal::precise::exp(metal::abs(a)));
+        T sg = T((a < 0) ? y : 1 - y);
+        xs[i] = T(float(a) * float(sg));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The up product's rows for this channel (one per stream), then the mix.
+    int rows[STREAMS];
+    for (int s = 0; s < STREAMS; s++) {
+        rows[s] = s * D + int(c);
+    }
+    float acc[STREAMS];
+    bx_rows<T, GS, BITS, STREAMS, const threadgroup T*>(
+        (const device uint8_t*)w, scales, biases, xs, LOWRANK, rows, lane, acc);
+    if (lane == 0) {
+        size_t base = size_t(row) * STREAMS * D + c;
+        T total = T(0);
+        for (int s = 0; s < STREAMS; s++) {
+            T gs = T(acc[s]);
+            T y = 1 / (1 + metal::precise::exp(metal::abs(gs)));
+            T wt = (gs < 0) ? y : 1 - y;
+            T part = wt * normed[base + s * D];
+            total = (s == 0) ? T(0) + part : part + total;
+        }
+        mixed[size_t(row) * D + c] = total * scale[0];
+    }
+    WRITE_INJECT
+"""
+MIX_SG = 8
+
 # The write weights: 2 * sigmoid(down[LOWRANK + s] / STREAMS).
 _INJECT = """
-    if (threadgroup_position_in_grid.x == 0 && thread_index_in_simdgroup < STREAMS) {
-        int s = int(thread_index_in_simdgroup);
+    if (threadgroup_position_in_grid.x == 0 && thread_position_in_threadgroup.x < STREAMS) {
+        int s = int(thread_position_in_threadgroup.x);
         T a = T(float(dr[LOWRANK + s]) / float(STREAMS));
         auto y = 1 / (1 + metal::precise::exp(metal::abs(a)));
         T sg = T((a < 0) ? y : 1 - y);
@@ -166,6 +209,19 @@ _mix = mx.fast.metal_kernel(
     name="hc_mix", input_names=["down", "normed", "scale", "w", "scales", "biases"],
     output_names=["mixed"], source=_MIX_SOURCE.replace("WRITE_INJECT", ""), header=qmv.HEADER,
 )
+_mix_sg_inject = mx.fast.metal_kernel(
+    name="hc_mix_sg_inject", input_names=["down", "normed", "scale", "w", "scales", "biases"],
+    output_names=["mixed", "inject"], source=_MIX_SG_SOURCE.replace("WRITE_INJECT", _INJECT), header=qmv.HEADER,
+)
+_mix_sg = mx.fast.metal_kernel(
+    name="hc_mix_sg", input_names=["down", "normed", "scale", "w", "scales", "biases"],
+    output_names=["mixed"], source=_MIX_SG_SOURCE.replace("WRITE_INJECT", ""), header=qmv.HEADER,
+)
+
+
+def _quad(lowrank: int, bits: int) -> bool:
+    """Whether MLX runs the up product (input lowrank) as qmv_quad (dispatch_qmv)."""
+    return lowrank in (64, 128) and bits in (2, 4, 8)
 
 
 def _block(bits: int) -> int:
@@ -184,7 +240,9 @@ def fits(h: mx.array, d: int, down, up, lowrank: int) -> bool:
         h.dtype in (mx.bfloat16, mx.float16)
         and d % (N_READS * 32) == 0 and d // N_READS <= 1024 and h.shape[-1] == streams * d
         and bits_d in (4, 5, 8) and h.shape[-1] % _block(bits_d) == 0
-        and lowrank == 64 and bits_u in (4, 8) and gs_u in (32, 64) and lowrank % gs_u == 0 and (lowrank // 4) <= gs_u
+        and bits_u in (4, 5, 8) and gs_u in (32, 64, 128) and lowrank % gs_u == 0
+        and ((_quad(lowrank, bits_u) and (lowrank // 4) <= gs_u)
+             or (not _quad(lowrank, bits_u) and lowrank % _block(bits_u) == 0 and d % MIX_SG == 0))
         and all(a.dtype == h.dtype for a in (sd, bd, su, bu))
         and wd.shape[-1] * 32 // bits_d == h.shape[-1] and wu.shape[0] == h.shape[-1] and wu.shape[-1] * 32 // bits_u == lowrank
         and wd.shape[0] in (lowrank, lowrank + streams)
@@ -218,11 +276,15 @@ def read(h: mx.array, norm_weight: mx.array, eps: float, d: int, down, up, lowra
                            output_shapes=[h.shape, (R, ndown)], output_dtypes=[h.dtype] * 2, **kw)
     scale = mx.array([1 / streams], dtype=h.dtype)
     with_inject = ndown > lowrank
-    out = (_mix_inject if with_inject else _mix)(
-        inputs=[dn, normed, scale, wu, su, bu],
-        template=[("T", h.dtype), ("STREAMS", streams), ("D", d), ("NDOWN", ndown), ("LOWRANK", lowrank),
-                  ("GS", gs_u), ("BITS", bits_u)],
-        grid=(d // 8 * 32, R, 1), threadgroup=(32, 1, 1),
+    template = [("T", h.dtype), ("STREAMS", streams), ("D", d), ("NDOWN", ndown), ("LOWRANK", lowrank),
+                ("GS", gs_u), ("BITS", bits_u)]
+    if _quad(lowrank, bits_u):  # a quad per channel, 8 per simdgroup
+        kernel, grid, tg = (_mix_inject if with_inject else _mix), (d // 8 * 32, R, 1), (32, 1, 1)
+    else:  # a simdgroup per channel, MIX_SG per threadgroup
+        kernel, grid, tg = (_mix_sg_inject if with_inject else _mix_sg), (d * 32, R, 1), (MIX_SG * 32, 1, 1)
+        template.append(("MIX_SG", MIX_SG))
+    out = kernel(
+        inputs=[dn, normed, scale, wu, su, bu], template=template, grid=grid, threadgroup=tg,
         output_shapes=[(*lead, d)] + ([(*lead, streams)] if with_inject else []),
         output_dtypes=[h.dtype] * (2 if with_inject else 1),
     )

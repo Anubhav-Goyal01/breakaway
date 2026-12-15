@@ -653,17 +653,19 @@ def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
 @pytest.mark.parametrize("residual", [True, False])
 @pytest.mark.parametrize("rows", [1, 3])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compiled, monkeypatch):
+@pytest.mark.parametrize("lowrank", [256, 64])
+def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compiled, lowrank, monkeypatch):
     """A hyper-connection read (the pending add, the norm, down, the gates, up, the
     mix) in two kernels (kernels.hc_read), bit for bit as GatedResidual.read's ops, at
-    Qwen4's shapes (4 streams of 2,048, low rank 64), both bit widths the files use."""
+    Qwen4's shapes (4 streams of 2,048, low rank 256: an up product MLX runs as
+    qmv_fast; 64: as qmv_quad), both bit widths the files use."""
     from types import SimpleNamespace
 
     from breakaway.kernels import hc_read
     from breakaway.models.qwen4.model import GatedResidual
     from breakaway.runtime import rows_apart
 
-    c = SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=64, rms_norm_eps=1e-6, group_size=64, bits=bits)
+    c = SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=lowrank, rms_norm_eps=1e-6, group_size=64, bits=bits)
     g = GatedResidual(c, inject=inject)
     mx.random.seed(100 + bits + rows)
     for layer in (g.input_mix_weight_down, g.input_mix_weight_up):
@@ -689,6 +691,10 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
     real = hc_read.read
     monkeypatch.setattr(hc_read, "read", lambda *a, **k: calls.append(1) or real(*a, **k))
     fused = run()
+    if lowrank % ((32 // bits) * 2 * 32) and lowrank not in (64, 128):
+        # 4-bit rows of 256: MLX's plain qmv (not qmv_fast, whose block is 512), which hc_read does not do
+        assert not calls
+        pytest.skip("up product outside qmv_fast and qmv_quad: the separate ops")
     assert calls
     monkeypatch.setattr(hc_read, "fits", lambda *a: False)
     separate = run()
