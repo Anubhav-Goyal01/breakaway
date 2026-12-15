@@ -279,7 +279,7 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head):
     replies were decoded. It gives the tokens, rounds and acceptances of the stream
     functions fed the same pieces directly, so the head's pending row survives the
     pieces and the restores (a misaligned row would only lower acceptance)."""
-    from breakaway.server import Engine
+    from breakaway.prefix_cache import Engine
     from breakaway.speculative import Stats, feed, speculative_greedy_stream
 
     ids = eval_ids()[:40]
@@ -345,7 +345,7 @@ def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, 
 
 def test_the_server_at_depth_2_emits_plain_greedys_tokens(exact, mtp_head):
     """Engine(depth=2): two chained guesses a round; the reply is plain greedy's."""
-    from breakaway.server import Engine
+    from breakaway.prefix_cache import Engine
 
     engine = Engine(exact, mtp_head, max_len=4096, depth=2)
     ids = eval_ids()[:2116]
@@ -354,7 +354,7 @@ def test_the_server_at_depth_2_emits_plain_greedys_tokens(exact, mtp_head):
 
 
 def test_the_server_takes_depth_1_or_2():
-    from breakaway.server import Engine
+    from breakaway.prefix_cache import Engine
 
     for bad in (3, "auto"):
         with pytest.raises(ValueError):

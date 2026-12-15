@@ -1,0 +1,296 @@
+"""The model's cache slots and the snapshots of earlier prompts kept in them, so a follow-up request
+feeds only what is new. Used only from the worker thread, which owns the model."""
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class _Entry:
+    ids: tuple
+    main: object
+    head: object
+    pending: object
+    pinned: bool = False  # the end of the system prompt and tools: never evicted
+
+
+@dataclass(eq=False)  # compared by identity (its fields hold arrays)
+class _Slot:
+    """One cache pair and the snapshots taken in it; a snapshot restores only into its own cache."""
+
+    cache: object
+    head_cache: object
+    empty: _Entry
+    entries: list = field(default_factory=list)
+    used: int = 0  # when it last served a request (Engine.clock)
+    max_len: int = 0  # positions its cache holds
+
+
+class Engine:
+    """The model, its cache slots and their prefix caches. Used only from the worker thread."""
+
+    def __init__(self, model, head=None, max_len=65536, snapshots=8, chunk=None, slots=2, route_after=8192,
+                 slot_lens=None, held_cap=None, depth=1):
+        import mlx.core as mx
+
+        from breakaway.engine import PREFILL_CHUNK
+
+        self.mx, self.model, self.head = mx, model, head
+        self.max_len, self.keep, self.chunk = max_len, snapshots, chunk or PREFILL_CHUNK
+        self.route_after = route_after
+        # Guesses the head chains a round, 1 or 2.
+        if depth not in (1, 2):
+            raise ValueError(f"depth: 1 or 2, not {depth!r}")
+        self.depth = depth
+        self.keep_windows = False  # _divergence: keep the tokens around the split (--log-divergence)
+        # slot_lens: slots of different sizes (a long one for the conversation, a short one for
+        # side requests); else `slots` slots of max_len.
+        lens = list(slot_lens) if slot_lens else [max_len] * max(slots, 1)
+        self.max_len = max(lens)
+        self.slots = [self._new_slot(n) for n in lens]
+        # held_cap: cache rows allocated across all slots; past it, the other slots give rows
+        # back, least recently used first.
+        self.held_cap = held_cap
+        self.slot, self.clock, self.last = self.slots[0], 0, {}
+
+    def _new_slot(self, n: int) -> _Slot:
+        cache = self.model.make_cache(n)
+        head_cache = self.head.make_cache(n) if self.head else None
+        empty = _Entry((), self.model.snapshot(cache), self.head.snapshot(head_cache) if self.head else None, None)
+        return _Slot(cache, head_cache, empty, max_len=n)
+
+    # The slot serving the current request.
+    cache = property(lambda self: self.slot.cache)
+    head_cache = property(lambda self: self.slot.head_cache)
+    empty = property(lambda self: self.slot.empty)
+    entries = property(lambda self: self.slot.entries)
+
+    def _choose(self, ids: list, need: int = 0) -> _Slot:
+        """The slot holding the longest start of ids, else the least recently used one."""
+        P = len(ids)
+
+        def match(slot):
+            return max((len(e.ids) for e in slot.entries if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids), default=0)
+
+        scored = []
+        for slot in self.slots:
+            if slot.max_len < need:  # too short for this prompt and its reply
+                continue
+            m = match(slot)
+            held = max((len(e.ids) for e in slot.entries), default=0)
+            scored.append((m, -(held - m), slot.used, slot))
+        best = max(scored, key=lambda x: x[:3])
+        # Otherwise the shortest slot that fits, then the least recently used, so an unrelated
+        # request leaves the conversation's slot warm.
+        lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
+        if best[0] == 0 or (-best[1] > self.route_after and best[0] - lru[0] <= self.route_after):
+            best = lru
+        return best[3]
+
+    def _divergence(self, ids: list) -> dict:
+        """Where ids leave the longest prompt the chosen slot has held, and with keep_windows the tokens around it."""
+        longest = max((e.ids for e in self.entries), key=len, default=())
+        if not longest:
+            return {}
+        n = min(len(ids), len(longest))
+        d = next((i for i in range(n) if ids[i] != longest[i]), n)
+        out = {"diverge_at": d, "diverge_of": len(longest)}
+        if self.keep_windows and d < len(longest):
+            window = 24
+            out["diverge_window"] = {"at": max(d - window, 0), "new": list(ids[max(d - window, 0) : d + window]),
+                                     "held": list(longest[max(d - window, 0) : d + window])}
+        return out
+
+    def _evict(self) -> None:
+        """Down to `keep` snapshots in the current slot, keeping the rest evenly spread over the conversation."""
+        entries = self.slot.entries
+        while len([e for e in entries if not e.pinned]) > max(self.keep, 0):
+            ends = [e for e in entries[:-1] if len(e.ids) % self.chunk and not e.pinned]
+            if ends:
+                entries.remove(ends[0])
+                continue
+            free = [i for i in range(len(entries)) if not entries[i].pinned]
+            if len(free) < 3:
+                del entries[free[0]]
+                continue
+            i = min(free[1:-1], key=lambda i: len(entries[i + 1].ids) - len(entries[i - 1].ids))
+            del entries[i]
+
+    def _rows(self, slot) -> int:
+        """Cache rows the slot has allocated (what its memory follows)."""
+        return slot.cache.capacity
+
+    def _round(self, n: int) -> int:
+        g = self.model.grow_by
+        return max(g, -(-n // g) * g)
+
+    def _truncate(self, slot, length: int) -> dict:
+        """Cut a slot back to its longest snapshot of at most `length` tokens, its pinned one kept."""
+        t0, rows = time.perf_counter(), self._rows(slot)
+        pin = max((len(e.ids) for e in slot.entries if e.pinned), default=0)
+        keep = max(length, pin)
+        fits = [e for e in slot.entries if len(e.ids) <= keep]
+        to = max(fits, key=lambda e: len(e.ids), default=slot.empty)
+        try:
+            self.model.restore(slot.cache, to.main)
+            if self.head:
+                self.head.restore(slot.head_cache, to.head)
+        except ValueError:  # rewritten since: nothing of it is usable
+            to, fits = slot.empty, []
+            self.model.restore(slot.cache, to.main)
+            if self.head:
+                self.head.restore(slot.head_cache, to.head)
+        slot.entries = [e for e in fits if len(e.ids) <= len(to.ids)]
+        self.model.shrink(slot.cache, len(to.ids))
+        if self.head:
+            self.head.shrink(slot.head_cache, len(to.ids))
+        return {"slot": self.slots.index(slot), "tokens": len(to.ids), "rows_from": rows, "rows_to": self._rows(slot),
+                "ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+    def _make_room(self, rows: int) -> list:
+        """Keep allocated rows within held_cap with `rows` reserved in the current slot."""
+        if not self.held_cap:
+            return []
+        done = []
+        if self._rows(self.slot) > self._round(rows):
+            t0, before = time.perf_counter(), self._rows(self.slot)
+            self.model.shrink(self.cache, rows)
+            if self.head:
+                self.head.shrink(self.head_cache, rows)
+            done.append({"slot": self.slots.index(self.slot), "tokens": None, "rows_from": before,
+                         "rows_to": self._rows(self.slot), "ms": round((time.perf_counter() - t0) * 1000, 1)})
+        room = self.held_cap - max(self._rows(self.slot), self._round(rows))
+        others = sorted((s for s in self.slots if s is not self.slot), key=lambda s: s.used)
+        for slot in others:
+            over = sum(self._rows(s) for s in others) - room
+            if over <= 0:
+                break
+            allowed = self._rows(slot) - over  # rows this slot may keep
+            g = self.model.grow_by
+            done.append(self._truncate(slot, max(allowed // g * g, 0)))
+        return done
+
+    def _head_snapshot(self):
+        return self.head.snapshot(self.head_cache) if self.head else None
+
+    def _restore(self, e: _Entry) -> None:
+        self.model.restore(self.cache, e.main)
+        if self.head:
+            self.head.restore(self.head_cache, e.head)
+
+    def start(self, ids: list, n: int, temperature: float, top_k: int, top_p: float, seed: int, pin: int | None = None,
+              reserve: int | None = None, cancel=None):
+        """A token stream for the reply to ids, and how many prompt tokens came from the prefix cache."""
+        from breakaway import speculative as sp
+        from breakaway.engine import prefill
+
+        if cancel is not None and cancel.is_set():
+            # Cancelled while queued: touch nothing, so no warm conversation is cut back for it.
+            return None, 0
+        mx, P = self.mx, len(ids)
+        x = mx.array(ids)[None]
+        self.slot = self._choose(ids, P + n + 2)  # a speculative round may feed two tokens past the last
+        self.clock += 1
+        self.slot.used = self.clock
+        held = max((len(e.ids) for e in self.entries), default=0)
+        div = self._divergence(ids)  # before this slot's snapshots past the match go
+        start = self.empty
+        for e in sorted(self.entries, key=lambda e: -len(e.ids)):
+            if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids:
+                try:
+                    self._restore(e)
+                except ValueError:  # its tokens were rewritten since
+                    self.entries.remove(e)
+                    continue
+                start = e
+                break
+        if start is self.empty:
+            self._restore(self.empty)
+        hit, pending = len(start.ids), start.pending
+        # Rows from `hit` on are about to be rewritten: only snapshots of a start of this
+        # prompt stay valid.
+        path = tuple(ids[:hit])
+        self.slot.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
+        self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": held - hit, **div}
+        truncated = self._make_room(P + (n if reserve is None else min(reserve, n)) + 2)
+        if truncated:
+            self.last["truncated"] = truncated
+        # A snapshot at every chunk multiple lets prompts that share a long start reuse it
+        # even when they differ before the end.
+        ends = list(range((hit // self.chunk + 1) * self.chunk, P - 1, self.chunk)) + [P - 1]
+        if pin is not None and hit < pin < P - 1 and pin not in ends:
+            ends = sorted(ends + [pin])
+        a = hit
+        for b in ends if hit < P - 1 else []:
+            if cancel is not None and cancel.is_set():  # the client went away: keep the snapshots made so far
+                self._evict()
+                return None, hit
+            if self.head:
+                _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
+            else:
+                prefill(self.model, x[:, a:b], self.cache, self.chunk)
+            self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin))
+            a = b
+        self._evict()
+        return self._stream(x[:, P - 1 :], n, temperature, top_k, top_p, seed, pending), hit
+
+    def resume(self, position: int, tokens: list, n: int, temperature: float, top_k: int, top_p: float, seed: int):
+        """A stream that goes on from where the last one was closed, feeding `tokens` first; None if it can't."""
+        from breakaway import speculative as sp
+        from breakaway.engine import prefill
+
+        if self.head and self.stats.pending is None:
+            return None
+        # Whether tokens[0] is already in the cache depends on how the last stream ended:
+        # read it from the cache.
+        held = self.cache.position - (position - len(tokens))
+        if held == 1 and not self.head and len(tokens) > 1:
+            tokens = tokens[1:]
+        elif held != 0:
+            return None  # the worker rereads from the last snapshot
+        x = self.mx.array(tokens)[None]
+        pending = None
+        if x.shape[1] > 1:
+            if self.head:
+                _, pending = sp.feed(self.model, self.head, x[:, :-1], self.cache, self.head_cache, self.stats.pending, self.chunk)
+            else:
+                prefill(self.model, x[:, :-1], self.cache, self.chunk)
+        elif self.head:
+            pending = self.stats.pending
+        return self._stream(x[:, -1:], n, temperature, top_k, top_p, seed, pending)
+
+    def _stream(self, last, n: int, temperature: float, top_k: int, top_p: float, seed: int, pending):
+        from breakaway import speculative as sp
+
+        sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
+        if not self.head:
+            if sampling:
+                return sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n)
+            return sp.greedy_stream(self.model, last, self.cache, n=n)
+        self.stats = stats = sp.Stats(round_log=[])
+        if sampling:
+            return sp.speculative_sample_stream(self.model, self.head, last, sampling, self.cache, self.head_cache,
+                                                seed=seed, stats=stats, n=n, pending=pending, depth=self.depth)
+        return sp.speculative_greedy_stream(self.model, self.head, last, self.cache, self.head_cache, stats=stats, n=n,
+                                            pending=pending, depth=self.depth)
+
+
+def load_engine(args) -> Engine:
+    import mlx.core as mx
+
+    from breakaway.load import load
+
+    # Unlimited, MLX keeps gigabytes of freed buffers the rest of the machine cannot use.
+    mx.set_cache_limit(int(args.cache_limit_gb * (1 << 30)))
+    model = load(Path(args.model_dir))
+    head = None
+    if args.mtp:
+        from breakaway.models.qwen4.mtp import load_mtp
+
+        head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
+    engine = Engine(model, head, args.max_len, args.snapshots, slots=args.slots,
+                    depth=int(getattr(args, "depth", "1")),
+                    route_after=args.route_after, slot_lens=args.slot_lens, held_cap=args.held_cap or None)
+    engine.keep_windows = getattr(args, "log_divergence", False)
+    return engine
