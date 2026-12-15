@@ -24,6 +24,7 @@ _SOURCE = """
     constexpr int SIMD_SIZE = 32;
     constexpr int NB = C / D;          // channel blocks (heads) per row
     constexpr int W = K - 1;           // the window kept between calls
+    const int S = int(src_shape[1]);   // new tokens: at run time, so every call length shares one kernel
     threadgroup float local_inv_mean[1];
     threadgroup float local_sums[SIMD_SIZE];
 
@@ -140,7 +141,7 @@ def deltanet_prep(src: mx.array, past: mx.array, weight: mx.array, key_dim: int,
     conv_in, state, q, k, v = _prep(
         inputs=[src, past, weight, mx.array([eps], dtype=mx.float32), mx.array([q_scale], dtype=T),
                 mx.array([k_scale], dtype=T)],
-        template=[("T", T), ("C", conv_dim), ("K", K), ("S", S), ("D", head_dim), ("KEY_DIM", key_dim),
+        template=[("T", T), ("C", conv_dim), ("K", K), ("D", head_dim), ("KEY_DIM", key_dim),
                   ("SRC_STRIDE", stride), ("N_READS", N_READS)],
         grid=(rows * (conv_dim // head_dim) * threads, 1, 1),
         threadgroup=(threads, 1, 1),

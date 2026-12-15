@@ -340,6 +340,7 @@ _SOURCE = r"""
   threadgroup float pbuf[BLK * 16];
   threadgroup float2 mbuf[WN * 32];
   threadgroup float2 lbuf[WN * 32];
+  const int TOPK = int(idx_shape[1]);  // at run time: one kernel for every selection width
   const device int* ip = idx + (long)qi * TOPK;
   const float sl2 = scale[0] * M_LOG2E_F;
 
@@ -635,7 +636,6 @@ def indexed_attention(
             ("T", q.dtype),
             ("R", dim),
             ("RP", rope),
-            ("TOPK", indices.shape[-1]),
             ("WN", wn),
             ("G", group),
             ("KVH", kv_heads or 1),

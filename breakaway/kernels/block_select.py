@@ -24,6 +24,9 @@ _SOURCE = """
     const uint lid = thread_position_in_threadgroup.x;
     const uint simd_lid = thread_index_in_simdgroup;
     const uint simd_gid = simdgroup_index_in_threadgroup;
+    // The block count is read at run time: a template value would compile a new kernel
+    // every 4 tokens (MLX hashes template args into the source; libraries are never evicted).
+    const int NB = int(scores_shape[1]);
     const device float* s = scores + size_t(row) * NB;
 
     threadgroup atomic_uint hist[256];
@@ -153,6 +156,13 @@ _kernel = mx.fast.metal_kernel(
 )
 
 
+def _ept(n: int) -> int:
+    """Keys a thread holds: ceil(n / TG) rounded up to a power of two (at most 6 kernels
+    for every n up to 32 * TG). The result doesn't depend on it: each thread holds a
+    contiguous run of indices, so index order, and with it the selection, is the same."""
+    return 1 << max(-(-n // TG) - 1, 0).bit_length()
+
+
 def fits(n_blocks: int, k: int) -> bool:
     return 0 < k <= n_blocks and k <= 2048 and n_blocks <= 32 * TG  # tk+ti in 16 KB; keys in registers
 
@@ -168,7 +178,7 @@ def select(scores: mx.array, n_complete: mx.array, last_visible: mx.array, last_
     tok, valid = _kernel(
         inputs=[scores.reshape(R, n).astype(mx.float32), n_complete.reshape(R).astype(mx.int32), lv,
                 mx.array([last_row], dtype=mx.int32)],
-        template=[("NB", n), ("K", k), ("KP", kp), ("RR", r), ("EPT", -(-n // TG)), ("TG", TG)],
+        template=[("K", k), ("KP", kp), ("RR", r), ("EPT", _ept(n)), ("TG", TG)],
         grid=(TG, R, 1), threadgroup=(TG, 1, 1),
         output_shapes=[(R, (k + 1) * r), (R, (k + 1) * r)], output_dtypes=[mx.int32, mx.bool_],
     )
