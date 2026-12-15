@@ -20,16 +20,22 @@ import mlx.core as mx
 # moe_fused.py runs the same functions inside its own kernel.
 HEADER = """
 // Top K of row's E scores in argsort order: the largest first, equal scores by
-// lower index. Lane i < K ends holding pick i (its score and expert).
+// lower index. Lane i < K ends holding pick i (its score and expert). Always K
+// distinct experts below E: a NaN score counts as -inf, and picks are marked taken
+// (not set to -inf), so a row of NaN or -inf picks experts 0..K-1 instead of an
+// expert id past the weights.
 template <int E, int K>
 inline void route_pick(const device float* scores, uint lane, thread float& picked_v, thread uint& picked_e) {
     constexpr int SIMD_SIZE = 32;
     constexpr int PER_LANE = (E + SIMD_SIZE - 1) / SIMD_SIZE;
+    static_assert(PER_LANE <= 32, "taken is one bit per score a lane holds");
     float v[PER_LANE];
     for (int j = 0; j < PER_LANE; j++) {
         uint e = lane + j * SIMD_SIZE;
-        v[j] = e < E ? float(scores[e]) : -INFINITY;
+        float s = e < E ? float(scores[e]) : -INFINITY;
+        v[j] = isnan(s) ? -INFINITY : s;
     }
+    uint taken = 0;
     picked_v = -INFINITY;
     picked_e = 0;
     for (int i = 0; i < K; i++) {
@@ -37,7 +43,7 @@ inline void route_pick(const device float* scores, uint lane, thread float& pick
         uint best_e = UINT_MAX;
         for (int j = 0; j < PER_LANE; j++) {
             uint e = lane + j * SIMD_SIZE;
-            if (e < E && (v[j] > best || (v[j] == best && e < best_e))) {
+            if (e < E && !(taken & (1u << j)) && (v[j] > best || (v[j] == best && e < best_e))) {
                 best = v[j];
                 best_e = e;
             }
@@ -46,7 +52,7 @@ inline void route_pick(const device float* scores, uint lane, thread float& pick
         uint top_e = simd_min(best == top ? best_e : UINT_MAX);
         for (int j = 0; j < PER_LANE; j++) {
             if (lane + j * SIMD_SIZE == top_e) {
-                v[j] = -INFINITY;
+                taken |= 1u << j;
             }
         }
         if (lane == uint(i)) {

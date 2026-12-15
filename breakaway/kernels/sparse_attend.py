@@ -34,6 +34,10 @@ _PASS1 = """
     const int q_batch_head_idx = batch_idx * num_q_heads + q_head_idx;
     const int o_offset = q_batch_head_idx;  // one query a head
     const uint simd_lid = thread_index_in_simdgroup;
+    // Cache rows and selection length at run time: as template values each new cache size or
+    // selection length (it grows with the context up to the budget) compiled a new kernel.
+    const int ROWS = int(keys_shape[2]);
+    const int N = int(tok_shape[2]);
 
     const device T* qp = queries + o_offset * D + simd_lid * qk_per_thread;
     // SHARED: every batch entry is one query row of the same cache (batch 1).
@@ -217,12 +221,12 @@ def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: 
     rows tok of keys and values (per batch entry and kv head), without gathering them.
     q (B, Hq, 1, D); keys, values (B, Hkv, rows, D); tok (B, 1, N) int; valid (B, 1, N) bool."""
     B, Hq, _, D = q.shape
-    Hkv, rows = keys.shape[1], keys.shape[2]
+    Hkv = keys.shape[1]
     V = values.shape[-1]
     N = tok.shape[-1]
     gqa = Hq // Hkv
     nb = blocks(N, gqa)
-    tmpl = [("T", q.dtype), ("D", D), ("V", V), ("GQA", gqa), ("NKV", Hkv), ("SHARED", shared), ("BLOCKS", nb), ("N", N), ("ROWS", rows), ("TK", 4)]
+    tmpl = [("T", q.dtype), ("D", D), ("V", V), ("GQA", gqa), ("NKV", Hkv), ("SHARED", shared), ("BLOCKS", nb), ("TK", 4)]
     partials, sums, maxs = _pass1(
         inputs=[q, keys, values, tok.astype(mx.int32), valid, mx.array([scale], dtype=mx.float32)],
         template=tmpl, grid=(Hkv * 32, B * gqa, nb), threadgroup=(32, gqa, 1),

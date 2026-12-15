@@ -149,6 +149,31 @@ def test_growth_keeps_only_current_compiled_steps():
     assert {k[0] for k in model._compiled_steps} == {12}
 
 
+def test_growth_keeps_the_steps_other_caches_use():
+    """F29: one slot's cache growing leaves the compiled steps of the capacity another
+    live cache still has (no retrace for it); they go once no cache has it."""
+    import gc
+
+    model = _grown(4)
+    a, b = model.make_cache(32), model.make_cache(32)
+    for c in (a, b):
+        model.forward(TOKENS[:, :2], c)
+        model.forward(TOKENS[:, 2:3], c)
+    at4 = dict(model._compiled_steps)
+    assert at4 and {k[0] for k in at4} == {4} and (a.capacity, b.capacity) == (4, 4)
+    model.forward(TOKENS[:, 3:4], a)
+    model.forward(TOKENS[:, 4:5], a)  # a grows to 8
+    assert a.capacity == 8
+    model.forward(TOKENS[:, 3:4], b)  # b, still at 4: the same compiled step, not a new trace
+    assert b.capacity == 4
+    assert {k: f for k, f in model._compiled_steps.items() if k[0] == 4} == at4
+    del b, c  # c: the loop's last cache, b
+    gc.collect()
+    model.forward(TOKENS[:, 5:9], a)  # grows a to 12: no live cache at 4 or 8
+    model.forward(TOKENS[:, 9:10], a)
+    assert a.capacity == 12 and {k[0] for k in model._compiled_steps} == {12}
+
+
 def test_restore_replays_exactly_across_a_growth():
     model = _grown(4)
     cache = model.make_cache(32)

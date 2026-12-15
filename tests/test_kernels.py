@@ -277,6 +277,32 @@ def test_route_is_the_separate_ops(rows, ties, compiled):
         assert mx.array_equal(a, b).item(), (a, b)
 
 
+@pytest.mark.parametrize("row", ["all_nan", "all_neg_inf", "some_nan"])
+def test_route_never_picks_an_expert_past_the_weights(row):
+    """F22: a NaN or -inf router row (a NaN hidden state) still gives 8 distinct experts
+    below 256, the ids the fused MoE kernels read weights at. Some NaN scores: the top 8
+    of the rest, NaN counted as -inf."""
+    from breakaway.kernels.router import route
+
+    mx.random.seed(45)
+    scores = mx.random.normal((1, 1, 256)) * 3
+    nan = mx.array(float("nan"))
+    if row == "all_nan":
+        scores = mx.full(scores.shape, nan)
+    elif row == "all_neg_inf":
+        scores = mx.full(scores.shape, -float("inf"))
+    else:
+        scores = mx.where(mx.arange(256) % 3 == 0, nan, scores)
+    idx, _ = route(scores, 8)
+    picks = idx[0, 0].tolist()
+    assert all(0 <= e < 256 for e in picks) and len(set(picks)) == 8, picks
+    if row == "some_nan":
+        clean = mx.where(mx.isnan(scores), -float("inf"), scores)
+        assert picks == mx.argpartition(-clean, 7, axis=-1)[0, 0, :8].tolist()
+    else:
+        assert sorted(picks) == list(range(8))
+
+
 @pytest.mark.parametrize("rows", [1, 2, 7])
 def test_route_stacked_gives_both_halves(rows):
     """stacked=True: the same experts and weights, plus the experts then the

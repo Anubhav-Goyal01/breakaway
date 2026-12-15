@@ -284,13 +284,13 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
 
 @pytest.fixture(scope="module")
 def server(qwen4, head, qwen4_path):
-    from breakaway.server import Engine, serve
+    from breakaway.server import Engine, serve, stop
 
     args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8, verbose=False)
     srv = serve(args, make_engine=lambda: Engine(qwen4, head, 8192))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
-    srv.shutdown()
+    stop(srv)  # the worker and its two-slot engine too, not only the HTTP side (F9)
 
 
 def _post(url, body):
@@ -714,6 +714,35 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
         assert m <= allowed, (fed, i, m)
 
 
+def test_resume_without_the_head_goes_on_exactly(qwen4_with):
+    """F28: a plain stream (no --mtp) closed early has already fed its last token, so a
+    resume after a thinking cut must not feed it again. Exact short calls, so the resumed
+    run is the uninterrupted one token for token. Fed 1 and 3: the server feeds the close
+    of thinking; with nothing fed the cache can't go on (it reports None: reread)."""
+    from breakaway.server import Engine
+
+    exact = qwen4_with(exact_short_calls=True)
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
+    engine = Engine(exact, None, max_len=4096)
+    N = 90
+    s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+    whole = list(s)
+    s.close()
+    for fed in (1, 3, 0):  # the double feed is checked first
+        s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+        got = []
+        for t in s:
+            got.append(t)
+            if len(got) == 40:
+                break
+        s.close()
+        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, 0.0, 0, 1.0, 0)
+        if fed == 0:
+            assert tail is None
+            continue
+        assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
+
+
 def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with):
     """The same resume with exact_short_calls, where a checking call rounds as one-token
     calls do: no near-tie allowance, the resumed run is the uninterrupted one token for
@@ -914,9 +943,9 @@ class _FakeEngine:
 
     head = None
 
-    def __init__(self, reply: list, eos: int, hold=False, bad_last=0):
+    def __init__(self, reply: list, eos: int, hold=False, bad_last=0, trickle=False):
         self.mx, self.reply, self.eos, self.hold, self.bad_last = mx, reply, eos, hold, bad_last
-        self.cancelled, self.calls = [], 0
+        self.cancelled, self.calls, self.trickle, self.stopped = [], 0, trickle, []
 
     @property
     def last(self):
@@ -934,6 +963,16 @@ class _FakeEngine:
             return None, 0
 
         def stream():
+            if self.trickle:  # a long reply, a token every 20 ms (until the worker stops reading)
+                self.trickle = False
+                import time
+                try:
+                    for i in range(1500):
+                        time.sleep(0.02)
+                        yield self.reply[i % len(self.reply)]
+                finally:
+                    self.stopped.append(time.perf_counter())
+                return
             yield from self.reply
             yield self.eos
 
@@ -1000,6 +1039,30 @@ def test_a_client_gone_during_prefill_cancels_it_and_the_next_request_runs(chat,
         srv.shutdown()
 
 
+def test_a_client_gone_while_tokens_flow_stops_the_reply(chat, qwen4_path):
+    """F26: a non-streamed request whose client leaves mid-reply, while a token arrives every
+    20 ms (so the event queue is never idle for the old 1 s wait), is cancelled within about
+    the handler's check interval, not after max_tokens; the next request then runs."""
+    import socket
+    import time
+
+    engine = _FakeEngine(chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], trickle=True)
+    srv, url = _fake_server(qwen4_path, engine)
+    try:
+        body = json.dumps(dict(SHORT, max_tokens=4000)).encode()
+        s = socket.create_connection(srv.server_address)
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n"
+                  b"content-length: %d\r\n\r\n%s" % (len(body), body))
+        time.sleep(1.0)  # tokens flowing
+        s.close()
+        t0 = time.perf_counter()
+        reply = json.loads(_post(url + "/v1/messages", SHORT).read())
+        assert engine.stopped and engine.stopped[0] - t0 < 2.0, (engine.stopped, t0)
+        assert reply["content"] == [{"type": "text", "text": "Hello."}]
+    finally:
+        srv.shutdown()
+
+
 def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
     from breakaway.server import Engine
 
@@ -1012,6 +1075,25 @@ def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
     stream, hit = engine.start(ids, 8, 0.0, 0, 1.0, 0)  # the engine is still usable
     assert next(stream) is not None
     stream.close()
+
+
+def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, head, chat):
+    """F27: a job whose client left while it waited in the queue changes nothing: no slot
+    chosen, no restore, the warm conversation's snapshots and rows kept."""
+    from breakaway.server import Engine
+
+    engine = Engine(qwen4, head, 4096, chunk=256, slots=1)
+    warm = chat.encode([{"role": "user", "content": "word " * 900}])
+    stream, _ = engine.start(warm, 4, 0.0, 0, 1.0, 0)
+    list(stream)
+    state = lambda: (engine.clock, [s.used for s in engine.slots], [e.ids for e in engine.entries],  # noqa: E731
+                     [len(s.entries) for s in engine.slots], engine.cache.position)
+    before = state()
+    other = chat.encode([{"role": "user", "content": "other " * 3000}])  # would need the room the warm one holds
+    cancel = threading.Event()
+    cancel.set()
+    assert engine.start(other, 8, 0.0, 0, 1.0, 0, cancel=cancel) == (None, 0)
+    assert state() == before
 
 
 def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_path, monkeypatch):
@@ -1052,3 +1134,71 @@ def test_the_logged_peak_starts_after_loading():
     threading.Thread(target=worker, args=(load, queue.Queue(), ready, set()), daemon=True).start()
     assert ready["event"].wait(30) and "error" not in ready
     assert mx.get_peak_memory() < mx.get_active_memory() + 200e6
+
+
+def _judged(times, oks, r0=1.6):
+    """Engine._losing over a synthetic round log (no model, no GPU): the rounds at
+    which it checked, with the gain it read, and the round it first said losing (None:
+    never)."""
+    from breakaway import speculative as sp
+    from breakaway.server import Engine
+
+    engine = Engine.__new__(Engine)
+    engine.r0 = lambda at, mode: r0
+    stats = sp.Stats(round_log=[(0.0, True)])
+    losing = engine._losing(0, "greedy", stats)
+    t, checks = 0.0, []
+    for i, (dt, ok) in enumerate(zip(times, oks)):
+        t += dt
+        stats.round_log.append((t, ok))
+        losing.gain = None
+        lost = losing()
+        if losing.gain is not None:
+            checks.append((i + 1, losing.gain))
+        if lost:
+            return checks, i + 1
+    return checks, None
+
+
+def _rounds(n, every_miss, ok_s=0.020, miss_s=0.024):
+    """n rounds, every `every_miss`-th rejected; a round after an acceptance takes
+    ok_s, after a rejection miss_s."""
+    oks = [i % every_miss != every_miss - 1 for i in range(n)]
+    return [miss_s if not prev else ok_s for prev in [True] + oks[:-1]], oks
+
+
+def test_losing_waits_for_a_window_then_checks_every_16_rounds():
+    """F9: no verdict before 64 rounds of the stretch, then one every 16."""
+    times, oks = _rounds(200, 10)
+    checks, lost = _judged(times, oks)
+    assert lost is None and [i for i, _ in checks] == [65, 81, 97, 113, 129, 145, 161, 177, 193]
+
+
+def test_losing_reads_acceptance_and_round_times():
+    """F9, the fallback tests' verdicts without a GPU: a = 0.9 with rounds of 1.6 plain
+    steps wins (gain ~1.16); a = 0.5 with a 30% dearer round after a miss loses at the
+    first check (~0.82); a 2 s stall or every round 3x slower changes no gain."""
+    times, oks = _rounds(200, 10)
+    checks, lost = _judged(times, oks)
+    assert lost is None and all(g > 1.1 for _, g in checks)
+    assert _judged(*_rounds(200, 2, miss_s=0.026))[1] == 65
+    for other in ([t + 2.0 if i == 100 else t for i, t in enumerate(times)], [3 * t for t in times]):
+        got, lost = _judged(other, oks)  # the same checks and gains, to rounding (times are sums of floats)
+        assert lost is None and [i for i, _ in got] == [i for i, _ in checks]
+        assert all(abs(g - h) < 1e-9 for (_, g), (_, h) in zip(got, checks))
+
+
+@pytest.mark.parametrize("side, lost", [(0.99, 65), (1.01, None)])
+def test_losing_at_the_line(side, lost):
+    """F9: the switch line is gain < 0.95, exactly. One check (65 rounds); r0 set so the
+    gain lands 1% under or over the line (the gain is proportional to 1 / r0)."""
+    from breakaway.speculative import round_gain
+
+    times, oks = _rounds(65, 10)
+    log, t = [(0.0, True)], 0.0
+    for dt, ok in zip(times, oks):
+        t += dt
+        log.append((t, ok))
+    g1 = round_gain(log[-65:], 1.0)
+    checks, got = _judged(times, oks, r0=g1 / (0.95 * side))
+    assert len(checks) == 1 and abs(checks[0][1] - 0.95 * side) < 1e-9 and got == lost

@@ -698,6 +698,11 @@ class Engine:
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
+        if cancel is not None and cancel.is_set():
+            # Cancelled while queued: touch nothing. Choosing a slot, restoring, pruning its
+            # snapshots and making room (which can cut other slots back) would throw away a
+            # warm conversation's state for a request nobody is waiting for.
+            return None, 0
         mx, P = self.mx, len(ids)
         x = mx.array(ids)[None]
         self.slot = self._choose(ids, P + n + 2)  # a speculative round may feed two tokens past the last
@@ -759,6 +764,14 @@ class Engine:
 
         if self.head and (self.fallback or self.stats.switches or self.stats.pending is None):
             return None
+        # A closed speculative stream rolls back to before tokens[0]; a plain one closed early
+        # has already fed tokens[0] (its next step was queued: speculative.greedy_stream), one
+        # that ran to its n has not. Read which from the cache, never assume it.
+        held = self.cache.position - (position - len(tokens))
+        if held == 1 and not self.head and len(tokens) > 1:
+            tokens = tokens[1:]
+        elif held != 0:
+            return None  # the worker rereads from the last snapshot
         x = self.mx.array(tokens)[None]
         pending = None
         if x.shape[1] > 1:
@@ -960,7 +973,8 @@ def load_engine(args) -> Engine:
 
 
 def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
-    """Runs jobs one at a time; make_engine() is called here, on this thread."""
+    """Runs jobs one at a time; make_engine() is called here, on this thread. A None
+    job stops it (stop(server)), and the engine goes with it."""
     try:
         engine = make_engine()
     except Exception as e:  # noqa: BLE001 - reported to the main thread
@@ -977,6 +991,8 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
     ready["event"].set()
     while True:
         job = jobs.get()
+        if job is None:
+            return
         try:
             _run_job(engine, job, eos)
         except Exception as e:  # noqa: BLE001 - _run_job has already ended the job (its finally); keep the worker alive
@@ -1287,15 +1303,22 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             job.cancel.set()  # done, failed or the client went away: stop generating
 
+    CHECK_EVERY = 0.5  # s between the worker / client checks, whether or not events are flowing
+
     def _next_event(self, job):
-        """The job's next event. Waits in 1 s steps, and between them checks that the worker is alive (else an
-        error event: a dead worker must not hang every request) and that the client is still connected (else
-        the job is cancelled: a client gone during prefill stops it within one chunk)."""
+        """The job's next event. At least every CHECK_EVERY seconds, also while tokens are flowing, checks that
+        the worker is alive (else an error event: a dead worker must not hang every request) and that the
+        client is still connected (else the job is cancelled). Tokens arrive ~20 ms apart, so a check made
+        only when the queue is idle never ran while a non-streamed reply or a tool call (the Assembler sends
+        nothing until </tool_call>) was being generated: a client gone then held the worker to max_tokens."""
         while True:
-            try:
-                return job.events.get(timeout=1.0)
-            except queue.Empty:
-                pass
+            wait = getattr(self, "_checked", 0.0) + self.CHECK_EVERY - time.perf_counter()
+            if wait > 0:
+                try:
+                    return job.events.get(timeout=wait)
+                except queue.Empty:
+                    pass
+            self._checked = time.perf_counter()
             worker = getattr(self.server, "worker", None)
             if worker is not None and not worker.is_alive():
                 return ("error", RuntimeError("the model worker stopped; restart the server"))
@@ -1355,6 +1378,15 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
     log = getattr(args, "log", None)
     server.log, server.log_lock = (open(log, "a") if log else None), threading.Lock()
     return server
+
+
+def stop(server, timeout: float = 60.0) -> None:
+    """Stop a server from serve(): no new requests, then the worker after the job it is
+    running, so its engine (the slots' caches) is freed."""
+    server.shutdown()
+    server.server_close()
+    server.jobs.put(None)
+    server.worker.join(timeout)
 
 
 def main(argv=None):
