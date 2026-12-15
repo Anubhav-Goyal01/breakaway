@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import mlx.core as mx
 
-from breakaway.engine import PREFILL_CHUNK
+from breakaway.engine import PREFILL_CHUNK, prefill
 
 
 @dataclass(frozen=True)
@@ -102,11 +102,7 @@ def greedy_stream(
 ):
     """Plain greedy decoding, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
-    last = None
-    for s in range(0, prompt.shape[1], chunk):
-        last = model.forward(prompt[:, s : s + chunk], cache)
-        mx.eval(last)
-    y = mx.argmax(last[:, -1], axis=-1)[:, None]
+    y = mx.argmax(prefill(model, prompt, cache, chunk)[:, -1], axis=-1)[:, None]
     emitted = 0
     while n is None or emitted < n:
         if n is not None and emitted + 1 == n:  # the last token: nothing to queue
@@ -131,9 +127,7 @@ def sample_stream(
     """Plain sampling, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
     key = mx.random.key(seed)
-    for s in range(0, prompt.shape[1], chunk):
-        last = model.forward(prompt[:, s : s + chunk], cache)
-        mx.eval(last)
+    last = prefill(model, prompt, cache, chunk)
     key, k = mx.random.split(key)
     y = draw_candidate(*candidates(last[:, -1], sampling), k)[:, None]
     emitted = 0
