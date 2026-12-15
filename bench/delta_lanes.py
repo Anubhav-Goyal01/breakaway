@@ -24,7 +24,15 @@ from breakaway.kernels.delta_rule import PACKED_LANES, delta_rule_kernel, lanes_
 
 def main():
     p = argparse.ArgumentParser()
-    for name, default in (("hk", 16), ("hv", 32), ("dk", 128), ("dv", 128), ("layers", 30), ("tokens", 2304), ("rounds", 9)):
+    for name, default in (
+        ("hk", 16),
+        ("hv", 32),
+        ("dk", 128),
+        ("dv", 128),
+        ("layers", 30),
+        ("tokens", 2304),
+        ("rounds", 9),
+    ):
         p.add_argument(f"--{name}", type=int, default=default)
     a = p.parse_args()
     mx.random.seed(0)
@@ -48,12 +56,22 @@ def main():
         run(n)  # compile
     times = {n: [] for n in options}
     for r in range(a.rounds):
-        for n in options[r % len(options):] + options[: r % len(options)]:
+        for n in options[r % len(options) :] + options[: r % len(options)]:
             times[n].append(run(n))
     ms = {n: round(statistics.median(t) * 1e3, 1) for n, t in times.items()}
-    print(json.dumps({"shape": {"hk": a.hk, "hv": a.hv, "dk": a.dk, "dv": a.dv}, "layers": a.layers, "tokens": T,
-                      "median_ms": ms, "best": min(ms, key=ms.get), "stored": PACKED_LANES.get((a.dk, a.dv)),
-                      "device": mx.device_info().get("device_name", "")}))
+    print(
+        json.dumps(
+            {
+                "shape": {"hk": a.hk, "hv": a.hv, "dk": a.dk, "dv": a.dv},
+                "layers": a.layers,
+                "tokens": T,
+                "median_ms": ms,
+                "best": min(ms, key=ms.get),
+                "stored": PACKED_LANES.get((a.dk, a.dv)),
+                "device": mx.device_info().get("device_name", ""),
+            }
+        )
+    )
 
 
 if __name__ == "__main__":

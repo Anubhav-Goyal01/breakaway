@@ -95,7 +95,9 @@ def main():
 
     holder = None
     if args.pressure_gb:
-        holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(args.pressure_gb)], stdout=subprocess.PIPE, text=True)
+        holder = subprocess.Popen(
+            [sys.executable, "-c", HOLDER, str(args.pressure_gb)], stdout=subprocess.PIPE, text=True
+        )
         holder.stdout.readline()
     try:
         cache = model.make_cache(model.max_context)
@@ -115,17 +117,25 @@ def main():
                 _, y = decode(model, cache, y, args.warmup)
             warmup_s = time.perf_counter() - t
             tps, _ = decode(model, cache, y, args.tokens)
-            print(json.dumps({
-                "context": length, "decode_tok_s": round(tps, 1), "prompt_tok_s": round(prompt_tps),
-                "warmup_s": round(warmup_s, 3),
-                "capacity": cache.capacity, "cache_gb": round(cache.nbytes / 1e9, 2),
-                "mlx_active_gb": round(mx.get_active_memory() / 1e9, 1),
-                "mlx_cache_gb": round(mx.get_cache_memory() / 1e9, 2),
-                "available_gb": round(available_memory() / 1e9, 1),
-                "host_tables_resident_gb": round(resident_bytes(host) / 1e9, 2),
-                "pressure_gb": args.pressure_gb,
-                "swapped_out_mb": round((swapped_out_bytes() - swap0) / 1e6),
-            }), flush=True)
+            print(
+                json.dumps(
+                    {
+                        "context": length,
+                        "decode_tok_s": round(tps, 1),
+                        "prompt_tok_s": round(prompt_tps),
+                        "warmup_s": round(warmup_s, 3),
+                        "capacity": cache.capacity,
+                        "cache_gb": round(cache.nbytes / 1e9, 2),
+                        "mlx_active_gb": round(mx.get_active_memory() / 1e9, 1),
+                        "mlx_cache_gb": round(mx.get_cache_memory() / 1e9, 2),
+                        "available_gb": round(available_memory() / 1e9, 1),
+                        "host_tables_resident_gb": round(resident_bytes(host) / 1e9, 2),
+                        "pressure_gb": args.pressure_gb,
+                        "swapped_out_mb": round((swapped_out_bytes() - swap0) / 1e6),
+                    }
+                ),
+                flush=True,
+            )
     finally:
         if holder:
             holder.kill()

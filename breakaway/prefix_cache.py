@@ -30,8 +30,19 @@ class _Slot:
 class PrefixCache:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
-    def __init__(self, model, head=None, max_len=65536, snapshots=8, chunk=None, slots=2, route_after=8192,
-                 slot_lens=None, held_cap=None, depth=1):
+    def __init__(
+        self,
+        model,
+        head=None,
+        max_len=65536,
+        snapshots=8,
+        chunk=None,
+        slots=2,
+        route_after=8192,
+        slot_lens=None,
+        held_cap=None,
+        depth=1,
+    ):
         import mlx.core as mx
 
         from breakaway.engine import PREFILL_CHUNK
@@ -71,7 +82,10 @@ class PrefixCache:
         P = len(ids)
 
         def match(slot):
-            return max((len(e.ids) for e in slot.entries if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids), default=0)
+            return max(
+                (len(e.ids) for e in slot.entries if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids),
+                default=0,
+            )
 
         scored = []
         for slot in self.slots:
@@ -98,8 +112,11 @@ class PrefixCache:
         out = {"diverge_at": d, "diverge_of": len(longest)}
         if self.keep_windows and d < len(longest):
             window = 24
-            out["diverge_window"] = {"at": max(d - window, 0), "new": list(ids[max(d - window, 0) : d + window]),
-                                     "held": list(longest[max(d - window, 0) : d + window])}
+            out["diverge_window"] = {
+                "at": max(d - window, 0),
+                "new": list(ids[max(d - window, 0) : d + window]),
+                "held": list(longest[max(d - window, 0) : d + window]),
+            }
         return out
 
     def _evict(self) -> None:
@@ -145,8 +162,13 @@ class PrefixCache:
         self.model.shrink(slot.cache, len(to.ids))
         if self.head:
             self.head.shrink(slot.head_cache, len(to.ids))
-        return {"slot": self.slots.index(slot), "tokens": len(to.ids), "rows_from": rows, "rows_to": self._rows(slot),
-                "ms": round((time.perf_counter() - t0) * 1000, 1)}
+        return {
+            "slot": self.slots.index(slot),
+            "tokens": len(to.ids),
+            "rows_from": rows,
+            "rows_to": self._rows(slot),
+            "ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
 
     def _make_room(self, rows: int) -> list:
         """Keep allocated rows within held_cap with `rows` reserved in the current slot."""
@@ -158,8 +180,15 @@ class PrefixCache:
             self.model.shrink(self.cache, rows)
             if self.head:
                 self.head.shrink(self.head_cache, rows)
-            done.append({"slot": self.slots.index(self.slot), "tokens": None, "rows_from": before,
-                         "rows_to": self._rows(self.slot), "ms": round((time.perf_counter() - t0) * 1000, 1)})
+            done.append(
+                {
+                    "slot": self.slots.index(self.slot),
+                    "tokens": None,
+                    "rows_from": before,
+                    "rows_to": self._rows(self.slot),
+                    "ms": round((time.perf_counter() - t0) * 1000, 1),
+                }
+            )
         room = self.held_cap - max(self._rows(self.slot), self._round(rows))
         others = sorted((s for s in self.slots if s is not self.slot), key=lambda s: s.used)
         for slot in others:
@@ -179,8 +208,9 @@ class PrefixCache:
         if self.head:
             self.head.restore(self.head_cache, e.head)
 
-    def start(self, ids: list, n: int, sampling, seed: int, pin: int | None = None, reserve: int | None = None,
-              cancel=None):
+    def start(
+        self, ids: list, n: int, sampling, seed: int, pin: int | None = None, reserve: int | None = None, cancel=None
+    ):
         """A token stream for the reply to ids (sampling None: greedy), and how many prompt tokens came from the cache."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
@@ -230,7 +260,9 @@ class PrefixCache:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
             else:
                 prefill(self.model, x[:, a:b], self.cache, self.chunk)
-            self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin))
+            self.entries.append(
+                _Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin)
+            )
             a = b
         self._evict()
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
@@ -253,7 +285,9 @@ class PrefixCache:
         pending = None
         if x.shape[1] > 1:
             if self.head:
-                _, pending = sp.feed(self.model, self.head, x[:, :-1], self.cache, self.head_cache, self.stats.pending, self.chunk)
+                _, pending = sp.feed(
+                    self.model, self.head, x[:, :-1], self.cache, self.head_cache, self.stats.pending, self.chunk
+                )
             else:
                 prefill(self.model, x[:, :-1], self.cache, self.chunk)
         elif self.head:
@@ -269,10 +303,30 @@ class PrefixCache:
             return sp.greedy_stream(self.model, last, self.cache, n=n)
         self.stats = stats = sp.Stats(round_log=[])
         if sampling:
-            return sp.speculative_sample_stream(self.model, self.head, last, sampling, self.cache, self.head_cache,
-                                                seed=seed, stats=stats, n=n, pending=pending, depth=self.depth)
-        return sp.speculative_greedy_stream(self.model, self.head, last, self.cache, self.head_cache, stats=stats, n=n,
-                                            pending=pending, depth=self.depth)
+            return sp.speculative_sample_stream(
+                self.model,
+                self.head,
+                last,
+                sampling,
+                self.cache,
+                self.head_cache,
+                seed=seed,
+                stats=stats,
+                n=n,
+                pending=pending,
+                depth=self.depth,
+            )
+        return sp.speculative_greedy_stream(
+            self.model,
+            self.head,
+            last,
+            self.cache,
+            self.head_cache,
+            stats=stats,
+            n=n,
+            pending=pending,
+            depth=self.depth,
+        )
 
 
 def load_engine(args) -> PrefixCache:
@@ -288,8 +342,16 @@ def load_engine(args) -> PrefixCache:
         from breakaway.models.qwen4.mtp import load_mtp
 
         head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
-    engine = PrefixCache(model, head, args.max_len, args.snapshots, slots=args.slots,
-                    depth=int(getattr(args, "depth", "1")),
-                    route_after=args.route_after, slot_lens=args.slot_lens, held_cap=args.held_cap or None)
+    engine = PrefixCache(
+        model,
+        head,
+        args.max_len,
+        args.snapshots,
+        slots=args.slots,
+        depth=int(getattr(args, "depth", "1")),
+        route_after=args.route_after,
+        slot_lens=args.slot_lens,
+        held_cap=args.held_cap or None,
+    )
     engine.keep_windows = getattr(args, "log_divergence", False)
     return engine

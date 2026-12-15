@@ -60,8 +60,11 @@ def test_within_noise_floor(request, chunk, qwen4_path):
     assert hashlib.sha256(raw.encode()).hexdigest() == floor["eval_ids_sha256"], "evaluation text changed"
     ids = mx.array(json.loads(raw))[None]
 
-    base = frozen["main"] if frozen else _live(
-        request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"]))
+    base = (
+        frozen["main"]
+        if frozen
+        else _live(request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"]))
+    )
     got = quality(base, teacher_forced_logprobs(our_step(ours, chunk=chunk), ids, floor["prefill"]), ids)
     f, bar = floor["floor"], floor["bar"]
     print("\n%-20s %12s %12s %12s" % ("", "ours", "floor", "bar"))
@@ -93,7 +96,9 @@ def test_short_context_within_noise_floor(request, qwen4_path):
     P, end = floor["prefill"], floor["end"]
     ids = mx.array(json.loads(raw))[None][:, :end]
 
-    base = frozen["short"] if frozen else _live(request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, P))
+    base = (
+        frozen["short"] if frozen else _live(request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, P))
+    )
     got = teacher_forced_logprobs(our_step(ours), ids, P)
     scored = slice(P - 1, None)
     q = quality(base[scored], got[scored], ids[:, scored])
@@ -151,8 +156,15 @@ def test_long_context_within_noise_floor(request, qwen4_path):
         ppl[P] = w["perplexity_abs_diff"]
         print(
             "window %6d: ppl diff %.5f (floor %.5f, bar %.5f)  top1 %.4f  kl_mean %.5f  kl_p99 %.4f"
-            % (P, ppl[P], floor["floor_per_window"][str(P)]["perplexity_abs_diff"],
-               bar["perplexity_abs_diff_max_per_window"][str(P)], w["top1_agreement"], w["kl_mean"], w["kl_p99"])
+            % (
+                P,
+                ppl[P],
+                floor["floor_per_window"][str(P)]["perplexity_abs_diff"],
+                bar["perplexity_abs_diff_max_per_window"][str(P)],
+                w["top1_agreement"],
+                w["kl_mean"],
+                w["kl_p99"],
+            )
         )
     assert q["top1_agreement"] >= limits["top1_agreement"], q
     for k in ("kl_mean", "kl_p99"):
@@ -172,14 +184,19 @@ def test_checking_guesses_within_noise_floor(request, qwen4_path):
     ours = _ours(request, frozen)
     floor = json.loads((floor_dir(qwen4_path) / "noise_floor.json").read_text())
     ids = mx.array(eval_ids())[None]
-    base = frozen["main"] if frozen else _live(
-        request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"]))
+    base = (
+        frozen["main"]
+        if frozen
+        else _live(request, lambda ref: teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"]))
+    )
     got = quality(
         base, teacher_forced_logprobs(our_step(ours, keep_steps=True), ids, floor["prefill"], per_call=2), ids
     )
     bar = floor["bar"]
-    print("\nchecking guesses: top1 %.4f ppl diff %.5f kl_mean %.5f kl_p99 %.4f"
-          % (got["top1_agreement"], got["perplexity_abs_diff"], got["kl_mean"], got["kl_p99"]))
+    print(
+        "\nchecking guesses: top1 %.4f ppl diff %.5f kl_mean %.5f kl_p99 %.4f"
+        % (got["top1_agreement"], got["perplexity_abs_diff"], got["kl_mean"], got["kl_p99"])
+    )
     assert got["top1_agreement"] >= bar["top1_agreement_min"]
     assert got["perplexity_abs_diff"] <= bar["perplexity_abs_diff_max"]
     assert got["kl_mean"] <= bar["kl_mean_max"]
@@ -194,7 +211,9 @@ def test_checking_guesses_within_noise_floor(request, qwen4_path):
         lambda x: prefill(ours, x, cache), lambda x: ours.forward(x, cache, keep_steps=True), lids, per_call=2
     )
     q, lbar = quality_windows(lbase, lgot), long["bar"]
-    print("checking guesses, long: top1 %.4f kl_mean %.5f kl_p99 %.4f" % (q["top1_agreement"], q["kl_mean"], q["kl_p99"]))
+    print(
+        "checking guesses, long: top1 %.4f kl_mean %.5f kl_p99 %.4f" % (q["top1_agreement"], q["kl_mean"], q["kl_p99"])
+    )
     assert q["top1_agreement"] >= lbar["top1_agreement_min"], q
     assert q["kl_mean"] <= lbar["kl_mean_max"] and q["kl_p99"] <= lbar["kl_p99_max"], q
     for P, b, o in zip(LONG_WINDOWS, lbase, lgot):

@@ -28,7 +28,7 @@ def primes_after(start: int, count: int) -> list[int]:
 def table_rows(vocab_base: int, n_tables: int, ple_index: int) -> list[int]:
     """Row counts of the n-gram tables of the ple_index-th PLE layer."""
     primes = primes_after(vocab_base - 1, (ple_index + 1) * n_tables)
-    return primes[ple_index * n_tables:]
+    return primes[ple_index * n_tables :]
 
 
 def splitmix64(v: int) -> int:

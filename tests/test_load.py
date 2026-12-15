@@ -18,11 +18,14 @@ def test_strict_load(qwen4_path):
     assert len(params) == 2271
 
 
-@pytest.mark.parametrize("name", [
-    "model.language_model.layers.3.self_attn.q_norm.weight",
-    "language_model.model.layers.3.self_attn.q_norm.weight",
-    "model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight",
-])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "model.language_model.layers.3.self_attn.q_norm.weight",
+        "language_model.model.layers.3.self_attn.q_norm.weight",
+        "model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight",
+    ],
+)
 def test_refuses_offset_norm_layouts(name):
     with pytest.raises(ValueError, match="unsupported checkpoint layout"):
         check_layout([name])
@@ -42,9 +45,6 @@ def test_model_type_picks_the_package(qwen4_path):
     from breakaway.models import package_for
 
     assert package_for(qwen4_path).__name__ == "breakaway.models.qwen4"
-
-
-
 
 
 def test_mapped_host_tables_match_in_memory(pair, qwen4_path):

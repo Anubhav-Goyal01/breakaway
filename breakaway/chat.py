@@ -38,7 +38,9 @@ def _environment() -> ImmutableSandboxedEnvironment:
         # Jinja's own tojson escapes <, > and & for HTML.
         return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[_Generation, jinja2.ext.loopcontrols])
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True, extensions=[_Generation, jinja2.ext.loopcontrols]
+    )
     env.filters["tojson"] = tojson
     env.globals["raise_exception"] = raise_exception
     return env
@@ -60,7 +62,9 @@ class ChatFormat:
         self.defaults = {k: gen[k] for k in ("temperature", "top_k", "top_p") if k in gen}
 
     def render(self, messages: list[dict], tools=None, add_generation_prompt=True, **options) -> str:
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **options)
+        return self.template.render(
+            messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **options
+        )
 
     def encode(self, messages: list[dict], tools=None, add_generation_prompt=True, **options) -> list[int]:
         """Token ids of the rendered conversation; message text is never read as control tokens."""

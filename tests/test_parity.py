@@ -24,7 +24,9 @@ def recorded(capture, phase, name):
 @pytest.mark.parametrize("which", ["attn_hc", "mlp_hc"])
 def test_hyper_connection(qwen4, capture, layer, which, phase):
     r = recorded(capture, phase, f"layers.{layer}.{which}")
-    module = getattr(qwen4.model.layers[layer], {"attn_hc": "attn_hyper_connection", "mlp_hc": "mlp_hyper_connection"}[which])
+    module = getattr(
+        qwen4.model.layers[layer], {"attn_hc": "attn_hyper_connection", "mlp_hc": "mlp_hyper_connection"}[which]
+    )
     mixed, inject = module(r["in.x"])
     assert_close(mixed, r["out.0"], f"{phase} layer {layer} {which} mixed")
     assert_close(inject, r["out.1"], f"{phase} layer {layer} {which} inject")
@@ -74,4 +76,3 @@ def test_ple_prefill_then_decode(qwen4, capture):
     for phase in ["prefill", "decode0", "decode1", "decode2"]:
         r = recorded(capture, phase, "layers.1.ple")
         assert_close(module(r["in.x"], r["in.ids"], state), r["out"], f"{phase} ple")
-

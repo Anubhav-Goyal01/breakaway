@@ -76,7 +76,7 @@ def read_mtp_tensors(path: str | Path) -> dict[str, mx.array]:
     files = sorted(path.glob("*.safetensors")) if path.is_dir() else [path]
     out = {}
     for f in files:
-        out.update({k[len("mtp."):]: v for k, v in mx.load(str(f)).items() if k.startswith("mtp.")})
+        out.update({k[len("mtp.") :]: v for k, v in mx.load(str(f)).items() if k.startswith("mtp.")})
     if not out:
         raise ValueError(f"no mtp.* tensors in {path}")
     return out

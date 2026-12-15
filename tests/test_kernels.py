@@ -180,7 +180,9 @@ def test_steps_kernel_equals_chained_one_token_calls(T):
     y_all, final_all = delta_rule_kernel(q, k, v, g, b, s0)
     s, ys, states = s0, [], []
     for t in range(T):
-        yt, s = delta_rule_kernel(q[:, t : t + 1], k[:, t : t + 1], v[:, t : t + 1], g[:, t : t + 1], b[:, t : t + 1], s)
+        yt, s = delta_rule_kernel(
+            q[:, t : t + 1], k[:, t : t + 1], v[:, t : t + 1], g[:, t : t + 1], b[:, t : t + 1], s
+        )
         ys.append(yt)
         states.append(s)
     assert mx.array_equal(y, mx.concatenate(ys, axis=1)).item()
@@ -320,7 +322,9 @@ def test_stacked_projections_are_the_separate_ones():
     E, d, w = 256, 2048, 512  # Qwen4's shapes: MLX's kernel choice depends on them
 
     def fill(m):
-        wq, sc, bi = mx.quantize((mx.random.normal((*m.weight.shape[:-1], d)) * 0.05).astype(mx.bfloat16), group_size=64, bits=4)
+        wq, sc, bi = mx.quantize(
+            (mx.random.normal((*m.weight.shape[:-1], d)) * 0.05).astype(mx.bfloat16), group_size=64, bits=4
+        )
         m.weight, m.scales, m.biases = wq, sc, bi
         return m
 
@@ -336,8 +340,15 @@ def test_stacked_projections_are_the_separate_ones():
         x = mx.random.normal((1, S, d)).astype(mx.bfloat16)
         idx = mx.random.randint(0, E, (1, S, 4)).astype(mx.uint32)
         xe = mx.expand_dims(x, (-2, -3))
-        both = mx.gather_qmm(xe, *gu, lhs_indices=row_ids((1, S, 1)), rhs_indices=mx.concatenate([idx, idx + E], -1),
-                             transpose=True, group_size=64, bits=4)
+        both = mx.gather_qmm(
+            xe,
+            *gu,
+            lhs_indices=row_ids((1, S, 1)),
+            rhs_indices=mx.concatenate([idx, idx + E], -1),
+            transpose=True,
+            group_size=64,
+            bits=4,
+        )
         assert mx.array_equal(both[..., :4, :, :], gate(xe, idx)).item()
         assert mx.array_equal(both[..., 4:, :, :], up(xe, idx)).item()
         if S > _STACKED_ROWS:
@@ -365,8 +376,9 @@ def test_experts_give_the_default_row_ids_once_per_shape():
         idx = mx.random.randint(0, 16, shape).astype(mx.uint32)
         if sort:
             idx = mx.sort(idx.flatten()).reshape(shape)
-        plain = mx.gather_qmm(x, e.weight, e.scales, e.biases, rhs_indices=idx, transpose=True,
-                              group_size=64, bits=4, sorted_indices=sort)
+        plain = mx.gather_qmm(
+            x, e.weight, e.scales, e.biases, rhs_indices=idx, transpose=True, group_size=64, bits=4, sorted_indices=sort
+        )
         out = e(x, idx, sorted_indices=sort)
         assert mx.array_equal(out, plain).item(), shape
     dot = Path(tempfile.mkdtemp()) / "g.dot"
@@ -455,13 +467,24 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
     from breakaway.models.qwen4.model import GatedDeltaNet
 
     mx.random.seed(S)
-    c = types.SimpleNamespace(linear_num_key_heads=16, linear_key_head_dim=128, linear_num_value_heads=32,
-                              linear_value_head_dim=128, hidden_size=256, group_size=64, bits=4,
-                              linear_conv_kernel_dim=4, rms_norm_eps=1e-6, output_gate_type="sigmoid")
+    c = types.SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_key_head_dim=128,
+        linear_num_value_heads=32,
+        linear_value_head_dim=128,
+        hidden_size=256,
+        group_size=64,
+        bits=4,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+        output_gate_type="sigmoid",
+    )
     layers = {}
     for kernels in (False, True):
         layer = GatedDeltaNet(c, use_kernels=kernels)
-        layer.conv1d.weight = (0.5 * mx.random.normal(layer.conv1d.weight.shape, key=mx.random.key(1))).astype(mx.bfloat16)
+        layer.conv1d.weight = (0.5 * mx.random.normal(layer.conv1d.weight.shape, key=mx.random.key(1))).astype(
+            mx.bfloat16
+        )
         layers[kernels] = layer
     C = layers[True].conv_dim
     width = C + 4096 + 64 if stacked else C
@@ -501,8 +524,14 @@ def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels
 
     def per_row(q, keys, values, tok, valid):
         return mx.concatenate(
-            [Attention._attend_selected(att, q[:, :, i : i + 1], keys, values, tok[:, i : i + 1], valid[:, i : i + 1])
-             for i in range(S)], axis=2)
+            [
+                Attention._attend_selected(
+                    att, q[:, :, i : i + 1], keys, values, tok[:, i : i + 1], valid[:, i : i + 1]
+                )
+                for i in range(S)
+            ],
+            axis=2,
+        )
 
     def rows(q, keys, values, tok, valid):
         return Attention._attend_selected_rows(att, q, keys, values, tok, valid)
@@ -526,9 +555,18 @@ def test_deltanet_norm_gate_is_the_separate_ops(S, compiled, stacked):
     from breakaway.models.qwen4.model import GatedDeltaNet
 
     mx.random.seed(S)
-    c = types.SimpleNamespace(linear_num_key_heads=16, linear_key_head_dim=128, linear_num_value_heads=32,
-                              linear_value_head_dim=128, hidden_size=256, group_size=64, bits=4,
-                              linear_conv_kernel_dim=4, rms_norm_eps=1e-6, output_gate_type="sigmoid")
+    c = types.SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_key_head_dim=128,
+        linear_num_value_heads=32,
+        linear_value_head_dim=128,
+        hidden_size=256,
+        group_size=64,
+        bits=4,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+        output_gate_type="sigmoid",
+    )
     weight = (1 + 0.2 * mx.random.normal((128,))).astype(mx.bfloat16)
     layers = {}
     for kernels in (False, True):
@@ -579,8 +617,10 @@ def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled, kernels):
             return Indexer._select(ix, scores, cols, n_complete, at[:, None], last)
 
         def per_row(scores, n_complete, at):
-            picks = [Indexer._select(ix, scores[:, i : i + 1], cols, n_complete[:, i : i + 1], at[i : i + 1, None], last)
-                     for i in range(S)]
+            picks = [
+                Indexer._select(ix, scores[:, i : i + 1], cols, n_complete[:, i : i + 1], at[i : i + 1, None], last)
+                for i in range(S)
+            ]
             return mx.concatenate([t for t, _ in picks], axis=1), mx.concatenate([v for _, v in picks], axis=1)
 
         if compiled:
@@ -597,14 +637,28 @@ def _moe_block(bits):
 
     from breakaway.models.qwen4.model import MoE, stack_groups_in_place
 
-    c = SimpleNamespace(num_experts=256, num_experts_per_tok=8, hidden_size=2048, moe_intermediate_size=512,
-                        shared_expert_intermediate_size=512, group_size=64, bits=4)
+    c = SimpleNamespace(
+        num_experts=256,
+        num_experts_per_tok=8,
+        hidden_size=2048,
+        moe_intermediate_size=512,
+        shared_expert_intermediate_size=512,
+        group_size=64,
+        bits=4,
+    )
     m = MoE(c)
     mx.random.seed(80 + sum(bits))
     b_gu, b_d, b_s = bits
     s, e = m.shared_expert, m.switch_mlp
-    for layer, b in [(e.gate_proj, b_gu), (e.up_proj, b_gu), (e.down_proj, b_d),
-                     (s.gate_proj, b_s), (s.up_proj, b_s), (s.down_proj, b_s), (m.shared_expert_gate, b_s)]:
+    for layer, b in [
+        (e.gate_proj, b_gu),
+        (e.up_proj, b_gu),
+        (e.down_proj, b_d),
+        (s.gate_proj, b_s),
+        (s.up_proj, b_s),
+        (s.down_proj, b_s),
+        (m.shared_expert_gate, b_s),
+    ]:
         shape = layer.weight.shape[:-1] + (layer.weight.shape[-1] * 32 // layer.bits,)
         w = (mx.random.normal(shape) * shape[-1] ** -0.5).astype(mx.bfloat16)
         layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=64, bits=b)
@@ -693,12 +747,16 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
         layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=64, bits=bits)
     g.hc_norm.weight = (1 + 0.1 * mx.random.normal((8192,))).astype(mx.bfloat16)
     h = (mx.random.normal((1, rows, 8192)) * 3).astype(mx.bfloat16)
-    pend = (mx.random.normal((1, rows, 2048)).astype(mx.bfloat16), (2 * mx.sigmoid(mx.random.normal((1, rows, 4)))).astype(mx.bfloat16))
+    pend = (
+        mx.random.normal((1, rows, 2048)).astype(mx.bfloat16),
+        (2 * mx.sigmoid(mx.random.normal((1, rows, 4)))).astype(mx.bfloat16),
+    )
     mx.eval(g.parameters(), h, pend)
 
     def run():
         def f(h, x, w):
             return g.read(h, (x, w) if residual else None)
+
         f2 = mx.compile(f) if compiled else f
         with rows_apart(rows > 1):
             out = f2(h, *pend)
@@ -723,7 +781,9 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
         assert mx.array_equal(a, b).item(), (a != b).sum()
 
 
-@pytest.mark.parametrize("S,keep", [(1, False), (2, False), (2, True), (3, False), (3, True)])  # checking calls have 2+ tokens
+@pytest.mark.parametrize(
+    "S,keep", [(1, False), (2, False), (2, True), (3, False), (3, True)]
+)  # checking calls have 2+ tokens
 @pytest.mark.parametrize("rowwise", [False, True])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("bits", [4, 8])
@@ -739,21 +799,34 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
     from breakaway.models.qwen4.cache import DeltaNetState
 
     mx.random.seed(110 + S + bits)
-    c = types.SimpleNamespace(linear_num_key_heads=16, linear_key_head_dim=128, linear_num_value_heads=32,
-                              linear_value_head_dim=128, hidden_size=2048, group_size=64, bits=bits,
-                              linear_conv_kernel_dim=4, rms_norm_eps=1e-6, output_gate_type="sigmoid")
+    c = types.SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_key_head_dim=128,
+        linear_num_value_heads=32,
+        linear_value_head_dim=128,
+        hidden_size=2048,
+        group_size=64,
+        bits=bits,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+        output_gate_type="sigmoid",
+    )
     layer = qm.GatedDeltaNet(c)
     for p in (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_a, layer.in_proj_b, layer.out_proj):
         shape = p.weight.shape[:-1] + (p.weight.shape[-1] * 32 // p.bits,)
-        p.weight, p.scales, p.biases = mx.quantize((mx.random.normal(shape) * shape[-1] ** -0.5).astype(mx.bfloat16), 64, bits)
+        p.weight, p.scales, p.biases = mx.quantize(
+            (mx.random.normal(shape) * shape[-1] ** -0.5).astype(mx.bfloat16), 64, bits
+        )
     layer.conv1d.weight = (0.5 * mx.random.normal(layer.conv1d.weight.shape)).astype(mx.bfloat16)
     layer.A_log = mx.random.normal((32,)).astype(mx.bfloat16)
     layer.dt_bias = mx.random.normal((32,)).astype(mx.bfloat16)
     layer.norm.weight = (1 + 0.1 * mx.random.normal((128,))).astype(mx.bfloat16)
     qm.stack_groups_in_place(layer.stack_groups())
     x = mx.random.normal((1, S, 2048)).astype(mx.bfloat16)
-    pasts = [(None, None), ((3 * mx.random.normal((1, 3, layer.conv_dim))).astype(mx.bfloat16),
-                            0.3 * mx.random.normal((1, 32, 128, 128)))]
+    pasts = [
+        (None, None),
+        ((3 * mx.random.normal((1, 3, layer.conv_dim))).astype(mx.bfloat16), 0.3 * mx.random.normal((1, 32, 128, 128))),
+    ]
     mx.eval(layer.parameters(), x, pasts)
 
     def run(conv, st):
@@ -762,6 +835,7 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
             out = layer(x, state)
             rec = state.__dict__.get("_steps", {})
             return [out, state.conv, state.state] + [rec[k] for k in sorted(rec)]
+
         f2 = mx.compile(f) if compiled else f
         token = runtime._KEEPING.set(keep)
         try:
@@ -853,7 +927,9 @@ def _select_reference(scores, n_complete, last_visible, last_row, r, k):
     return mx.minimum(tok, last_row), valid
 
 
-@pytest.mark.parametrize("n,k,S", [(8192, 512, 1), (8192, 512, 3), (600, 512, 1), (512, 512, 2), (20000, 512, 1), (3000, 100, 2)])
+@pytest.mark.parametrize(
+    "n,k,S", [(8192, 512, 1), (8192, 512, 3), (600, 512, 1), (512, 512, 2), (20000, 512, 1), (3000, 100, 2)]
+)
 @pytest.mark.parametrize("ties", [False, True])
 def test_block_select_is_argpartition_selection(n, k, S, ties):
     """kernels.block_select: the indexer's selection, bit for bit the argpartition one, order
@@ -912,7 +988,9 @@ def test_sparse_attend_rows_is_gather_then_attention(S):
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("S", [1, 3, 17])
 @pytest.mark.parametrize("pos", [0, 2047, 32767])
-@pytest.mark.parametrize("heads,D,stride,first", [(16, 256, 512, 0), (2, 256, 256, 0), (4, 128, 128, 0), (1, 128, 128, 2048)])
+@pytest.mark.parametrize(
+    "heads,D,stride,first", [(16, 256, 512, 0), (2, 256, 256, 0), (4, 128, 128, 0), (1, 128, 128, 2048)]
+)
 def test_norm_rope_is_rms_norm_then_rope(heads, D, stride, first, pos, S, dtype):
     """kernels.norm_rope: rms_norm, the transpose and rope (non-traditional, the first
     64 dims rotated) in one launch, bit for bit as mx.fast.rms_norm then mx.fast.rope,
@@ -925,8 +1003,9 @@ def test_norm_rope_is_rms_norm_then_rope(heads, D, stride, first, pos, S, dtype)
     w = (mx.random.normal((D,)) * 0.2 + 1).astype(dtype)
     off = mx.array([pos], mx.int32)
     h = mx.stack([x[0, :, first + j * stride : first + j * stride + D] for j in range(heads)], axis=1)[None]
-    want = mx.fast.rope(mx.fast.rms_norm(h, w, 1e-6).transpose(0, 2, 1, 3), 64, traditional=False, base=1e7, scale=1.0,
-                        offset=off)
+    want = mx.fast.rope(
+        mx.fast.rms_norm(h, w, 1e-6).transpose(0, 2, 1, 3), 64, traditional=False, base=1e7, scale=1.0, offset=off
+    )
     got = norm_rope(x, w, 1e-6, off, 64, 1e7, heads, D, stride, first)
     assert got.shape == want.shape and mx.array_equal(got, want).item()
     # a column slice of a wider product, read in place

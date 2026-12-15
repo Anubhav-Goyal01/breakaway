@@ -53,7 +53,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model_dir")
     p.add_argument(
-        "--refreeze", metavar="REASON",
+        "--refreeze",
+        metavar="REASON",
         help="rewrite the bar from a new measurement that must equal the frozen floor exactly",
     )
     args = p.parse_args()

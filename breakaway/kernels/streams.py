@@ -94,7 +94,10 @@ def add_and_norm_streams(
     )
     if residual:
         h_new, normed = _with_residual(
-            inputs=[h, x, inject, weight, eps_arr], output_shapes=[h.shape, h.shape], output_dtypes=[h.dtype, h.dtype], **kw
+            inputs=[h, x, inject, weight, eps_arr],
+            output_shapes=[h.shape, h.shape],
+            output_dtypes=[h.dtype, h.dtype],
+            **kw,
         )
         return h_new, normed
     (normed,) = _norm_only(inputs=[h, weight, eps_arr], output_shapes=[h.shape], output_dtypes=[h.dtype], **kw)

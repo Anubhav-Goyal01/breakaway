@@ -14,16 +14,23 @@ from .reference import eval_ids
 
 
 def test_requests_map_to_template_messages():
-    chat, options = to_chat({
-        "system": [{"type": "text", "text": "Be brief."}],
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": [{"type": "thinking", "thinking": "greet", "signature": ""},
-                                              {"type": "text", "text": "Hello."}]},
-            {"role": "user", "content": [{"type": "text", "text": "2+2?"}]},
-        ],
-        "output_config": {"effort": "max"},
-    })
+    chat, options = to_chat(
+        {
+            "system": [{"type": "text", "text": "Be brief."}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "greet", "signature": ""},
+                        {"type": "text", "text": "Hello."},
+                    ],
+                },
+                {"role": "user", "content": [{"type": "text", "text": "2+2?"}]},
+            ],
+            "output_config": {"effort": "max"},
+        }
+    )
     assert chat == [
         {"role": "system", "content": "Be brief."},
         {"role": "user", "content": "hi"},
@@ -31,20 +38,29 @@ def test_requests_map_to_template_messages():
         {"role": "user", "content": "2+2?"},
     ]
     assert options == {"reasoning_effort": "xhigh"}
-    _, options = to_chat({"messages": [{"role": "user", "content": "x"}], "thinking": {"type": "disabled"},
-                          "output_config": {"effort": "low"}})
+    _, options = to_chat(
+        {
+            "messages": [{"role": "user", "content": "x"}],
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "low"},
+        }
+    )
     assert options == {"enable_thinking": False}
 
 
 def test_mid_conversation_system_messages_are_their_own_turns():
     """A role "system" message inside messages becomes a system turn where it sits, as Qwen's encoder renders it."""
-    chat, _ = to_chat({"messages": [
-        {"role": "user", "content": "hi"},
-        {"role": "system", "content": [{"type": "text", "text": "Be terse."}]},
-        {"role": "assistant", "content": "Hello."},
-        {"role": "system", "content": "Now in French."},
-        {"role": "user", "content": "bye"},
-    ]})
+    chat, _ = to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [{"type": "text", "text": "Be terse."}]},
+                {"role": "assistant", "content": "Hello."},
+                {"role": "system", "content": "Now in French."},
+                {"role": "user", "content": "bye"},
+            ]
+        }
+    )
     assert chat == [
         {"role": "user", "content": "hi"},
         {"role": "system", "content": "Be terse."},
@@ -54,15 +70,29 @@ def test_mid_conversation_system_messages_are_their_own_turns():
     ]
     call = {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
     result = {"type": "tool_result", "tool_use_id": "t1", "content": "42"}
-    chat, _ = to_chat({"messages": [
-        {"role": "user", "content": "go"},
-        {"role": "assistant", "content": [call]},
+    chat, _ = to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [call]},
+                {"role": "system", "content": "Keep going."},
+                {"role": "user", "content": [result]},
+            ]
+        }
+    )
+    assert chat[2:] == [
         {"role": "system", "content": "Keep going."},
-        {"role": "user", "content": [result]},
-    ]})
-    assert chat[2:] == [{"role": "system", "content": "Keep going."}, {"role": "tool", "tool_call_id": "t1", "content": "42"}]
-    chat, _ = to_chat({"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "content": "ok"},
-                                    {"role": "system", "content": "Last."}]})
+        {"role": "tool", "tool_call_id": "t1", "content": "42"},
+    ]
+    chat, _ = to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "system", "content": "Last."},
+            ]
+        }
+    )
     assert chat[-1] == {"role": "system", "content": "Last."}
 
 
@@ -70,29 +100,57 @@ def test_a_mid_conversation_system_message_renders_as_qwen_and_ollama_render_it(
     """The rendered prompt has the message as its own <|im_start|>system turn, after
     the first system turn (effort line, tools) and the request's system prompt, with
     the user turn around it unchanged."""
-    messages, options = to_chat({"system": "Be brief.", "messages": [
-        {"role": "user", "content": "hi"},
-        {"role": "system", "content": "# Environment\nmacOS"},
-        {"role": "assistant", "content": "Hello."},
-        {"role": "user", "content": "bye"},
-    ]})
+    messages, options = to_chat(
+        {
+            "system": "Be brief.",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "# Environment\nmacOS"},
+                {"role": "assistant", "content": "Hello."},
+                {"role": "user", "content": "bye"},
+            ],
+        }
+    )
     text = chat.render(messages, options.pop("tools", None), **options)
-    assert "<|im_start|>user\nhi<|im_end|>\n<|im_start|>system\n# Environment\nmacOS<|im_end|>\n<|im_start|>assistant" in text
+    assert (
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>system\n# Environment\nmacOS<|im_end|>\n<|im_start|>assistant"
+        in text
+    )
     assert text.count("<|im_start|>system") == 3  # effort line, the system prompt, the mid-conversation one
 
 
-@pytest.mark.parametrize("body", [
-    {"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": {}}], "tool_choice": {"type": "tool", "name": "g"}},
-    {"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "f", "input_schema": {}}], "tool_choice": {"type": "sometimes"}},
-    {"messages": [{"role": "user", "content": "x"}], "tools": [{"type": "web_search_20260318", "name": "web_search"}]},
-    {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "prefill"}]},
-    {"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "huge"}},
-    {"messages": []},
-    {"messages": [{"role": "user", "content": [{"type": "audio", "source": {}}]}]},
-    {"messages": ["hi"]},
-    {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": 3}, {"role": "user", "content": "y"}]},
-    {"messages": [{"role": "user", "content": "x"}], "thinking": "on"},
-])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {
+            "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"name": "f", "input_schema": {}}],
+            "tool_choice": {"type": "tool", "name": "g"},
+        },
+        {
+            "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"name": "f", "input_schema": {}}],
+            "tool_choice": {"type": "sometimes"},
+        },
+        {
+            "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"type": "web_search_20260318", "name": "web_search"}],
+        },
+        {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "prefill"}]},
+        {"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "huge"}},
+        {"messages": []},
+        {"messages": [{"role": "user", "content": [{"type": "audio", "source": {}}]}]},
+        {"messages": ["hi"]},
+        {
+            "messages": [
+                {"role": "user", "content": "x"},
+                {"role": "assistant", "content": 3},
+                {"role": "user", "content": "y"},
+            ]
+        },
+        {"messages": [{"role": "user", "content": "x"}], "thinking": "on"},
+    ],
+)
 def test_unsupported_requests_are_refused(body):
     with pytest.raises(RequestError):
         to_chat(body)
@@ -100,13 +158,29 @@ def test_unsupported_requests_are_refused(body):
 
 def test_tool_choice_any_and_tool_ask_the_model_in_its_last_turn():
     tools = [{"name": "f", "input_schema": {}}, {"name": "g", "input_schema": {}}]
-    chat, options = to_chat({"messages": [{"role": "user", "content": "x"}], "tools": tools, "tool_choice": {"type": "any"}})
-    assert chat == [{"role": "user", "content": "x\n\nRespond by calling one of the tools."}] and len(options["tools"]) == 2
+    chat, options = to_chat(
+        {"messages": [{"role": "user", "content": "x"}], "tools": tools, "tool_choice": {"type": "any"}}
+    )
+    assert (
+        chat == [{"role": "user", "content": "x\n\nRespond by calling one of the tools."}]
+        and len(options["tools"]) == 2
+    )
     call = {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
-    chat, _ = to_chat({"tools": tools, "tool_choice": {"type": "tool", "name": "g"}, "messages": [
-        {"role": "user", "content": "x"}, {"role": "assistant", "content": [call]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "1"}]}]})
-    assert chat[-2:] == [{"role": "tool", "tool_call_id": "t1", "content": "1"}, {"role": "user", "content": "Respond by calling the g tool."}]
+    chat, _ = to_chat(
+        {
+            "tools": tools,
+            "tool_choice": {"type": "tool", "name": "g"},
+            "messages": [
+                {"role": "user", "content": "x"},
+                {"role": "assistant", "content": [call]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "1"}]},
+            ],
+        }
+    )
+    assert chat[-2:] == [
+        {"role": "tool", "tool_call_id": "t1", "content": "1"},
+        {"role": "user", "content": "Respond by calling the g tool."},
+    ]
     chat, _ = to_chat({"messages": [{"role": "user", "content": "x"}], "tools": tools, "tool_choice": {"type": "auto"}})
     assert chat == [{"role": "user", "content": "x"}]
 
@@ -119,15 +193,39 @@ def test_images_and_documents_become_a_note_the_model_reads():
     chat, _ = to_chat({"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this? "}, img]}]})
     assert chat == [{"role": "user", "content": "what is this? [image omitted: this model reads text only]"}]
     call = {"type": "tool_use", "id": "t1", "name": "read", "input": {}}
-    chat, _ = to_chat({"messages": [
-        {"role": "user", "content": "read it"},
-        {"role": "assistant", "content": [call]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [img, {"type": "text", "text": " and "}, doc]}]},
-    ]})
-    assert chat[-1] == {"role": "tool", "tool_call_id": "t1",
-                        "content": "[image omitted: this model reads text only] and [document omitted: this model reads text only]"}
+    chat, _ = to_chat(
+        {
+            "messages": [
+                {"role": "user", "content": "read it"},
+                {"role": "assistant", "content": [call]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [img, {"type": "text", "text": " and "}, doc],
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    assert chat[-1] == {
+        "role": "tool",
+        "tool_call_id": "t1",
+        "content": "[image omitted: this model reads text only] and [document omitted: this model reads text only]",
+    }
     with pytest.raises(RequestError):  # an image in the assistant's own turn is still not something it wrote
-        to_chat({"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": [img]}, {"role": "user", "content": "y"}]})
+        to_chat(
+            {
+                "messages": [
+                    {"role": "user", "content": "x"},
+                    {"role": "assistant", "content": [img]},
+                    {"role": "user", "content": "y"},
+                ]
+            }
+        )
 
 
 @pytest.fixture(scope="module")
@@ -139,12 +237,19 @@ def chat(qwen4_path):
 
 CONVERSATIONS = [
     [{"role": "user", "content": "hi"}],
-    [{"role": "system", "content": "Be brief.\n\n"}, {"role": "user", "content": "  what is 2+2?\n"},
-     {"role": "assistant", "content": "\n4 ", "reasoning_content": " simple "},
-     {"role": "user", "content": [{"type": "text", "text": "and "}, {"type": "text", "text": "3+3?"}]}],
-    [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"},
-     {"role": "system", "content": "# Environment\nmacOS"}, {"role": "assistant", "content": "Hello."},
-     {"role": "user", "content": "bye"}],
+    [
+        {"role": "system", "content": "Be brief.\n\n"},
+        {"role": "user", "content": "  what is 2+2?\n"},
+        {"role": "assistant", "content": "\n4 ", "reasoning_content": " simple "},
+        {"role": "user", "content": [{"type": "text", "text": "and "}, {"type": "text", "text": "3+3?"}]},
+    ],
+    [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "hi"},
+        {"role": "system", "content": "# Environment\nmacOS"},
+        {"role": "assistant", "content": "Hello."},
+        {"role": "user", "content": "bye"},
+    ],
 ]
 
 
@@ -204,12 +309,17 @@ def test_assembler_splits_thinking_and_text(chat):
     ids = chat.tokenizer.encode("\nLet me think. 😀\n\n", add_special_tokens=False).ids + [chat.special["</think>"]]
     ids += chat.tokenizer.encode("\n\nThe answer is 4. \n", add_special_tokens=False).ids
     events = _run(asm := Assembler(chat, thinking=True), ids)
-    assert asm.content == [{"type": "thinking", "thinking": "Let me think. 😀", "signature": ""},
-                           {"type": "text", "text": "The answer is 4."}]
+    assert asm.content == [
+        {"type": "thinking", "thinking": "Let me think. 😀", "signature": ""},
+        {"type": "text", "text": "The answer is 4."},
+    ]
     names = [e[0] for e in events]
     assert names[0] == "content_block_start" and names[-1] == "content_block_stop"
     assert names.count("content_block_start") == names.count("content_block_stop") == 2
-    assert "".join(e[1]["delta"].get("thinking", "") for e in events if e[0] == "content_block_delta") == "Let me think. 😀"
+    assert (
+        "".join(e[1]["delta"].get("thinking", "") for e in events if e[0] == "content_block_delta")
+        == "Let me think. 😀"
+    )
 
 
 def test_assembler_stops_before_a_stop_sequence(chat):
@@ -258,9 +368,14 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
     reply = list(stream)
     stream.close()
     assert hit == 0
-    second = chat.encode([{"role": "user", "content": "Name three rivers in Europe."},
-                          {"role": "assistant", "content": chat.decode(reply)},
-                          {"role": "user", "content": "And in Asia?"}], enable_thinking=False)
+    second = chat.encode(
+        [
+            {"role": "user", "content": "Name three rivers in Europe."},
+            {"role": "assistant", "content": chat.decode(reply)},
+            {"role": "user", "content": "And in Asia?"},
+        ],
+        enable_thinking=False,
+    )
     stream, hit = engine.start(second, 24, None, 0)
     warm = list(stream)
     stream.close()
@@ -269,7 +384,9 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
     engine.entries.clear()
     engine._restore(engine.empty)
     _, pending = sp.feed(qwen4, head, mx.array(first[:hit])[None], engine.cache, engine.head_cache)
-    engine.entries.append(_Entry(tuple(first[:hit]), qwen4.snapshot(engine.cache), head.snapshot(engine.head_cache), pending))
+    engine.entries.append(
+        _Entry(tuple(first[:hit]), qwen4.snapshot(engine.cache), head.snapshot(engine.head_cache), pending)
+    )
     stream, hit2 = engine.start(second, 24, None, 0)
     cold = list(stream)
     stream.close()
@@ -282,8 +399,19 @@ def server(qwen4, head, qwen4_path):
     from breakaway.prefix_cache import PrefixCache
     from breakaway.server import serve, stop
 
-    args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8,
-                              verbose=False, think_budget=0, default_effort=None, api_key=None, log=None)
+    args = argparse.Namespace(
+        model_dir=str(qwen4_path),
+        mtp=None,
+        host="127.0.0.1",
+        port=0,
+        max_len=8192,
+        snapshots=8,
+        verbose=False,
+        think_budget=0,
+        default_effort=None,
+        api_key=None,
+        log=None,
+    )
     srv = serve(args, make_engine=lambda: PrefixCache(qwen4, head, 8192))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
@@ -309,8 +437,13 @@ def _events(resp):
 
 
 def test_messages_stream_and_reply_match_and_hit_the_prefix_cache(server, chat):
-    body = {"model": "qwen4", "max_tokens": 32, "temperature": 0, "thinking": {"type": "disabled"},
-            "messages": [{"role": "user", "content": "Count from 1 to 5, separated by commas."}]}
+    body = {
+        "model": "qwen4",
+        "max_tokens": 32,
+        "temperature": 0,
+        "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "Count from 1 to 5, separated by commas."}],
+    }
     events = _events(_post(server + "/v1/messages", {**body, "stream": True}))
     kinds = [e["type"] for e in events]
     assert kinds[0] == "message_start" and kinds[-2:] == ["message_delta", "message_stop"]
@@ -327,13 +460,19 @@ def test_messages_stream_and_reply_match_and_hit_the_prefix_cache(server, chat):
     P = len(_ids(chat, body["messages"][0]["content"], enable_thinking=False))
     assert reply["usage"]["cache_read_input_tokens"] == P - 1 and reply["usage"]["input_tokens"] == 1
 
-    count = json.loads(_post(server + "/v1/messages/count_tokens", {"messages": body["messages"], "thinking": body["thinking"]}).read())
+    count = json.loads(
+        _post(server + "/v1/messages/count_tokens", {"messages": body["messages"], "thinking": body["thinking"]}).read()
+    )
     assert count == {"input_tokens": P}
 
 
 def test_messages_stop_reasons(server):
-    base = {"model": "qwen4", "temperature": 0, "thinking": {"type": "disabled"},
-            "messages": [{"role": "user", "content": "Count from 1 to 20, separated by commas."}]}
+    base = {
+        "model": "qwen4",
+        "temperature": 0,
+        "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "Count from 1 to 20, separated by commas."}],
+    }
     reply = json.loads(_post(server + "/v1/messages", {**base, "max_tokens": 3}).read())
     assert reply["stop_reason"] == "max_tokens" and reply["usage"]["output_tokens"] == 3
     reply = json.loads(_post(server + "/v1/messages", {**base, "max_tokens": 64, "stop_sequences": ["4"]}).read())
@@ -354,8 +493,16 @@ def test_bad_parameters_get_json_errors(server):
 
 def test_concurrent_requests_get_their_solo_replies(server):
     """Requests queue on the one worker; each reply is what it is alone."""
-    bodies = [{"model": "qwen4", "max_tokens": 24, "temperature": 0, "thinking": {"type": "disabled"},
-               "messages": [{"role": "user", "content": q}]} for q in ("Name a color.", "Name three fruits.", "What is 7 times 6?")]
+    bodies = [
+        {
+            "model": "qwen4",
+            "max_tokens": 24,
+            "temperature": 0,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": q}],
+        }
+        for q in ("Name a color.", "Name three fruits.", "What is 7 times 6?")
+    ]
     solo = [json.loads(_post(server + "/v1/messages", b).read())["content"] for b in bodies]
     got = [None] * len(bodies)
 
@@ -397,33 +544,68 @@ def test_prefix_cache_reuses_a_shared_start(qwen4, head, chat):
 
 # ---- tools ---------------------------------------------------------------------------------
 
-WEATHER = {"name": "get_weather", "description": "Current weather for a city.",
-           "input_schema": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
-                            "required": ["city"]}}
+WEATHER = {
+    "name": "get_weather",
+    "description": "Current weather for a city.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city"],
+    },
+}
 
 
 def _tool_turns():
     return [
         {"role": "user", "content": "Weather in Paris?"},
-        {"role": "assistant", "content": [{"type": "text", "text": "Checking."},
-                                          {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris", "days": 2}}]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C, clear"},
-                                     {"type": "text", "text": "Thanks. And London?"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Checking."},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris", "days": 2}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C, clear"},
+                {"type": "text", "text": "Thanks. And London?"},
+            ],
+        },
     ]
 
 
 def test_tool_turns_map_to_template_messages():
     chat, options = to_chat({"tools": [WEATHER], "messages": _tool_turns()})
-    assert options["tools"] == [{"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city.",
-                                                                  "parameters": WEATHER["input_schema"]}}]
+    assert options["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Current weather for a city.",
+                "parameters": WEATHER["input_schema"],
+            },
+        }
+    ]
     assert chat == [
         {"role": "user", "content": "Weather in Paris?"},
-        {"role": "assistant", "content": "Checking.",
-         "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris", "days": 2}}}]},
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "tool_calls": [
+                {
+                    "id": "toolu_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": {"city": "Paris", "days": 2}},
+                }
+            ],
+        },
         {"role": "tool", "tool_call_id": "toolu_1", "content": "18C, clear"},
         {"role": "user", "content": "Thanks. And London?"},
     ]
-    _, options = to_chat({"tools": [WEATHER], "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "x"}]})
+    _, options = to_chat(
+        {"tools": [WEATHER], "tool_choice": {"type": "none"}, "messages": [{"role": "user", "content": "x"}]}
+    )
     assert "tools" not in options
 
 
@@ -443,7 +625,10 @@ def test_tool_calls_parse_by_the_schema():
     tools = {"get_weather": {"city": "string", "days": "integer"}}
     text = "\n<function=get_weather>\n<parameter=city>\nSan Jose,\nCA\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"
     assert parse_tool_call(text, tools) == ("get_weather", {"city": "San Jose,\nCA", "days": 3})
-    assert parse_tool_call(text.replace(">\n3\n<", ">\nthree\n<"), tools) == ("get_weather", {"city": "San Jose,\nCA", "days": "three"})
+    assert parse_tool_call(text.replace(">\n3\n<", ">\nthree\n<"), tools) == (
+        "get_weather",
+        {"city": "San Jose,\nCA", "days": "three"},
+    )
     assert parse_tool_call(text.replace("get_weather", "get_time"), tools) is None
     assert parse_tool_call("not a call", tools) is None
 
@@ -455,9 +640,11 @@ def test_tool_calls_parse_without_the_format_newlines():
 
     tools = {"get_weather": {"city": "string", "days": "integer"}}
     want = ("get_weather", {"city": "Paris", "days": 3})
-    for text in ["<function=get_weather><parameter=city>Paris</parameter><parameter=days>3</parameter></function>",
-                 "<function=get_weather>\n<parameter=city>Paris\n</parameter>\n<parameter=days>\n3</parameter>\n</function>",
-                 "\n<function=get_weather>\r\n<parameter=city>\r\nParis\r\n</parameter><parameter=days>3</parameter></function>\n"]:
+    for text in [
+        "<function=get_weather><parameter=city>Paris</parameter><parameter=days>3</parameter></function>",
+        "<function=get_weather>\n<parameter=city>Paris\n</parameter>\n<parameter=days>\n3</parameter>\n</function>",
+        "\n<function=get_weather>\r\n<parameter=city>\r\nParis\r\n</parameter><parameter=days>3</parameter></function>\n",
+    ]:
         assert parse_tool_call(text, tools) == want, text
     text = "<function=get_weather><parameter=city>\n\n  Paris\n\n</parameter></function>"
     assert parse_tool_call(text, tools) == ("get_weather", {"city": "\n  Paris\n"})
@@ -466,23 +653,33 @@ def test_tool_calls_parse_without_the_format_newlines():
 def test_tool_call_values_follow_anyof_and_type_lists():
     from breakaway.api import parse_tool_call
 
-    tools = {"f": {"ids": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]},
-                   "n": {"type": ["integer", "null"]},
-                   "opts": {"oneOf": [{"type": "object"}, {"type": "boolean"}]},
-                   "label": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
-                   "mode": {"enum": ["fast", "slow"]},
-                   "free": {}}}
+    tools = {
+        "f": {
+            "ids": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]},
+            "n": {"type": ["integer", "null"]},
+            "opts": {"oneOf": [{"type": "object"}, {"type": "boolean"}]},
+            "label": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "mode": {"enum": ["fast", "slow"]},
+            "free": {},
+        }
+    }
 
     def call(**kw):
         return "<function=f>" + "".join(f"<parameter={k}>\n{v}\n</parameter>" for k, v in kw.items()) + "</function>"
 
     assert parse_tool_call(call(ids="[1, 2]", n="null", opts='{"a": 1}', label="7", mode="fast", free="3"), tools) == (
-        "f", {"ids": [1, 2], "n": None, "opts": {"a": 1}, "label": "7", "mode": "fast", "free": "3"})
+        "f",
+        {"ids": [1, 2], "n": None, "opts": {"a": 1}, "label": "7", "mode": "fast", "free": "3"},
+    )
     # not JSON: Python's quotes and literals, for arrays and objects only
     assert parse_tool_call(call(ids="(1, 2)", opts="{'a': True}", n="None"), tools) == (
-        "f", {"ids": [1, 2], "opts": {"a": True}, "n": "None"})
+        "f",
+        {"ids": [1, 2], "opts": {"a": True}, "n": "None"},
+    )
     assert parse_tool_call(call(ids="all of them", opts="__import__('os')"), tools) == (
-        "f", {"ids": "all of them", "opts": "__import__('os')"})
+        "f",
+        {"ids": "all of them", "opts": "__import__('os')"},
+    )
 
 
 def test_a_call_missing_a_required_parameter_is_counted(chat):
@@ -490,8 +687,12 @@ def test_a_call_missing_a_required_parameter_is_counted(chat):
     tools = [{**WEATHER, "input_schema": {**WEATHER["input_schema"], "required": ["city", "days"]}}]
     _, options = to_chat({"tools": tools, "messages": [{"role": "user", "content": "x"}]})
     asm = Assembler(chat, thinking=False, tools=options["tools"])
-    _run(asm, [chat.special["<tool_call>"]] + enc("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n")
-         + [chat.special["</tool_call>"]])
+    _run(
+        asm,
+        [chat.special["<tool_call>"]]
+        + enc("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n")
+        + [chat.special["</tool_call>"]],
+    )
     assert asm.tool_uses == 1 and asm.bad_calls == 1 and asm.missing_required == 1
     assert asm.content[0]["input"] == {"city": "Paris"}
 
@@ -499,7 +700,9 @@ def test_a_call_missing_a_required_parameter_is_counted(chat):
 def test_assembler_turns_tool_calls_into_tool_use_blocks(chat):
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
     ids = enc("Let me check.\n\n") + [chat.special["<tool_call>"]]
-    ids += enc("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n")
+    ids += enc(
+        "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n"
+    )
     ids += [chat.special["</tool_call>"]] + enc("\n")
     _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
     asm = Assembler(chat, thinking=False, tools=options["tools"])
@@ -516,22 +719,39 @@ def test_assembler_turns_tool_calls_into_tool_use_blocks(chat):
 def test_a_tool_round_trip(server):
     """The model calls the tool (stop_reason tool_use, the arguments as an object),
     then answers from the tool's result."""
-    body = {"model": "qwen4", "max_tokens": 256, "temperature": 0, "thinking": {"type": "disabled"}, "tools": [WEATHER],
-            "messages": [{"role": "user", "content": "What is the weather in Paris right now? Use the tool."}]}
+    body = {
+        "model": "qwen4",
+        "max_tokens": 256,
+        "temperature": 0,
+        "thinking": {"type": "disabled"},
+        "tools": [WEATHER],
+        "messages": [{"role": "user", "content": "What is the weather in Paris right now? Use the tool."}],
+    }
     events = _events(_post(server + "/v1/messages", {**body, "stream": True}))
     assert events[-2]["delta"]["stop_reason"] == "tool_use"
     starts = [e["content_block"] for e in events if e["type"] == "content_block_start"]
     use = starts[-1]
     assert use["type"] == "tool_use" and use["name"] == "get_weather" and use["input"] == {}
-    args = json.loads("".join(e["delta"]["partial_json"] for e in events
-                              if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta"))
+    args = json.loads(
+        "".join(
+            e["delta"]["partial_json"]
+            for e in events
+            if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta"
+        )
+    )
     assert "paris" in args["city"].lower()
 
     reply = json.loads(_post(server + "/v1/messages", body).read())  # the same, not streamed
     assert reply["stop_reason"] == "tool_use" and reply["content"][-1]["input"] == args
-    messages = body["messages"] + [{"role": "assistant", "content": reply["content"]},
-                                   {"role": "user", "content": [{"type": "tool_result", "tool_use_id": reply["content"][-1]["id"],
-                                                                 "content": "23 C, light rain"}]}]
+    messages = body["messages"] + [
+        {"role": "assistant", "content": reply["content"]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": reply["content"][-1]["id"], "content": "23 C, light rain"}
+            ],
+        },
+    ]
     answer = json.loads(_post(server + "/v1/messages", {**body, "messages": messages}).read())
     assert answer["stop_reason"] == "end_turn"
     assert "23" in answer["content"][-1]["text"] and "rain" in answer["content"][-1]["text"].lower()
@@ -541,12 +761,24 @@ def test_assembler_tool_calls_after_thinking_first_and_twice(chat):
     """Block indices run 0, 1, 2... with one start and one stop each, and no empty
     text block: thinking then two calls; a call as the first output."""
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
-    call = lambda city: ([chat.special["<tool_call>"]] + enc(f"\n<function=get_weather>\n<parameter=city>\n{city}\n</parameter>\n</function>\n")
-                         + [chat.special["</tool_call>"]])
+    call = lambda city: (
+        [chat.special["<tool_call>"]]
+        + enc(f"\n<function=get_weather>\n<parameter=city>\n{city}\n</parameter>\n</function>\n")
+        + [chat.special["</tool_call>"]]
+    )
     _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
     cases = [
-        (True, enc("I should check both.\n") + [chat.special["</think>"]] + enc("\n\n") + call("Paris") + enc("\n") + call("Rome") + enc("\n"),
-         ["thinking", "tool_use", "tool_use"]),
+        (
+            True,
+            enc("I should check both.\n")
+            + [chat.special["</think>"]]
+            + enc("\n\n")
+            + call("Paris")
+            + enc("\n")
+            + call("Rome")
+            + enc("\n"),
+            ["thinking", "tool_use", "tool_use"],
+        ),
         (False, call("Oslo") + enc("\n"), ["tool_use"]),
         (False, call("Oslo") + enc("\nDone."), ["tool_use", "text"]),
     ]
@@ -601,15 +833,26 @@ def test_official_client_streams_text_and_tool_use(server):
 
     client = anthropic.Anthropic(base_url=server, api_key="unused", max_retries=0)
     off = {"type": "disabled"}
-    with client.messages.stream(model="local", max_tokens=32, thinking=off, extra_body={"temperature": 0},
-                                messages=[{"role": "user", "content": "Say hello."}]) as s:
+    with client.messages.stream(
+        model="local",
+        max_tokens=32,
+        thinking=off,
+        extra_body={"temperature": 0},
+        messages=[{"role": "user", "content": "Say hello."}],
+    ) as s:
         text = "".join(s.text_stream)
         msg = s.get_final_message()
     assert text and msg.content[-1].type == "text" and msg.content[-1].text == text.strip()
     assert msg.usage.output_tokens > 0
 
-    with client.messages.stream(model="local", max_tokens=200, thinking=off, extra_body={"temperature": 0}, tools=[WEATHER],
-                                messages=[{"role": "user", "content": "What is the weather in Paris right now?"}]) as s:
+    with client.messages.stream(
+        model="local",
+        max_tokens=200,
+        thinking=off,
+        extra_body={"temperature": 0},
+        tools=[WEATHER],
+        messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+    ) as s:
         msg = s.get_final_message()
     calls = [b for b in msg.content if b.type == "tool_use"]
     assert msg.stop_reason == "tool_use" and calls[0].name == "get_weather" and calls[0].input == {"city": "Paris"}
@@ -625,7 +868,9 @@ def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
-    engine = PrefixCache(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=16)  # routing, not eviction: keep every chunk snapshot
+    engine = PrefixCache(
+        qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=16
+    )  # routing, not eviction: keep every chunk snapshot
     main, sub = ids[:900], ids[:128] + ids[1500:1700]
     late = ids[:960] + ids[2000:2100]  # leaves the conversation at 960 (a chunk multiple): loses 39 cached tokens
     for prompt, want_hit, want_slot in ((main, 0, 0), (sub, 0, 1), (ids[:1000], 899, 0), (late, 960, 0)):
@@ -642,13 +887,20 @@ def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat
     near-tie, where prefill and decode of the same text round differently, so token
     identity with any reference would test rounding. PrefixCache.resume's state is tested below."""
     budget = 48
-    body = {"model": "qwen4", "max_tokens": 160, "temperature": 0, "thinking": {"type": "enabled", "budget_tokens": budget},
-            "messages": [{"role": "user", "content": "Is 391 a prime number? Think it through."}]}
+    body = {
+        "model": "qwen4",
+        "max_tokens": 160,
+        "temperature": 0,
+        "thinking": {"type": "enabled", "budget_tokens": budget},
+        "messages": [{"role": "user", "content": "Is 391 a prime number? Think it through."}],
+    }
     reply = json.loads(_post(server + "/v1/messages", body).read())
     blocks = reply["content"]
     assert [b["type"] for b in blocks[:2]] == ["thinking", "text"], blocks
     assert chat.think_close[-1] == chat.special["</think>"]
-    assert blocks[0]["thinking"].endswith("give the solution based on the thinking directly now.")  # the block is trimmed
+    assert blocks[0]["thinking"].endswith(
+        "give the solution based on the thinking directly now."
+    )  # the block is trimmed
     assert blocks[1]["text"].strip() and not blocks[1]["text"].lstrip().startswith(".")
     answer_tokens = reply["usage"]["output_tokens"] - budget - len(chat.think_close)
     assert answer_tokens >= 1
@@ -820,7 +1072,12 @@ def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
     assert engine.max_len == 2048 and [s.max_len for s in engine.slots] == [2048, 512]
     # The conversation; an unrelated short request; another (the short slot again,
     # not the conversation's); the conversation goes on, still warm.
-    for prompt, n, want_slot in ((ids[:1200], 4, 0), (ids[1300:1600], 4, 1), (ids[1600:2000], 4, 1), (ids[:1250], 4, 0)):
+    for prompt, n, want_slot in (
+        (ids[:1200], 4, 0),
+        (ids[1300:1600], 4, 1),
+        (ids[1600:2000], 4, 1),
+        (ids[:1250], 4, 0),
+    ):
         s, _ = engine.start(prompt, n, None, 0)
         list(s)
         s.close()
@@ -873,7 +1130,12 @@ def test_a_rewind_stays_in_its_slot(qwen4, head):
     engine = PrefixCache(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=32)  # routing, not eviction
     side = ids[1000:1100]  # an unrelated request (another start): takes the other slot
     # The conversation is the most recent: the other slot is the least recently used.
-    for prompt, want_hit, want_slot in ((ids[:1500], 0, 0), (side, 0, 1), (ids[:1510], 1499, 0), (ids[:900] + ids[2000:2050], 896, 0)):
+    for prompt, want_hit, want_slot in (
+        (ids[:1500], 0, 0),
+        (side, 0, 1),
+        (ids[:1510], 1499, 0),
+        (ids[:900] + ids[2000:2050], 896, 0),
+    ):
         s, hit = engine.start(prompt, 4, None, 0)
         list(s)
         s.close()
@@ -953,6 +1215,7 @@ class _FakeEngine:
             if self.trickle:  # a long reply, a token every 20 ms (until the worker stops reading)
                 self.trickle = False
                 import time
+
                 try:
                     for i in range(1500):
                         time.sleep(0.02)
@@ -969,8 +1232,19 @@ class _FakeEngine:
 def _fake_server(qwen4_path, engine):
     from breakaway.server import serve
 
-    args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8,
-                              verbose=False, think_budget=0, default_effort=None, api_key=None, log=None)
+    args = argparse.Namespace(
+        model_dir=str(qwen4_path),
+        mtp=None,
+        host="127.0.0.1",
+        port=0,
+        max_len=8192,
+        snapshots=8,
+        verbose=False,
+        think_budget=0,
+        default_effort=None,
+        api_key=None,
+        log=None,
+    )
     srv = serve(args, make_engine=lambda: engine)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
@@ -1042,11 +1316,18 @@ def test_listening_beyond_this_machine_needs_an_api_key(monkeypatch):
     assert e.value.code == 2
 
 
-SHORT = {"model": "qwen4", "max_tokens": 16, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]}
+SHORT = {
+    "model": "qwen4",
+    "max_tokens": 16,
+    "thinking": {"type": "disabled"},
+    "messages": [{"role": "user", "content": "hi"}],
+}
 
 
 def test_a_failure_in_the_request_numbers_does_not_stop_the_worker(chat, qwen4_path):
-    engine = _FakeEngine(chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], bad_last=1)
+    engine = _FakeEngine(
+        chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], bad_last=1
+    )
     srv, url = _fake_server(qwen4_path, engine)
     try:
         for _ in range(2):  # the first request's numbers fail; it still answers, and so does the next
@@ -1076,13 +1357,17 @@ def test_a_client_gone_during_prefill_cancels_it_and_the_next_request_runs(chat,
     import socket
     import time
 
-    engine = _FakeEngine(chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], hold=True)
+    engine = _FakeEngine(
+        chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], hold=True
+    )
     srv, url = _fake_server(qwen4_path, engine)
     try:
         body = json.dumps(SHORT).encode()  # not streamed: nothing is written to the client until the reply is done
         s = socket.create_connection(srv.server_address)
-        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
-                  b"content-length: %d\r\n\r\n%s" % (len(body), body))
+        s.sendall(
+            b"POST /v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
+            b"content-length: %d\r\n\r\n%s" % (len(body), body)
+        )
         time.sleep(0.5)  # the job is in its (held) prefill
         s.close()
         t0 = time.perf_counter()
@@ -1099,13 +1384,17 @@ def test_a_client_gone_while_tokens_flow_stops_the_reply(chat, qwen4_path):
     import socket
     import time
 
-    engine = _FakeEngine(chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], trickle=True)
+    engine = _FakeEngine(
+        chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], trickle=True
+    )
     srv, url = _fake_server(qwen4_path, engine)
     try:
         body = json.dumps(dict(SHORT, max_tokens=4000)).encode()
         s = socket.create_connection(srv.server_address)
-        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
-                  b"content-length: %d\r\n\r\n%s" % (len(body), body))
+        s.sendall(
+            b"POST /v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
+            b"content-length: %d\r\n\r\n%s" % (len(body), body)
+        )
         time.sleep(1.0)  # tokens flowing
         s.close()
         t0 = time.perf_counter()
@@ -1138,8 +1427,13 @@ def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, hea
     warm = chat.encode([{"role": "user", "content": "word " * 900}])
     stream, _ = engine.start(warm, 4, None, 0)
     list(stream)
-    state = lambda: (engine.clock, [s.used for s in engine.slots], [e.ids for e in engine.entries],
-                     [len(s.entries) for s in engine.slots], engine.cache.position)
+    state = lambda: (
+        engine.clock,
+        [s.used for s in engine.slots],
+        [e.ids for e in engine.entries],
+        [len(s.entries) for s in engine.slots],
+        engine.cache.position,
+    )
     before = state()
     other = chat.encode([{"role": "user", "content": "other " * 3000}])  # would need the room the warm one holds
     cancel = threading.Event()
@@ -1149,7 +1443,9 @@ def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, hea
 
 
 def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_path, monkeypatch):
-    engine = _FakeEngine(chat.tokenizer.encode("Hello there.", add_special_tokens=False).ids, chat.special["<|im_end|>"])
+    engine = _FakeEngine(
+        chat.tokenizer.encode("Hello there.", add_special_tokens=False).ids, chat.special["<|im_end|>"]
+    )
     srv, url = _fake_server(qwen4_path, engine)
 
     def broken(self):

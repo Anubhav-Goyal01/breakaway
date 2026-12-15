@@ -8,7 +8,6 @@ plain engine only: retire a case once the code it covers reorders or fuses ops
 on purpose. The correctness bar is test_quality.py.
 """
 
-
 import tempfile
 
 import mlx.core as mx
@@ -63,5 +62,7 @@ def test_twin_exact(plain_reference, plain_ours, name):
         mx.clear_cache()
         b = step(x)
         mx.eval(b)
-        assert np.array_equal(a, np.array(b.view(mx.uint16))), f"{name}: differs in call of {n} tokens at position {pos}"
+        assert np.array_equal(a, np.array(b.view(mx.uint16))), (
+            f"{name}: differs in call of {n} tokens at position {pos}"
+        )
         pos += n

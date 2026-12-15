@@ -20,12 +20,25 @@ from breakaway.models.qwen4.config import Qwen4Config
 REPO = "unsloth/Qwen4-35B-A3B-MLX-4bit"
 REVISION = "ee9d210744422f9c29214c69ad16ac2f13e0b115"
 SHARD_BYTES = 5e9
-COPIED = ("model-mtp.safetensors", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
-          "generation_config.json")
+COPIED = (
+    "model-mtp.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "generation_config.json",
+)
 
 # Norms the checkpoint stores as w for a 1 + w scale.
-FOLD_ONE = ("q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight", "hc_norm.weight",
-            "norm_key.weight", "norm_query.weight", "norm_conv.weight")
+FOLD_ONE = (
+    "q_layernorm.weight",
+    "k_layernorm.weight",
+    "q_norm.weight",
+    "k_norm.weight",
+    "hc_norm.weight",
+    "norm_key.weight",
+    "norm_query.weight",
+    "norm_conv.weight",
+)
 NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 SHARD = re.compile(r"(.*\.ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases)")
 PLE_LAYER = re.compile(r"model\.layers\.(\d+)\.ple\.")
@@ -38,8 +51,9 @@ def source_dir(source: str, local_only: bool = False) -> Path | None:
     from huggingface_hub.errors import LocalEntryNotFoundError
 
     try:
-        return Path(snapshot_download(source, revision=REVISION if source == REPO else None,
-                                      local_files_only=local_only))
+        return Path(
+            snapshot_download(source, revision=REVISION if source == REPO else None, local_files_only=local_only)
+        )
     except LocalEntryNotFoundError:
         return None
 
@@ -54,8 +68,9 @@ def check_constant(config: Qwen4Config, name: str, value: mx.array) -> None:
     n_tables = (config.ngram_size - 1) * config.heads_per_ngram
     rows = ngram.table_rows(config.ngram_vocab_size_base, n_tables, i)
     want = {
-        "layer_multipliers": ngram.multipliers(config.vocab_size, config.ngram_size,
-                                               ngram.layer_seed(config.ngram_seed, i)),
+        "layer_multipliers": ngram.multipliers(
+            config.vocab_size, config.ngram_size, ngram.layer_seed(config.ngram_seed, i)
+        ),
         "ngram_heads_vocab_sizes": rows,
         "ngram_heads_offsets": ngram.table_offsets(rows),
     }[name.rsplit(".", 1)[1]]
@@ -69,8 +84,14 @@ def split_rows(shards: list[mx.array], sizes: list[int]) -> list[mx.array]:
     for size in sizes:
         end = start + size
         first, last = start // rows, (end - 1) // rows
-        tables.append(mx.concatenate([s[max(start - i * rows, 0) : min(end - i * rows, rows)]
-                                      for i, s in enumerate(shards[first : last + 1], first)]))
+        tables.append(
+            mx.concatenate(
+                [
+                    s[max(start - i * rows, 0) : min(end - i * rows, rows)]
+                    for i, s in enumerate(shards[first : last + 1], first)
+                ]
+            )
+        )
         start = end
     return tables
 
@@ -82,7 +103,7 @@ def rewrite(weights: dict[str, mx.array], config: Qwen4Config) -> dict[str, mx.a
     for name, v in weights.items():
         if not name.startswith("language_model."):
             continue
-        name = name[len("language_model."):]
+        name = name[len("language_model.") :]
         if name.endswith(NGRAM_CONSTANTS):
             check_constant(config, name, v)
             continue
@@ -120,7 +141,10 @@ def quantization(raw: dict) -> dict:
             continue
         if name.startswith("mtp."):
             out[name] = v
-        elif not name.endswith("block_inject_weight") and (v["bits"], v["group_size"]) != (default["bits"], default["group_size"]):
+        elif not name.endswith("block_inject_weight") and (v["bits"], v["group_size"]) != (
+            default["bits"],
+            default["group_size"],
+        ):
             out[name.removeprefix("language_model.")] = v
     return out
 

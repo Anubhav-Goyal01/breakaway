@@ -47,12 +47,26 @@ def main():
             t = time.perf_counter()
             y = mx.argmax(model.forward(y, cache)[:, -1:], -1)
             mx.eval(y)
-            steps.append({"position": cache.position - 1, "ms": round((time.perf_counter() - t) * 1e3, 2),
-                          "grew": cache.capacity != before})
+            steps.append(
+                {
+                    "position": cache.position - 1,
+                    "ms": round((time.perf_counter() - t) * 1e3, 2),
+                    "grew": cache.capacity != before,
+                }
+            )
         typical = statistics.median(s["ms"] for s in steps if not s["grew"])
         stall = [s for s in steps if s["grew"]]
-        print(json.dumps({"edge": edge, "typical_step_ms": typical, "growth_steps": stall,
-                          "steps_after_growth_ms": [s["ms"] for s in steps if s["position"] >= edge][:4]}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "edge": edge,
+                    "typical_step_ms": typical,
+                    "growth_steps": stall,
+                    "steps_after_growth_ms": [s["ms"] for s in steps if s["position"] >= edge][:4],
+                }
+            ),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

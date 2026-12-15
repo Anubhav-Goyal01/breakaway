@@ -161,11 +161,16 @@ _PASS2 = """
 """
 
 _pass1 = mx.fast.metal_kernel(
-    name="sparse_attend_pass1", input_names=["queries", "keys", "values", "tok", "valid", "scale"],
-    output_names=["partials", "sums", "maxs"], source=_PASS1,
+    name="sparse_attend_pass1",
+    input_names=["queries", "keys", "values", "tok", "valid", "scale"],
+    output_names=["partials", "sums", "maxs"],
+    source=_PASS1,
 )
 _pass2 = mx.fast.metal_kernel(
-    name="sparse_attend_pass2", input_names=["partials", "sums", "maxs"], output_names=["out"], source=_PASS2,
+    name="sparse_attend_pass2",
+    input_names=["partials", "sums", "maxs"],
+    output_names=["out"],
+    source=_PASS2,
 )
 
 
@@ -197,14 +202,21 @@ def fits(q: mx.array, keys: mx.array, tok: mx.array) -> bool:
     Hkv = keys.shape[1]
     arch = gpu_architecture()
     return (
-        S == 1 and Hq % Hkv == 0 and 32 * (Hq // Hkv) <= 1024 and D % 32 == 0
-        and q.dtype in (mx.bfloat16, mx.float16) and keys.dtype == q.dtype
-        and arch[-1:] in ("d", "s") and tok.shape[-1] >= 1024 and tok.shape[0] == B
+        S == 1
+        and Hq % Hkv == 0
+        and 32 * (Hq // Hkv) <= 1024
+        and D % 32 == 0
+        and q.dtype in (mx.bfloat16, mx.float16)
+        and keys.dtype == q.dtype
+        and arch[-1:] in ("d", "s")
+        and tok.shape[-1] >= 1024
+        and tok.shape[0] == B
     )
 
 
-def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float,
-           shared: bool = False) -> mx.array:
+def attend(
+    q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float, shared: bool = False
+) -> mx.array:
     """mx.fast.scaled_dot_product_attention(q, k, v, scale, mask=valid[:, None]) with k, v the
     rows tok of keys and values (per batch entry and kv head), without gathering them.
     q (B, Hq, 1, D); keys, values (B, Hkv, rows, D); tok (B, 1, N) int; valid (B, 1, N) bool."""
@@ -214,22 +226,38 @@ def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: 
     N = tok.shape[-1]
     gqa = Hq // Hkv
     nb = blocks(N, gqa)
-    tmpl = [("T", q.dtype), ("D", D), ("V", V), ("GQA", gqa), ("NKV", Hkv), ("SHARED", shared), ("BLOCKS", nb), ("TK", 4)]
+    tmpl = [
+        ("T", q.dtype),
+        ("D", D),
+        ("V", V),
+        ("GQA", gqa),
+        ("NKV", Hkv),
+        ("SHARED", shared),
+        ("BLOCKS", nb),
+        ("TK", 4),
+    ]
     partials, sums, maxs = _pass1(
         inputs=[q, keys, values, tok.astype(mx.int32), valid, mx.array([scale], dtype=mx.float32)],
-        template=tmpl, grid=(Hkv * 32, B * gqa, nb), threadgroup=(32, gqa, 1),
+        template=tmpl,
+        grid=(Hkv * 32, B * gqa, nb),
+        threadgroup=(32, gqa, 1),
         output_shapes=[(B * Hq, nb, V), (B * Hq, nb), (B * Hq, nb)],
         output_dtypes=[q.dtype, mx.float32, mx.float32],
     )
     (out,) = _pass2(
-        inputs=[partials, sums, maxs], template=[("T", q.dtype), ("V", V), ("BLOCKS", nb)],
-        grid=(B * Hq * 1024, 1, 1), threadgroup=(1024, 1, 1),
-        output_shapes=[(B, Hq, 1, V)], output_dtypes=[q.dtype],
+        inputs=[partials, sums, maxs],
+        template=[("T", q.dtype), ("V", V), ("BLOCKS", nb)],
+        grid=(B * Hq * 1024, 1, 1),
+        threadgroup=(1024, 1, 1),
+        output_shapes=[(B, Hq, 1, V)],
+        output_dtypes=[q.dtype],
     )
     return out
 
 
-def attend_rows(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float) -> mx.array:
+def attend_rows(
+    q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float
+) -> mx.array:
     """attend for S queries (batch 1), each over its own selection: Attention._attend_selected_rows.
     q (1, Hq, S, D); keys, values (1, Hkv, rows, D); tok, valid (1, S, N). Returns (1, Hq, S, V)."""
     out = attend(q.transpose(2, 1, 0, 3), keys, values, tok[0][:, None], valid[0][:, None], scale, shared=True)

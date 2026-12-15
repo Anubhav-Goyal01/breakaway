@@ -42,13 +42,16 @@ def test_probabilities_keep_top_k_then_top_p(top_k, top_p, expect):
 def test_probabilities_match_a_full_sort_with_ties():
     """The pooled top-k equals masking the whole vocabulary at the k-th value,
     ties included (bf16 logits tie often)."""
+
     def full_sort(logits, s):
         x = logits.astype(mx.float32) / s.temperature
         x = mx.where(x < mx.sort(x, axis=-1)[..., -s.top_k][..., None], -mx.inf, x)
         p = mx.softmax(x, axis=-1)
         order = mx.argsort(-p, axis=-1)
         sp = mx.take_along_axis(p, order, axis=-1)
-        keep = mx.put_along_axis(mx.zeros(p.shape, dtype=mx.bool_), order, mx.cumsum(sp, axis=-1) - sp < s.top_p, axis=-1)
+        keep = mx.put_along_axis(
+            mx.zeros(p.shape, dtype=mx.bool_), order, mx.cumsum(sp, axis=-1) - sp < s.top_p, axis=-1
+        )
         p = mx.where(keep, p, 0)
         return p / p.sum(axis=-1, keepdims=True)
 
@@ -117,5 +120,7 @@ def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
             pass
 
     m, h = Stub(), Stub()
-    tokens, stats = sp.speculative_sample(m, h, mx.array([[1, 2, 3]]), 6, Sampling(1.0, 0, 1.0), m.make_cache(), h.make_cache())
+    tokens, stats = sp.speculative_sample(
+        m, h, mx.array([[1, 2, 3]]), 6, Sampling(1.0, 0, 1.0), m.make_cache(), h.make_cache()
+    )
     assert len(tokens) == 6

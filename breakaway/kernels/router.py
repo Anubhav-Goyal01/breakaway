@@ -204,7 +204,13 @@ def logits_fit(x: mx.array, w: mx.array) -> bool:
     """At most LOGITS_ROWS tokens, in shapes MLX runs with the one-token gemv this kernel copies."""
     E, D = w.shape
     return (
-        x.shape[-1] == D and x.size // D <= LOGITS_ROWS and D % 128 == 0 and E % 4 == 0 and E % _TM == 0 and 64 < D < 16 * E and E < 4096
+        x.shape[-1] == D
+        and x.size // D <= LOGITS_ROWS
+        and D % 128 == 0
+        and E % 4 == 0
+        and E % _TM == 0
+        and 64 < D < 16 * E
+        and E < 4096
         and w.dtype in (mx.bfloat16, mx.float16, mx.float32)
     )
 

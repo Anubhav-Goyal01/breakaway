@@ -27,8 +27,12 @@ def test_an_instance_on_shared_weights_runs_every_stack(exact, qwen4):
     from .conftest import assert_same_stacks, layer_stacks
 
     assert_same_stacks(exact, qwen4)
-    kinds = {(type(src).__name__, attr) for layer in qwen4.model.layers
-             for src, attr in layer_stacks(layer) if attr in src.__dict__}
+    kinds = {
+        (type(src).__name__, attr)
+        for layer in qwen4.model.layers
+        for src, attr in layer_stacks(layer)
+        if attr in src.__dict__
+    }
     assert ("Attention", "_in") in kinds and ("GatedDeltaNet", "_in") in kinds, kinds
 
 
@@ -43,7 +47,9 @@ def _cache_at(model, ids, start):
     return cache
 
 
-@pytest.mark.parametrize("start", [1500, 2100, 2400, 2401, 2402, 2403])  # below, across and past the budget; every block offset
+@pytest.mark.parametrize(
+    "start", [1500, 2100, 2400, 2401, 2402, 2403]
+)  # below, across and past the budget; every block offset
 @pytest.mark.parametrize("S", [2, 4])
 def test_short_call_equals_one_token_calls(exact, ids, start, S):
     a = _cache_at(exact, ids, start)
@@ -172,7 +178,9 @@ def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path):
             mx.eval(prefill(qwen4, mx.array(ids[:start])[None], c))
         for p in range(start, start + n, 2):
             va = qwen4.forward(mx.array([ids[p : p + 2]]), a, keep_steps=True)[0].astype(mx.float32)
-            vb = mx.concatenate([qwen4.forward(mx.array([[t]]), b) for t in ids[p : p + 2]], axis=1)[0].astype(mx.float32)
+            vb = mx.concatenate([qwen4.forward(mx.array([[t]]), b) for t in ids[p : p + 2]], axis=1)[0].astype(
+                mx.float32
+            )
             top2 = mx.topk(vb, 2, axis=-1)
             flip = mx.argmax(va, -1) != mx.argmax(vb, -1)
             margins = (top2.max(-1) - top2.min(-1)).tolist()
@@ -231,8 +239,9 @@ def test_pipelined_speculative_sample_draws_the_same_tokens(pair, batched_head, 
     ours = pair[1]
     prompt = mx.array(eval_ids()[:2116])[None]
     want = _sample_one_round_at_a_time(ours, batched_head, prompt, 64, Sampling(), seed)
-    got, stats = speculative_sample(ours, batched_head, prompt, 64, Sampling(), ours.make_cache(8192),
-                                    batched_head.make_cache(8192), seed=seed)
+    got, stats = speculative_sample(
+        ours, batched_head, prompt, 64, Sampling(), ours.make_cache(8192), batched_head.make_cache(8192), seed=seed
+    )
     assert stats.rounds > stats.accepted > 0  # both kinds of round happened
     assert got == want
 
@@ -259,8 +268,9 @@ def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mt
     snap = exact.snapshot(cache)
     assert list(greedy_stream(exact, mx.array([[got[-1]]]), cache, n=8)) == plain[k : k + 8]
     exact.restore(cache, snap)
-    again = speculative_greedy_stream(exact, mtp_head, mx.array([[got[-1]]]), cache, head_cache, n=16,
-                                      pending=stats.pending, depth=depth)
+    again = speculative_greedy_stream(
+        exact, mtp_head, mx.array([[got[-1]]]), cache, head_cache, n=16, pending=stats.pending, depth=depth
+    )
     assert list(again) == plain[k : k + 16]
 
 
@@ -286,10 +296,12 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head):
     x = mx.array(ids)[None]
     for first in (None, ids[:24]):
         cache, head_cache, pending = exact.make_cache(4096), mtp_head.make_cache(4096), None
-        for a, b in ([(0, 23), (23, 39)] if first else [(0, 39)]):
+        for a, b in [(0, 23), (23, 39)] if first else [(0, 39)]:
             _, pending = feed(exact, mtp_head, x[:, a:b], cache, head_cache, pending)
         want = Stats()
-        tokens = list(speculative_greedy_stream(exact, mtp_head, x[:, 39:], cache, head_cache, stats=want, n=48, pending=pending))
+        tokens = list(
+            speculative_greedy_stream(exact, mtp_head, x[:, 39:], cache, head_cache, stats=want, n=48, pending=pending)
+        )
         engine = PrefixCache(exact, mtp_head, max_len=4096)
         if first:
             s, _ = engine.start(first, 32, None, 0)
@@ -327,15 +339,34 @@ def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, 
 
     ours = pair[1]
     prompt = mx.array(eval_ids()[:2116])[None]
-    long, stats = speculative_sample(ours, batched_head, prompt, 80, Sampling(), ours.make_cache(8192),
-                                     batched_head.make_cache(8192), seed=3, depth=depth)
-    short, _ = speculative_sample(ours, batched_head, prompt, 48, Sampling(), ours.make_cache(8192),
-                                  batched_head.make_cache(8192), seed=3, depth=depth)
+    long, stats = speculative_sample(
+        ours,
+        batched_head,
+        prompt,
+        80,
+        Sampling(),
+        ours.make_cache(8192),
+        batched_head.make_cache(8192),
+        seed=3,
+        depth=depth,
+    )
+    short, _ = speculative_sample(
+        ours,
+        batched_head,
+        prompt,
+        48,
+        Sampling(),
+        ours.make_cache(8192),
+        batched_head.make_cache(8192),
+        seed=3,
+        depth=depth,
+    )
     assert 0 < stats.accepted < stats.rounds * depth
     assert short == long[:48]
     cache, head_cache = ours.make_cache(8192), batched_head.make_cache(8192)
-    stream = speculative_sample_stream(ours, batched_head, prompt, Sampling(), cache, head_cache, seed=3,
-                                       stats=Stats(), depth=depth)
+    stream = speculative_sample_stream(
+        ours, batched_head, prompt, Sampling(), cache, head_cache, seed=3, stats=Stats(), depth=depth
+    )
     got = [next(stream) for _ in range(29)]
     stream.close()
     assert got == long[:29]

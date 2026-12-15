@@ -146,13 +146,20 @@ def claude(args, rest: list[str]) -> None:
             argv = server_argv(args.model_dir, not args.no_mtp, ["--port", str(args.port)])
             print(f"starting the server (output in {log})", flush=True)
             # Its own session, so a Ctrl-C meant for Claude Code doesn't stop it.
-            server = subprocess.Popen([sys.executable, "-m", "breakaway.server", *argv],
-                                      stdout=open(log, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+            server = subprocess.Popen(
+                [sys.executable, "-m", "breakaway.server", *argv],
+                stdout=open(log, "a"),
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
             (STATE / f"server-{args.port}.pid").write_text(str(server.pid))
             while probe(args.port) != "breakaway":
                 if server.poll() is not None:
-                    sys.exit(in_use(args.port) if "Address already in use" in log.read_text()
-                             else f"the server stopped, see {log}")
+                    sys.exit(
+                        in_use(args.port)
+                        if "Address already in use" in log.read_text()
+                        else f"the server stopped, see {log}"
+                    )
                 time.sleep(1)
         signal.signal(signal.SIGINT, lambda *_: None)
         code = subprocess.call(["claude", *rest], env=claude_env(args.port))
@@ -207,11 +214,15 @@ def main(argv=None) -> None:
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("setup", help="download and prepare the model (about 70 GB free disk while it runs)")
     s.add_argument("--keep-download", action="store_true", help="keep the downloaded files in the Hugging Face cache")
-    s = sub.add_parser("serve", add_help=False,
-                       help="run the server (--no-mtp: without speculative decoding; --help lists the server's options)")
+    s = sub.add_parser(
+        "serve",
+        add_help=False,
+        help="run the server (--no-mtp: without speculative decoding; --help lists the server's options)",
+    )
     s.add_argument("--no-mtp", action="store_true")
-    s = sub.add_parser("claude", help="start the server if it isn't running, then Claude Code; "
-                                      "options it doesn't know go to claude")
+    s = sub.add_parser(
+        "claude", help="start the server if it isn't running, then Claude Code; options it doesn't know go to claude"
+    )
     s.add_argument("--port", type=int, default=8080)
     s.add_argument("--no-mtp", action="store_true", help="run without speculative decoding")
     s = sub.add_parser("stop", help="stop a server that `breakaway claude` started")
@@ -220,8 +231,13 @@ def main(argv=None) -> None:
     args, rest = p.parse_known_args(argv)
     if rest and args.command not in ("serve", "claude"):
         p.error(f"unrecognized arguments: {' '.join(rest)}")
-    {"setup": lambda: setup(args), "serve": lambda: serve(args, rest), "claude": lambda: claude(args, rest),
-     "stop": lambda: stop(args), "doctor": lambda: doctor(args)}[args.command]()
+    {
+        "setup": lambda: setup(args),
+        "serve": lambda: serve(args, rest),
+        "claude": lambda: claude(args, rest),
+        "stop": lambda: stop(args),
+        "doctor": lambda: doctor(args),
+    }[args.command]()
 
 
 if __name__ == "__main__":

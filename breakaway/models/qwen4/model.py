@@ -113,7 +113,7 @@ class GatedDeltaNet(nn.Module):
             return deltanet_prep(src, past, self.conv1d.weight, self.key_dim, self.dk, eps, inv**2, inv)
 
         conv_in = mx.concatenate([past, mixed], axis=1)
-        window = mx.contiguous(conv_in[:, -(self.kernel - 1):])
+        window = mx.contiguous(conv_in[:, -(self.kernel - 1) :])
         conv_out = nn.silu(mx.conv1d(conv_in, self.conv1d.weight, groups=self.conv_dim))
 
         q, k, v = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
@@ -143,8 +143,12 @@ class GatedDeltaNet(nn.Module):
         if past is None:
             past = mx.zeros((B, self.kernel - 1, self.conv_dim), dtype=x.dtype)
         keep = keeping_steps()
-        if (self.use_kernels and self.gate_act is mx.sigmoid and not (keep and S == 1)
-                and step_fits(S, self.key_dim, self.n_k, self.n_v, self.dk, self.dv, self.kernel, x.dtype, state.state)):
+        if (
+            self.use_kernels
+            and self.gate_act is mx.sigmoid
+            and not (keep and S == 1)
+            and step_fits(S, self.key_dim, self.n_k, self.n_v, self.dk, self.dv, self.kernel, x.dtype, state.state)
+        ):
             # Everything between the two projections in one launch, bit for bit the ops below.
             if src is mixed:
                 zba = ((z, 0), (b, 0), (a, 0))
@@ -153,8 +157,24 @@ class GatedDeltaNet(nn.Module):
                 zba = ((src, self.conv_dim), (src, zv), (src, zv + self.n_v))
             inv = self.dk**-0.5
             out, state.state, state.conv, conv_in, *steps = deltanet_step(
-                src, past, self.conv1d.weight, self.key_dim, self.n_k, self.n_v, self.dk, 1e-6 * inv**2, inv**2, inv,
-                *zba, self.A_log, self.dt_bias, state.state, self.norm.weight, self.norm.eps, steps=keep)
+                src,
+                past,
+                self.conv1d.weight,
+                self.key_dim,
+                self.n_k,
+                self.n_v,
+                self.dk,
+                1e-6 * inv**2,
+                inv**2,
+                inv,
+                *zba,
+                self.A_log,
+                self.dt_bias,
+                state.state,
+                self.norm.weight,
+                self.norm.eps,
+                steps=keep,
+            )
             if keep:
                 record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
                 record_steps(state, "state", steps[0])
@@ -179,7 +199,11 @@ class GatedDeltaNet(nn.Module):
     def norm_gate(self, y: mx.array, z: mx.array, z_src: mx.array, z_offset: int) -> mx.array:
         """Each head of y normalized, then gated by z (z_src's columns from z_offset)."""
         B, S = y.shape[:2]
-        if self.use_kernels and self.gate_act is mx.sigmoid and prep_fits(self.conv_dim, self.key_dim, self.dv, self.kernel):
+        if (
+            self.use_kernels
+            and self.gate_act is mx.sigmoid
+            and prep_fits(self.conv_dim, self.key_dim, self.dv, self.kernel)
+        ):
             return norm_gate(y, self.norm.weight, self.norm.eps, z_src, z_offset)
         out = mx.fast.rms_norm(y, self.norm.weight, self.norm.eps)
         out = out * self.gate_act(z.reshape(B, S, self.n_v, self.dv).astype(mx.float32))
@@ -238,7 +262,7 @@ class Indexer(nn.Module):
         st.index_keys = _write(st.index_keys, raw_k, L, axis=1)
         keys = st.index_keys[:, : L + S]
         start = L - (r - 1)
-        rows = keys[:, max(start, 0):]
+        rows = keys[:, max(start, 0) :]
         if start < 0:
             rows = mx.pad(rows, [(0, 0), (-start, 0), (0, 0)])
         rows = mx.contiguous(rows)
@@ -319,7 +343,9 @@ class Indexer(nn.Module):
         pooled = window.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
         if self.use_kernels and B == 1:
             n = self.k_layernorm
-            block_key = norm_rope(pooled, n.weight, n.eps, pos - (r - 1), self.rope_dims, self.theta, 1, self.dim, self.dim)
+            block_key = norm_rope(
+                pooled, n.weight, n.eps, pos - (r - 1), self.rope_dims, self.theta, 1, self.dim, self.dim
+            )
             block_key = block_key.reshape(B, S, self.dim)
         else:
             block_key = self.rope(self.k_layernorm(pooled), offset=pos - (r - 1))
@@ -411,7 +437,9 @@ class Attention(nn.Module):
         if self.use_kernels and B == 1:
             off = offset if isinstance(offset, mx.array) else mx.array([offset], mx.int32)
             D = self.head_dim
-            q = norm_rope(qf, self.q_norm.weight, self.q_norm.eps, off, self.rope_dims, self.theta, self.n_heads, D, 2 * D)
+            q = norm_rope(
+                qf, self.q_norm.weight, self.q_norm.eps, off, self.rope_dims, self.theta, self.n_heads, D, 2 * D
+            )
             k = norm_rope(kf, self.k_norm.weight, self.k_norm.eps, off, self.rope_dims, self.theta, self.n_kv, D, D)
             v = vf.reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
             return q, k, v, gate
@@ -438,9 +466,7 @@ class Attention(nn.Module):
 
         selection = self.indexer(x, st, L, proj[3])
         if selection is None:
-            out = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=self.scale, mask="causal" if S > 1 else None
-            )
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal" if S > 1 else None)
         elif S == 1:
             out = self._attend_selected(q, k, v, *selection)
         else:
@@ -481,8 +507,12 @@ class Attention(nn.Module):
         else:
             tok, valid = selection
             out = mx.concatenate(
-                [self._attend_selected(q[:, :, i : i + 1], st.keys, st.values, tok[:, i : i + 1], valid[:, i : i + 1])
-                 for i in range(S)],
+                [
+                    self._attend_selected(
+                        q[:, :, i : i + 1], st.keys, st.values, tok[:, i : i + 1], valid[:, i : i + 1]
+                    )
+                    for i in range(S)
+                ],
                 axis=2,
             )
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
@@ -561,9 +591,15 @@ class Experts(nn.Module):
             # Up's expert e is row num_experts + e of the stacked buffer.
             k = ids.shape[-1]
             both = mx.gather_qmm(
-                x, *stacked, lhs_indices=row_ids(tuple(x.shape[:-2])),
-                rhs_indices=both if both is not None else mx.concatenate([ids, ids + self.gate_proj.weight.shape[0]], axis=-1),
-                transpose=True, group_size=self.gate_proj.group_size, bits=self.gate_proj.bits,
+                x,
+                *stacked,
+                lhs_indices=row_ids(tuple(x.shape[:-2])),
+                rhs_indices=both
+                if both is not None
+                else mx.concatenate([ids, ids + self.gate_proj.weight.shape[0]], axis=-1),
+                transpose=True,
+                group_size=self.gate_proj.group_size,
+                bits=self.gate_proj.bits,
             )
             hidden = nn.silu(both[..., :k, :, :]) * both[..., k:, :, :]
         else:
@@ -605,13 +641,19 @@ class MoE(nn.Module):
             logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
         fused = self._fused() if self.use_kernels else None
         rows = x.size // x.shape[-1]
-        if fused is not None and (rows == 1 or (one_row_at_a_time() and rows * self.top_k < Experts.SORT_FROM)) \
-                and moe_fused.fits(x, logits, self.top_k, *fused):
+        if (
+            fused is not None
+            and (rows == 1 or (one_row_at_a_time() and rows * self.top_k < Experts.SORT_FROM))
+            and moe_fused.fits(x, logits, self.top_k, *fused)
+        ):
             # Every product here is a one-row product, so two launches give the ops below bit for bit.
             return moe_fused.moe(x, logits, self.top_k, *fused)
         both = None
         if self.use_kernels and router.fits(logits, self.top_k):
-            stacked = "_gate_up" in self.switch_mlp.__dict__ and logits.size // logits.shape[-1] * self.top_k < Experts.SORT_FROM
+            stacked = (
+                "_gate_up" in self.switch_mlp.__dict__
+                and logits.size // logits.shape[-1] * self.top_k < Experts.SORT_FROM
+            )
             idx, weights, *rest = router.route(logits, self.top_k, stacked=stacked)
             both = rest[0] if rest else None
         else:
@@ -643,14 +685,17 @@ class MoE(nn.Module):
         m, s = self.switch_mlp, self.shared_expert
         q = lambda l: (l.group_size, l.bits)
         return (
-            (gu, *q(m.gate_proj)), (si, *q(s.gate_proj)),
+            (gu, *q(m.gate_proj)),
+            (si, *q(s.gate_proj)),
             ((m.down_proj.weight, m.down_proj.scales, m.down_proj.biases), *q(m.down_proj)),
             ((s.down_proj.weight, s.down_proj.scales, s.down_proj.biases), *q(s.down_proj)),
         )
 
     def stack_groups(self):
         s = self.shared_expert
-        return self.switch_mlp.stack_groups() + [(self, "_shared_in", [s.gate_proj, s.up_proj, self.shared_expert_gate])]
+        return self.switch_mlp.stack_groups() + [
+            (self, "_shared_in", [s.gate_proj, s.up_proj, self.shared_expert_gate])
+        ]
 
 
 # Host-gathered n-gram rows for the current call: (weight, scales, biases), uint8, each
@@ -682,13 +727,13 @@ class NGramEmbedding(nn.Module):
         B, S = ids.shape
         past = st.history if st.history is not None else mx.full((B, self.n - 1), self.eos, ids.dtype)
         history = mx.concatenate([past, ids], axis=1)
-        st.history = mx.contiguous(history[:, -(self.n - 1):])
+        st.history = mx.contiguous(history[:, -(self.n - 1) :])
         if keeping_steps():
             record_steps(st, "history", window_steps(history, self.n - 1))
         h = history.astype(mx.int64)
 
         # tokens[s][t] = token s places back, or EOS if an EOS lies strictly between.
-        tokens = [h[:, self.n - 1:]]
+        tokens = [h[:, self.n - 1 :]]
         blocked = mx.zeros((B, S), dtype=mx.bool_)
         for s in range(1, self.n):
             back = h[:, self.n - 1 - s : self.n - 1 - s + S]
@@ -710,9 +755,18 @@ class NGramEmbedding(nn.Module):
             w, sc, b = host
             t0 = self.ngram_embedding[0]
             return mx.concatenate(
-                [mx.dequantize(w[i].view(mx.uint32), sc[i].view(mx.bfloat16), b[i].view(mx.bfloat16),
-                               group_size=t0.group_size, bits=t0.bits) for i in range(len(self.ngram_embedding))],
-                axis=-1)
+                [
+                    mx.dequantize(
+                        w[i].view(mx.uint32),
+                        sc[i].view(mx.bfloat16),
+                        b[i].view(mx.bfloat16),
+                        group_size=t0.group_size,
+                        bits=t0.bits,
+                    )
+                    for i in range(len(self.ngram_embedding))
+                ],
+                axis=-1,
+            )
         return mx.concatenate([t(rows[..., i]) for i, t in enumerate(self.ngram_embedding)], axis=-1)
 
     def host_rows(self, ids: np.ndarray, past: np.ndarray) -> np.ndarray:
@@ -720,10 +774,10 @@ class NGramEmbedding(nn.Module):
         B, S = ids.shape
         n, eos = self.n, self.eos
         h = np.concatenate([past, ids], axis=1).astype(np.int64)
-        tokens = [h[:, n - 1:]]
+        tokens = [h[:, n - 1 :]]
         blocked = np.zeros((B, S), dtype=bool)
         for s in range(1, n):
-            back = h[:, n - 1 - s: n - 1 - s + S]
+            back = h[:, n - 1 - s : n - 1 - s + S]
             tokens.append(np.where(blocked, eos, back))
             blocked = blocked | (back == eos)
         mults, sizes = self._np_mults, self._np_rows
@@ -732,7 +786,7 @@ class NGramEmbedding(nn.Module):
             out = []
             for s in range(1, n):
                 mixed = np.bitwise_xor(mixed, tokens[s] * mults[s])
-                out.append(mixed[..., None] % sizes[(s - 1) * self.heads: s * self.heads])
+                out.append(mixed[..., None] % sizes[(s - 1) * self.heads : s * self.heads])
         return np.concatenate(out, axis=-1)
 
 
@@ -768,7 +822,7 @@ class PLE(nn.Module):
         x = self.norm_conv(gated)
         past = st.conv if st.conv is not None else mx.zeros((x.shape[0], self.conv_state_len, x.shape[-1]), x.dtype)
         full = mx.concatenate([past, x], axis=1)
-        st.conv = mx.contiguous(full[:, -self.conv_state_len:])
+        st.conv = mx.contiguous(full[:, -self.conv_state_len :])
         if keeping_steps():
             record_steps(st, "conv", window_steps(full, self.conv_state_len))
         conv = nn.silu(mx.conv1d(full, self.conv1d.weight, dilation=self.dilation, groups=x.shape[-1]))
@@ -800,12 +854,15 @@ class GatedResidual(nn.Module):
             down = ((dn.weight, dn.scales, dn.biases), dn.group_size, dn.bits)
             upq = ((up.weight, up.scales, up.biases), up.group_size, up.bits)
             if hc_read.fits(h, self.d, down, upq, self.lowrank):
-                h, _, mixed, inject = hc_read.read(h, self.hc_norm.weight, self.hc_norm.eps, self.d, down, upq,
-                                                   self.lowrank, *(residual or ()))
+                h, _, mixed, inject = hc_read.read(
+                    h, self.hc_norm.weight, self.hc_norm.eps, self.d, down, upq, self.lowrank, *(residual or ())
+                )
                 return h, mixed, inject if self.inject else None
         fused = self.use_kernels and streams.fits(h, self.d)
         if fused:
-            h, normed = streams.add_and_norm_streams(h, self.hc_norm.weight, self.hc_norm.eps, self.d, *(residual or ()))
+            h, normed = streams.add_and_norm_streams(
+                h, self.hc_norm.weight, self.hc_norm.eps, self.d, *(residual or ())
+            )
         else:
             if residual is not None:
                 h = _add_to_streams(h, *residual)
@@ -866,9 +923,7 @@ class Body(nn.Module):
     def __init__(self, c: Qwen4Config, ple_table_rows: dict[int, list[int]], options: Qwen4Options):
         super().__init__()
         self.embed_tokens = QEmbedding(c.vocab_size, c.hidden_size, c.group_size, c.bits)
-        self.layers = [
-            DecoderLayer(c, i, ple_table_rows.get(i), options) for i in range(c.num_hidden_layers)
-        ]
+        self.layers = [DecoderLayer(c, i, ple_table_rows.get(i), options) for i in range(c.num_hidden_layers)]
         self.hyper_connection_mixer = GatedResidual(c, inject=False, use_kernels=options.use_kernels)
         self.hc = c.hc_count
 
@@ -921,6 +976,7 @@ class Qwen4(Runtime, nn.Module):
     def detach_host_tables(self, path) -> int:
         """Serve the n-gram tables from numpy maps of the file at `path`; returns the bytes MLX frees."""
         from breakaway.tables import mapped_shape, safetensors_index
+
         index = safetensors_index(path)
         freed = 0
         self._host_layers = []
@@ -932,11 +988,17 @@ class Qwen4(Runtime, nn.Module):
             for f in ("weight", "scales", "biases"):
                 tabs = []
                 for i, q in enumerate(e.ngram_embedding):
-                    name = next(k for k in index if k.endswith(f".ple.ple_embedding.ngram_embedding.{i}.{f}")
-                                and f".layers.{li}." in k)
+                    name = next(
+                        k
+                        for k in index
+                        if k.endswith(f".ple.ple_embedding.ngram_embedding.{i}.{f}") and f".layers.{li}." in k
+                    )
                     entry = index[name]
-                    tabs.append(np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"],
-                                          shape=mapped_shape(entry)))
+                    tabs.append(
+                        np.memmap(
+                            entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=mapped_shape(entry)
+                        )
+                    )
                     freed += q[f].nbytes
                     q.pop(f)
                 maps[f] = tabs
@@ -949,13 +1011,21 @@ class Qwen4(Runtime, nn.Module):
         gc.collect()
         return freed
 
-    def forward(self, tokens, cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
-                last_logits: bool = False):
+    def forward(
+        self,
+        tokens,
+        cache,
+        keep_steps: bool = False,
+        with_hidden: bool = False,
+        inputs: tuple = (),
+        last_logits: bool = False,
+    ):
         if getattr(self, "_host_layers", None) and not inputs:
             jobs = _DEFER.get()
             inputs = self._host_inputs(tokens, cache) if jobs is None else self._placeholder_inputs(tokens, cache, jobs)
-        return super().forward(tokens, cache, keep_steps=keep_steps, with_hidden=with_hidden, inputs=inputs,
-                               last_logits=last_logits)
+        return super().forward(
+            tokens, cache, keep_steps=keep_steps, with_hidden=with_hidden, inputs=inputs, last_logits=last_logits
+        )
 
     def _host_inputs(self, tokens, cache):
         (li,) = self._host_layers
@@ -988,8 +1058,10 @@ class Qwen4(Runtime, nn.Module):
         (li,) = self._host_layers
         e = self.model.layers[li].ple.ple_embedding
         B, S = tokens.shape
-        bufs = [np.empty((len(e.ngram_embedding), B, S, e._maps[f][0].shape[1]), dtype=np.uint8)
-                for f in ("weight", "scales", "biases")]
+        bufs = [
+            np.empty((len(e.ngram_embedding), B, S, e._maps[f][0].shape[1]), dtype=np.uint8)
+            for f in ("weight", "scales", "biases")
+        ]
         jobs.append((tokens, cache.states[li].ple.history, e, bufs))
         return tuple(mx.from_dlpack(b) for b in bufs)
 

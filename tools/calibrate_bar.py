@@ -210,8 +210,11 @@ def main():
                 got = quality(base, teacher_forced_logprobs(our_step(ours), ids, prefill), ids)
             got["kind"] = kind
             out[name] = got
-            print(f"{kind:7s} {name:18s} top1 {got['top1_agreement']:.4f}  dppl {got['perplexity_abs_diff']:.4f}  "
-                  f"kl_mean {got['kl_mean']:.5f}  kl_p99 {got['kl_p99']:.4f}  ({time.time() - t:.0f}s)", flush=True)
+            print(
+                f"{kind:7s} {name:18s} top1 {got['top1_agreement']:.4f}  dppl {got['perplexity_abs_diff']:.4f}  "
+                f"kl_mean {got['kl_mean']:.5f}  kl_p99 {got['kl_p99']:.4f}  ({time.time() - t:.0f}s)",
+                flush=True,
+            )
     floor["calibration"] = out
     path.write_text(json.dumps(floor, indent=2) + "\n")
 

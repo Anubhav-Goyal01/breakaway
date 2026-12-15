@@ -64,8 +64,7 @@ def main():
         outs = []
         for (w, s, b), ids in zip(layers, idx):
             xi = mx.broadcast_to(x[None], (args.active, 1, args.hidden))
-            outs.append(mx.gather_qmm(xi, w, s, b, rhs_indices=ids, transpose=True,
-                                      group_size=gs, bits=bits))
+            outs.append(mx.gather_qmm(xi, w, s, b, rhs_indices=ids, transpose=True, group_size=gs, bits=bits))
         return outs
 
     def one(idx):
@@ -76,8 +75,11 @@ def main():
         return outs
 
     results = {}
-    for name, fn, per_layer in (("one expert", one, 1), ("separate x8", separate, args.active),
-                                ("grouped x8", grouped, args.active)):
+    for name, fn, per_layer in (
+        ("one expert", one, 1),
+        ("separate x8", separate, args.active),
+        ("grouped x8", grouped, args.active),
+    ):
         idx = pick()
         mx.eval(idx)
         mx.eval(fn(idx))
@@ -95,11 +97,14 @@ def main():
         results[name] = (t, jobs, nbytes)
 
     eb = expert_bytes(args.width, args.hidden, gs, bits)
-    print(f"expert matrix: {args.width}x{args.hidden} {bits}-bit, {eb / 1e3:.0f} KB, "
-          f"{args.layers} layers, median of {args.runs}")
+    print(
+        f"expert matrix: {args.width}x{args.hidden} {bits}-bit, {eb / 1e3:.0f} KB, "
+        f"{args.layers} layers, median of {args.runs}"
+    )
     for name, (t, jobs, nbytes) in results.items():
-        print(f"{name:>12}: {t * 1e3:6.2f} ms, {jobs:4d} jobs, "
-              f"{t / jobs * 1e6:6.2f} us/job, {nbytes / t / 1e9:5.0f} GB/s")
+        print(
+            f"{name:>12}: {t * 1e3:6.2f} ms, {jobs:4d} jobs, {t / jobs * 1e6:6.2f} us/job, {nbytes / t / 1e9:5.0f} GB/s"
+        )
 
 
 if __name__ == "__main__":

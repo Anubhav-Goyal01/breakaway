@@ -97,9 +97,7 @@ class Stats:
     round_log: list | None = None  # when a list: (time.perf_counter(), accepted) per round
 
 
-def greedy_stream(
-    model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None
-):
+def greedy_stream(model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None):
     """Plain greedy decoding, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
     y = mx.argmax(prefill(model, prompt, cache, chunk)[:, -1], axis=-1)[:, None]
@@ -121,7 +119,12 @@ def greedy(model, prompt: mx.array, n: int, cache=None, chunk: int = PREFILL_CHU
 
 
 def sample_stream(
-    model, prompt: mx.array, sampling: Sampling = Sampling(), cache=None, chunk: int = PREFILL_CHUNK, seed=0,
+    model,
+    prompt: mx.array,
+    sampling: Sampling = Sampling(),
+    cache=None,
+    chunk: int = PREFILL_CHUNK,
+    seed=0,
     n: int | None = None,
 ):
     """Plain sampling, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
@@ -388,8 +391,16 @@ def _accepted(ok: list, depth: int) -> int:
 
 
 def speculative_greedy_stream(
-    model, head, prompt: mx.array, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK,
-    stats: "Stats | None" = None, n: int | None = None, pending=None, depth: int = 1,
+    model,
+    head,
+    prompt: mx.array,
+    cache=None,
+    head_cache=None,
+    chunk: int = PREFILL_CHUNK,
+    stats: "Stats | None" = None,
+    n: int | None = None,
+    pending=None,
+    depth: int = 1,
 ):
     """Greedy speculative decoding: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
@@ -417,8 +428,9 @@ def speculative_greedy_stream(
 
     def deep_round(t, pending_h, pending_ids, keys, depth):
         """Guess depth chained tokens, then check [t, guesses] in one call: built, not evaluated."""
-        d = _chained_guesses(head, head_cache, pending_ids, pending_h, depth,
-                             lambda scores, i: mx.argmax(scores, axis=-1)[:, None])
+        d = _chained_guesses(
+            head, head_cache, pending_ids, pending_h, depth, lambda scores, i: mx.argmax(scores, axis=-1)[:, None]
+        )
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         picks = mx.argmax(logits, axis=-1)  # (1, depth + 1)
         packet = mx.concatenate([d, picks], axis=1)
@@ -434,8 +446,9 @@ def speculative_greedy_stream(
     yield from _speculate_deep(model, head, cache, head_cache, deep_round, lambda D: None, t, pending, stats, n, depth)
 
 
-def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK,
-                       depth: int = 1):
+def speculative_greedy(
+    model, head, prompt: mx.array, n: int, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK, depth: int = 1
+):
     """n tokens after `prompt` (1, P) by greedy speculative decoding; returns (tokens, Stats)."""
     stats = Stats()
     stats.tokens = list(speculative_greedy_stream(model, head, prompt, cache, head_cache, chunk, stats, n, depth=depth))
@@ -443,8 +456,17 @@ def speculative_greedy(model, head, prompt: mx.array, n: int, cache=None, head_c
 
 
 def speculative_sample_stream(
-    model, head, prompt: mx.array, sampling: Sampling = Sampling(), cache=None, head_cache=None,
-    chunk: int = PREFILL_CHUNK, seed=0, stats: "Stats | None" = None, n: int | None = None, pending=None,
+    model,
+    head,
+    prompt: mx.array,
+    sampling: Sampling = Sampling(),
+    cache=None,
+    head_cache=None,
+    chunk: int = PREFILL_CHUNK,
+    seed=0,
+    stats: "Stats | None" = None,
+    n: int | None = None,
+    pending=None,
     depth: int = 1,
 ):
     """Speculative sampling: tokens after `prompt` (1, P), each distributed exactly as plain sampling's."""
@@ -526,11 +548,20 @@ def speculative_sample_stream(
 
 
 def speculative_sample(
-    model, head, prompt: mx.array, n: int, sampling: Sampling = Sampling(), cache=None, head_cache=None,
-    chunk: int = PREFILL_CHUNK, seed=0, depth: int = 1,
+    model,
+    head,
+    prompt: mx.array,
+    n: int,
+    sampling: Sampling = Sampling(),
+    cache=None,
+    head_cache=None,
+    chunk: int = PREFILL_CHUNK,
+    seed=0,
+    depth: int = 1,
 ):
     """n tokens after `prompt` (1, P) by speculative sampling. Returns (tokens, Stats)."""
     stats = Stats()
-    stats.tokens = list(speculative_sample_stream(model, head, prompt, sampling, cache, head_cache, chunk, seed, stats, n,
-                                                  depth=depth))
+    stats.tokens = list(
+        speculative_sample_stream(model, head, prompt, sampling, cache, head_cache, chunk, seed, stats, n, depth=depth)
+    )
     return stats.tokens, stats

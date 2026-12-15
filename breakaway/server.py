@@ -59,8 +59,10 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
     mx = getattr(engine, "mx", None)
     if mx is not None:
         # Loading sets a high-water mark serving never reaches: --log's peak starts here.
-        print(f"breakaway: loaded, peak {mx.get_peak_memory() / 1e9:.2f} GB, in use {mx.get_active_memory() / 1e9:.2f} GB",
-              flush=True)
+        print(
+            f"breakaway: loaded, peak {mx.get_peak_memory() / 1e9:.2f} GB, in use {mx.get_active_memory() / 1e9:.2f} GB",
+            flush=True,
+        )
         mx.reset_peak_memory()
     ready["event"].set()
     while True:
@@ -80,8 +82,9 @@ def _run_job(engine, job, eos: set) -> None:
         try:
             # Hold room for the thinking budget and some answer, not the client's max_tokens.
             reserve = job.think_budget + 2048 if job.think_budget else None
-            stream, hit = engine.start(job.ids, job.n, job.sampling, job.seed, pin=job.pin, reserve=reserve,
-                                       cancel=job.cancel)
+            stream, hit = engine.start(
+                job.ids, job.n, job.sampling, job.seed, pin=job.pin, reserve=reserve, cancel=job.cancel
+            )
             job.events.put(("start", hit))
             thinking = job.think_budget is not None
             while stream is not None:
@@ -112,11 +115,17 @@ def _run_job(engine, job, eos: set) -> None:
                 if left < 1 or job.cancel.is_set():
                     break
                 t0 = time.perf_counter()
-                stream = engine.resume(len(job.ids) + len(out), [out[-len(job.think_close) - 1], *job.think_close], left,
-                                   job.sampling, job.seed + 1)
+                stream = engine.resume(
+                    len(job.ids) + len(out),
+                    [out[-len(job.think_close) - 1], *job.think_close],
+                    left,
+                    job.sampling,
+                    job.seed + 1,
+                )
                 if stream is None:  # the live cache can't be trusted: reread from the last snapshot
-                    stream, hit2 = engine.start(job.ids + out, left, job.sampling, job.seed + 1, reserve=2048,
-                                                cancel=job.cancel)
+                    stream, hit2 = engine.start(
+                        job.ids + out, left, job.sampling, job.seed + 1, reserve=2048, cancel=job.cancel
+                    )
                     think["think_resume_hit"] = hit2
                 think["think_resume_s"] = round(time.perf_counter() - t0, 3)
         except Exception as e:  # noqa: BLE001 - reported to the request
@@ -139,11 +148,17 @@ def _job_info(engine, think: dict, logs: list) -> dict:
     info = dict(engine.last)
     info.update(think)
     mx = engine.mx  # MLX's memory after the request, GB: in use, peak since loading finished, freed buffers kept
-    info.update(active_gb=round(mx.get_active_memory() / 1e9, 2), peak_gb=round(mx.get_peak_memory() / 1e9, 2),
-                cache_gb=round(mx.get_cache_memory() / 1e9, 2))
+    info.update(
+        active_gb=round(mx.get_active_memory() / 1e9, 2),
+        peak_gb=round(mx.get_peak_memory() / 1e9, 2),
+        cache_gb=round(mx.get_cache_memory() / 1e9, 2),
+    )
     if engine.head is not None:
-        info.update(rounds=sum(x["rounds"] for x in logs), accepted=sum(x["accepted"] for x in logs),
-                    **_round_times(sum((x["round_log"] for x in logs), [])))
+        info.update(
+            rounds=sum(x["rounds"] for x in logs),
+            accepted=sum(x["accepted"] for x in logs),
+            **_round_times(sum((x["round_log"] for x in logs), [])),
+        )
     return info
 
 
@@ -195,7 +210,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _error(self, status: int, kind: str, message: str) -> None:
-        self._json(status, {"type": "error", "error": {"type": kind, "message": message}, "request_id": self.request_id})
+        self._json(
+            status, {"type": "error", "error": {"type": kind, "message": message}, "request_id": self.request_id}
+        )
 
     def _record(self, **fields) -> None:
         """One line of numbers per request to --log (never bodies or headers)."""
@@ -280,7 +297,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(500, "api_error", f"{type(e).__name__}: {e}")
             elif getattr(self, "sse", False):  # mid-stream: end it with the API's error event, not a bare close
                 try:
-                    self.wfile.write(_sse("error", {"type": "error", "error": {"type": "api_error", "message": f"{type(e).__name__}: {e}"}}))
+                    self.wfile.write(
+                        _sse(
+                            "error",
+                            {"type": "error", "error": {"type": "api_error", "message": f"{type(e).__name__}: {e}"}},
+                        )
+                    )
                     self.wfile.flush()
                 except OSError:
                     pass
@@ -323,8 +345,14 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError("expected temperature >= 0, top_k >= 0 and 0 < top_p <= 1")
         budget = options.pop("budget_tokens", None)
         ids = self._encode(chat, options)
-        self.stats.update(model=body.get("model"), prompt=len(ids), max_tokens=max_tokens, stream=bool(body.get("stream")),
-                          tools=len(options.get("tools") or []), thinking=options.get("enable_thinking"))
+        self.stats.update(
+            model=body.get("model"),
+            prompt=len(ids),
+            max_tokens=max_tokens,
+            stream=bool(body.get("stream")),
+            tools=len(options.get("tools") or []),
+            thinking=options.get("enable_thinking"),
+        )
         room = self.server.config.max_len - len(ids) - 2  # a speculative round may feed two tokens past the last
         if room < 1:
             # The Anthropic API's wording: Claude Code recognizes it and compacts.
@@ -338,13 +366,22 @@ class Handler(BaseHTTPRequestHandler):
         starts = [i for i, t in enumerate(ids[:65536]) if t == chat_format.special.get("<|im_start|>")][:2]
         job.pin = starts[1] if len(starts) == 2 else None
         if thinking and budget:
-            job.think_budget, job.think_end, job.think_close = budget, chat_format.special["</think>"], chat_format.think_close
+            job.think_budget, job.think_end, job.think_close = (
+                budget,
+                chat_format.special["</think>"],
+                chat_format.think_close,
+            )
         self.stats["think_budget"] = job.think_budget
         self.server.jobs.put(job)
         asm = Assembler(chat_format, thinking, stops, options.get("tools"))
         message = {
-            "id": "msg_" + secrets.token_hex(12), "type": "message", "role": "assistant", "content": [],
-            "model": body.get("model", self.server.config.model_name), "stop_reason": None, "stop_sequence": None,
+            "id": "msg_" + secrets.token_hex(12),
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": body.get("model", self.server.config.model_name),
+            "stop_reason": None,
+            "stop_sequence": None,
             "usage": {"input_tokens": len(ids), "cache_read_input_tokens": 0, "output_tokens": 0},
         }
         stream = bool(body.get("stream"))
@@ -385,7 +422,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif kind == "info":
                     w = value.pop("diverge_window", None)
                     if w:
-                        value["diverge_window"] = {"at": w["at"], "new": chat_format.decode(w["new"]), "held": chat_format.decode(w["held"])}
+                        value["diverge_window"] = {
+                            "at": w["at"],
+                            "new": chat_format.decode(w["new"]),
+                            "held": chat_format.decode(w["held"]),
+                        }
                     self.stats.update(value)
                 else:  # end
                     break
@@ -394,13 +435,24 @@ class Handler(BaseHTTPRequestHandler):
                 send(*ev)
             message.update(content=asm.content, stop_reason=stop_reason, stop_sequence=asm.stop_sequence)
             message["usage"]["output_tokens"] = out
-            self.stats.update(out=out, stop=stop_reason, tool_uses=asm.tool_uses, bad_calls=asm.bad_calls,
-                              missing_required=asm.missing_required)
+            self.stats.update(
+                out=out,
+                stop=stop_reason,
+                tool_uses=asm.tool_uses,
+                bad_calls=asm.bad_calls,
+                missing_required=asm.missing_required,
+            )
             if out > 1 and first is not None:
                 self.stats["tok_s"] = round((out - 1) / max(time.perf_counter() - first, 1e-9), 1)
             if stream:
-                send("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": asm.stop_sequence},
-                                       "usage": {"output_tokens": out}})
+                send(
+                    "message_delta",
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": asm.stop_sequence},
+                        "usage": {"output_tokens": out},
+                    },
+                )
                 send("message_stop", {"type": "message_stop"})
                 release()
             else:
@@ -496,8 +548,9 @@ def serve(args, make_engine=None) -> Server:
     ready["event"].wait()
     if "error" in ready:
         raise ready["error"]
-    config = ServerConfig(Path(args.model_dir).name, args.max_len, args.verbose, args.think_budget,
-                          args.default_effort, args.api_key)
+    config = ServerConfig(
+        Path(args.model_dir).name, args.max_len, args.verbose, args.think_budget, args.default_effort, args.api_key
+    )
     return Server((args.host, args.port), config, chat, jobs, thread, open(args.log, "a") if args.log else None)
 
 
@@ -514,41 +567,80 @@ def main(argv=None):
     p.add_argument("--version", action="version", version=f"breakaway {__version__}")
     p.add_argument("model_dir")
     p.add_argument("--mtp", help="the model's draft head (Qwen4: mtp.* tensors), for speculative decoding")
-    p.add_argument("--draft-lm-head-bits", type=int, default=4,
-                   help="the draft head scores its guesses with the main lm_head requantized to these bits when the "
-                        "main one has more (0: the main lm_head itself); emitted tokens always use the main lm_head")
+    p.add_argument(
+        "--draft-lm-head-bits",
+        type=int,
+        default=4,
+        help="the draft head scores its guesses with the main lm_head requantized to these bits when the "
+        "main one has more (0: the main lm_head itself); emitted tokens always use the main lm_head",
+    )
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--api-key", default=os.environ.get("BREAKAWAY_API_KEY"),
-                   help="require this key in x-api-key or Authorization: Bearer (default: $BREAKAWAY_API_KEY); "
-                        "needed to listen on an address other than localhost")
+    p.add_argument(
+        "--api-key",
+        default=os.environ.get("BREAKAWAY_API_KEY"),
+        help="require this key in x-api-key or Authorization: Bearer (default: $BREAKAWAY_API_KEY); "
+        "needed to listen on an address other than localhost",
+    )
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--max-len", type=int, default=65536, help="context length, in tokens (the quality bar checks to 64K)")
+    p.add_argument(
+        "--max-len", type=int, default=65536, help="context length, in tokens (the quality bar checks to 64K)"
+    )
     # 8 snapshots per slot keep two slots under MLX's memory limit on a 48 GB Mac.
-    p.add_argument("--snapshots", type=int, default=8,
-                   help="prompt snapshots kept per cache slot, "
-                        "beside one pinned at the end of the system prompt and tools")
+    p.add_argument(
+        "--snapshots",
+        type=int,
+        default=8,
+        help="prompt snapshots kept per cache slot, beside one pinned at the end of the system prompt and tools",
+    )
     p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
-    p.add_argument("--depth", choices=["1", "2"], default="1",
-                   help="guesses the head chains a round: 2 is faster on short contexts")
-    p.add_argument("--log-divergence", action="store_true",
-                   help="with --log: also record the prompt's tokens around where it leaves the longest cached prompt "
-                        "(prompt content: for debugging the prefix cache)")
-    p.add_argument("--default-effort", choices=list(EFFORTS), default=None,
-                   help="reasoning effort for requests that name none (the chat template's own default is high)")
-    p.add_argument("--think-budget", type=int, default=6144,
-                   help="thinking tokens after which the server closes the thinking itself and the model answers "
-                        "(a request's thinking.budget_tokens overrides it; 0: no budget)")
-    p.add_argument("--route-after", type=int, default=8192,
-                   help="send a request to the least recently used slot when the best one would lose more cached tokens than this")
+    p.add_argument(
+        "--depth",
+        choices=["1", "2"],
+        default="1",
+        help="guesses the head chains a round: 2 is faster on short contexts",
+    )
+    p.add_argument(
+        "--log-divergence",
+        action="store_true",
+        help="with --log: also record the prompt's tokens around where it leaves the longest cached prompt "
+        "(prompt content: for debugging the prefix cache)",
+    )
+    p.add_argument(
+        "--default-effort",
+        choices=list(EFFORTS),
+        default=None,
+        help="reasoning effort for requests that name none (the chat template's own default is high)",
+    )
+    p.add_argument(
+        "--think-budget",
+        type=int,
+        default=6144,
+        help="thinking tokens after which the server closes the thinking itself and the model answers "
+        "(a request's thinking.budget_tokens overrides it; 0: no budget)",
+    )
+    p.add_argument(
+        "--route-after",
+        type=int,
+        default=8192,
+        help="send a request to the least recently used slot when the best one would lose more cached tokens than this",
+    )
     p.add_argument("--slots", type=int, default=2, help="cache slots (each holds one conversation's prefix cache)")
-    p.add_argument("--slot-lens", type=lambda v: [int(x) for x in v.split(",")], default=None,
-                   help="slots of these lengths instead (e.g. 98304,24576: a long one for the conversation, a short one "
-                        "for side requests and subagents); --max-len becomes the longest")
+    p.add_argument(
+        "--slot-lens",
+        type=lambda v: [int(x) for x in v.split(",")],
+        default=None,
+        help="slots of these lengths instead (e.g. 98304,24576: a long one for the conversation, a short one "
+        "for side requests and subagents); --max-len becomes the longest",
+    )
     # 112K rows keep two full slots under MLX's memory limit on a 48 GB Mac.
-    p.add_argument("--held-cap", type=int, default=114688,
-                   help="cache rows allocated across all slots; past it the least recently used slot is cut back "
-                        "to a snapshot that fits (0: no cap)")
+    p.add_argument(
+        "--held-cap",
+        type=int,
+        default=114688,
+        help="cache rows allocated across all slots; past it the least recently used slot is cut back "
+        "to a snapshot that fits (0: no cap)",
+    )
     p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)
     if args.host not in LOOPBACK and not args.api_key:
@@ -557,7 +649,10 @@ def main(argv=None):
         args.max_len = max(args.slot_lens)  # requests are checked against the longest slot
     t0 = time.perf_counter()
     server = serve(args)
-    print(f"breakaway: serving {args.model_dir} on http://{args.host}:{args.port} (ready in {time.perf_counter() - t0:.1f}s)", flush=True)
+    print(
+        f"breakaway: serving {args.model_dir} on http://{args.host}:{args.port} (ready in {time.perf_counter() - t0:.1f}s)",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

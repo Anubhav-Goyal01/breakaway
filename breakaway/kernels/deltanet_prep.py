@@ -105,12 +105,25 @@ _prep = mx.fast.metal_kernel(
 
 def fits(conv_dim: int, key_dim: int, head_dim: int, kernel: int) -> bool:
     """Whether heads are whole simdgroups at N_READS per thread and q, k, v are whole heads."""
-    return (head_dim % (N_READS * 32) == 0 and head_dim <= 4096 and key_dim % head_dim == 0
-            and conv_dim % head_dim == 0 and kernel >= 2)
+    return (
+        head_dim % (N_READS * 32) == 0
+        and head_dim <= 4096
+        and key_dim % head_dim == 0
+        and conv_dim % head_dim == 0
+        and kernel >= 2
+    )
 
 
-def deltanet_prep(src: mx.array, past: mx.array, weight: mx.array, key_dim: int, head_dim: int,
-                  eps: float, q_scale: float, k_scale: float):
+def deltanet_prep(
+    src: mx.array,
+    past: mx.array,
+    weight: mx.array,
+    key_dim: int,
+    head_dim: int,
+    eps: float,
+    q_scale: float,
+    k_scale: float,
+):
     """Conv, SiLU, split and q/k norms of src (B, S, >= conv_dim), inputs in its first conv_dim
     columns; past (B, kernel - 1, conv_dim); weight (conv_dim, kernel, 1). Returns (conv_in
     (B, kernel - 1 + S, conv_dim), the next window (B, kernel - 1, conv_dim), q and k
@@ -122,14 +135,32 @@ def deltanet_prep(src: mx.array, past: mx.array, weight: mx.array, key_dim: int,
     threads = head_dim // N_READS
     value_dim = conv_dim - 2 * key_dim
     conv_in, state, q, k, v = _prep(
-        inputs=[src, past, weight, mx.array([eps], dtype=mx.float32), mx.array([q_scale], dtype=T),
-                mx.array([k_scale], dtype=T)],
-        template=[("T", T), ("C", conv_dim), ("K", K), ("D", head_dim), ("KEY_DIM", key_dim),
-                  ("SRC_STRIDE", stride), ("N_READS", N_READS)],
+        inputs=[
+            src,
+            past,
+            weight,
+            mx.array([eps], dtype=mx.float32),
+            mx.array([q_scale], dtype=T),
+            mx.array([k_scale], dtype=T),
+        ],
+        template=[
+            ("T", T),
+            ("C", conv_dim),
+            ("K", K),
+            ("D", head_dim),
+            ("KEY_DIM", key_dim),
+            ("SRC_STRIDE", stride),
+            ("N_READS", N_READS),
+        ],
         grid=(rows * (conv_dim // head_dim) * threads, 1, 1),
         threadgroup=(threads, 1, 1),
-        output_shapes=[(B, K - 1 + S, conv_dim), (B, K - 1, conv_dim), (B, S, key_dim // head_dim, head_dim),
-                       (B, S, key_dim // head_dim, head_dim), (B, S, value_dim // head_dim, head_dim)],
+        output_shapes=[
+            (B, K - 1 + S, conv_dim),
+            (B, K - 1, conv_dim),
+            (B, S, key_dim // head_dim, head_dim),
+            (B, S, key_dim // head_dim, head_dim),
+            (B, S, value_dim // head_dim, head_dim),
+        ],
         output_dtypes=[T] * 5,
     )
     return conv_in, state, q, k, v
@@ -198,8 +229,14 @@ def norm_gate(y: mx.array, weight: mx.array, eps: float, z_src: mx.array, z_offs
     B, S, n_v, d = y.shape
     (out,) = _gate(
         inputs=[y, weight, z_src, mx.array([eps], dtype=mx.float32)],
-        template=[("T", y.dtype), ("D", d), ("VALUE_DIM", n_v * d), ("Z_STRIDE", z_src.shape[-1]),
-                  ("Z_OFFSET", z_offset), ("N_READS", N_READS)],
+        template=[
+            ("T", y.dtype),
+            ("D", d),
+            ("VALUE_DIM", n_v * d),
+            ("Z_STRIDE", z_src.shape[-1]),
+            ("Z_OFFSET", z_offset),
+            ("N_READS", N_READS),
+        ],
         grid=(B * S * n_v * (d // N_READS), 1, 1),
         threadgroup=(d // N_READS, 1, 1),
         output_shapes=[(B, S, n_v * d)],

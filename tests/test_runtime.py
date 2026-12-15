@@ -246,6 +246,7 @@ class RingToy(Runtime, nn.Module):
 def _guess_then_replay(model):
     """Logits for positions 6..9: once directly, once after guessing 3 wrong tokens
     at 6..8 and restoring to 6."""
+
     def run(guess):
         cache = model.make_cache(32)
         model.forward(TOKENS[:, :6], cache)

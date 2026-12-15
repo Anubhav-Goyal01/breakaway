@@ -138,11 +138,15 @@ def _select_first(self, scores, cols, n_complete, last_visible, last_row):
 STANDINS = {
     "indexer (whole)": lambda: patch(Q.Indexer, "decode", _fixed_selection),
     "indexer scoring+select": lambda: _both(
-        patch(Q.Indexer, "_block_scores", lambda self, q, bk: mx.zeros((q.shape[0], q.shape[2], bk.shape[1]), mx.float32)),
-        patch(Q.Indexer, "_select", _select_first)),
+        patch(
+            Q.Indexer, "_block_scores", lambda self, q, bk: mx.zeros((q.shape[0], q.shape[2], bk.shape[1]), mx.float32)
+        ),
+        patch(Q.Indexer, "_select", _select_first),
+    ),
     "indexer select only": lambda: patch(Q.Indexer, "_select", _select_first),
-    "attention over selection": lambda: patch(Q.Attention, "_attend_selected",
-                                              lambda self, q, keys, values, tok, valid: mx.zeros_like(q)),
+    "attention over selection": lambda: patch(
+        Q.Attention, "_attend_selected", lambda self, q, keys, values, tok, valid: mx.zeros_like(q)
+    ),
     "hc glue (matmuls kept)": lambda: patch(Q.GatedResidual, "read", hc_glue_only),
     "moe routing glue (matmuls kept)": lambda: patch(Q.MoE, "__call__", moe_routing_glue_only),
     "ple hash+gathers": lambda: patch(Q.NGramEmbedding, "__call__", ngram_zeros),
@@ -153,8 +157,9 @@ STANDINS = {
     "deltanet (whole)": lambda: patch(Q.GatedDeltaNet, "__call__", lambda self, x, st: x),
     "attention (whole)": lambda: patch(Q.Attention, "__call__", lambda self, x, st, pos, n_blocks=0: x),
     "moe (whole)": lambda: patch(Q.MoE, "__call__", lambda self, x: x),
-    "moe routed experts": lambda: patch(Q.Experts, "__call__", lambda self, x, idx, *rest: mx.broadcast_to(
-        x, (*idx.shape, 1, x.shape[-1]))),
+    "moe routed experts": lambda: patch(
+        Q.Experts, "__call__", lambda self, x, idx, *rest: mx.broadcast_to(x, (*idx.shape, 1, x.shape[-1]))
+    ),
     "hyper-connections": lambda: patch(Q.GatedResidual, "read", hc_standin),
     "ple": lambda: patch(Q.PLE, "__call__", lambda self, h, ids, st: mx.zeros_like(h)),
 }
@@ -216,7 +221,9 @@ def main():
                     tok = nxt
     med = {n: (statistics.median(build[n]) * 1e3, statistics.median(gpu[n]) * 1e3) for n in variants}
     b0, g0 = med["full step"]
-    print(f"tokens per call {T}{' (keep_steps)' if args.keep_steps else ''}, position {args.prompt}, median of {args.rounds} interleaved rounds x {args.steps - 3} steps")
+    print(
+        f"tokens per call {T}{' (keep_steps)' if args.keep_steps else ''}, position {args.prompt}, median of {args.rounds} interleaved rounds x {args.steps - 3} steps"
+    )
     print(f"{'':22s} {'build ms':>9s} {'gpu ms':>8s} {'gpu saved':>10s}")
     print(f"{'full step':22s} {b0:9.2f} {g0:8.2f}")
     for name in sorted(standins, key=lambda n: med[n][1]):

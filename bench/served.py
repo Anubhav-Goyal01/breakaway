@@ -19,11 +19,19 @@ TEXT = Path(__file__).resolve().parent.parent / "tests" / "data" / "long_eval_te
 
 def run(args) -> dict:
     """One streamed request: prompt and output tokens, seconds to the first token, decode tok/s."""
-    prompt = (f"Request {time.time_ns()}. Here is part of a project's history.\n\n"
-              + TEXT.read_text()[: args.chars] + "\n\nSummarize what changed, in about 400 words.")
+    prompt = (
+        f"Request {time.time_ns()}. Here is part of a project's history.\n\n"
+        + TEXT.read_text()[: args.chars]
+        + "\n\nSummarize what changed, in about 400 words."
+    )
     sampling = {"temperature": 1.0, "top_k": 20, "top_p": 0.95} if args.sampled else {"temperature": 0}
-    body = {"model": args.model, "max_tokens": args.max_tokens, "stream": True, **sampling,
-            "messages": [{"role": "user", "content": prompt}]}
+    body = {
+        "model": args.model,
+        "max_tokens": args.max_tokens,
+        "stream": True,
+        **sampling,
+        "messages": [{"role": "user", "content": prompt}],
+    }
     think = args.thinking == "on"
     if args.api == "openai":
         body["stream_options"] = {"include_usage": True}
@@ -32,8 +40,11 @@ def run(args) -> dict:
     else:
         body["thinking"] = {"type": "enabled", "budget_tokens": args.max_tokens - 1} if think else {"type": "disabled"}
         path, headers = "/v1/messages", {"x-api-key": "local", "anthropic-version": "2023-06-01"}
-    req = urllib.request.Request(args.base_url.rstrip("/") + path, data=json.dumps(body).encode(),
-                                 headers={"content-type": "application/json", **headers})
+    req = urllib.request.Request(
+        args.base_url.rstrip("/") + path,
+        data=json.dumps(body).encode(),
+        headers={"content-type": "application/json", **headers},
+    )
     t0 = time.perf_counter()
     first, prompt_tokens, out_tokens, deltas = None, None, None, 0
     with urllib.request.urlopen(req, timeout=1800) as r:
@@ -46,8 +57,11 @@ def run(args) -> dict:
                 usage = event.get("usage") or {}
                 prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
                 out_tokens = usage.get("completion_tokens", out_tokens)
-                got = any((c.get("delta") or {}).get(k) for c in event.get("choices") or []
-                          for k in ("content", "reasoning_content", "reasoning"))
+                got = any(
+                    (c.get("delta") or {}).get(k)
+                    for c in event.get("choices") or []
+                    for k in ("content", "reasoning_content", "reasoning")
+                )
             else:
                 kind = event.get("type")
                 if kind == "message_start":
@@ -61,14 +75,21 @@ def run(args) -> dict:
                 first = first or time.perf_counter()
     end = time.perf_counter()
     if out_tokens is None:
-        print("warning: no usage in the stream; output tokens counted from chunks, which undercounts "
-              "servers that send several tokens per chunk", file=sys.stderr)
+        print(
+            "warning: no usage in the stream; output tokens counted from chunks, which undercounts "
+            "servers that send several tokens per chunk",
+            file=sys.stderr,
+        )
     out = out_tokens or deltas
     ttft, gen = (first or end) - t0, end - (first or end)
-    return {"prompt_tokens": prompt_tokens, "output_tokens": out, "tokens_from_usage": out_tokens is not None,
-            "ttft_s": round(ttft, 3),
-            "prefill_tok_s": round(prompt_tokens / ttft, 1) if prompt_tokens and ttft else None,
-            "decode_tok_s": round((out - 1) / gen, 1) if gen > 0 and out > 1 else None}
+    return {
+        "prompt_tokens": prompt_tokens,
+        "output_tokens": out,
+        "tokens_from_usage": out_tokens is not None,
+        "ttft_s": round(ttft, 3),
+        "prefill_tok_s": round(prompt_tokens / ttft, 1) if prompt_tokens and ttft else None,
+        "decode_tok_s": round((out - 1) / gen, 1) if gen > 0 and out > 1 else None,
+    }
 
 
 def main():
@@ -80,21 +101,42 @@ def main():
     p.add_argument("--chars", type=int, default=7600, help="prompt length: 7,600 is about 2K tokens, 100,000 about 32K")
     p.add_argument("--max-tokens", type=int, default=500)
     p.add_argument("--sampled", action="store_true", help="temperature 1.0, top_k 20, top_p 0.95 instead of greedy")
-    p.add_argument("--thinking", choices=["off", "on"], default="off", help="sent explicitly, so every server does the same")
+    p.add_argument(
+        "--thinking", choices=["off", "on"], default="off", help="sent explicitly, so every server does the same"
+    )
     p.add_argument("--runs", type=int, default=3, help="timed runs, after one warm-up run")
     args = p.parse_args()
     runs = []
     for i in range(args.runs + 1):
-        r = {"label": args.label, "run": i, "warmup": i == 0, "sampled": args.sampled, "thinking": args.thinking,
-             **run(args)}
+        r = {
+            "label": args.label,
+            "run": i,
+            "warmup": i == 0,
+            "sampled": args.sampled,
+            "thinking": args.thinking,
+            **run(args),
+        }
         print(json.dumps(r), flush=True)
         if i:
             runs.append(r)
-    median = {k: statistics.median(r[k] for r in runs) if all(r[k] is not None for r in runs) else None
-              for k in ("ttft_s", "prefill_tok_s", "decode_tok_s")}
-    print(json.dumps({"label": args.label, "summary": True, "chars": args.chars, "sampled": args.sampled,
-                      "thinking": args.thinking, **median,
-                      "decode_tok_s_runs": [r["decode_tok_s"] for r in runs]}), flush=True)
+    median = {
+        k: statistics.median(r[k] for r in runs) if all(r[k] is not None for r in runs) else None
+        for k in ("ttft_s", "prefill_tok_s", "decode_tok_s")
+    }
+    print(
+        json.dumps(
+            {
+                "label": args.label,
+                "summary": True,
+                "chars": args.chars,
+                "sampled": args.sampled,
+                "thinking": args.thinking,
+                **median,
+                "decode_tok_s_runs": [r["decode_tok_s"] for r in runs],
+            }
+        ),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

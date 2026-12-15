@@ -240,8 +240,9 @@ def lanes_fit(lanes: int, Dk: int, Dv: int) -> bool:
 
 
 def _packed_fits(q, v, decay, state_dtype) -> bool:
-    return (packed_lanes(q.shape[-1], v.shape[-1]) is not None
-            and decay.dtype == mx.float32 and state_dtype == mx.float32)
+    return (
+        packed_lanes(q.shape[-1], v.shape[-1]) is not None and decay.dtype == mx.float32 and state_dtype == mx.float32
+    )
 
 
 def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, lanes: int | None = None):
@@ -257,15 +258,26 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, lanes
         raise ValueError(f"{lanes} lanes per row do not fit Dk={Dk}, Dv={Dv}")
     if lanes is not None or _packed_fits(q, v, decay, state_dtype):
         lanes = lanes or packed_lanes(Dk, Dv)
-        return tuple(_packed_kernel(
-            inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
-            template=[("InT", q.dtype), ("OutT", q.dtype), ("BetaT", beta.dtype), ("StateT", state_dtype),
-                      ("LANES", lanes), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
-            grid=(32, Dv // (32 // lanes), B * Hv),
-            threadgroup=(32, 2, 1),
-            output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
-            output_dtypes=[q.dtype, state_dtype],
-        ))
+        return tuple(
+            _packed_kernel(
+                inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
+                template=[
+                    ("InT", q.dtype),
+                    ("OutT", q.dtype),
+                    ("BetaT", beta.dtype),
+                    ("StateT", state_dtype),
+                    ("LANES", lanes),
+                    ("Hk", Hk),
+                    ("Hv", Hv),
+                    ("Dk", Dk),
+                    ("Dv", Dv),
+                ],
+                grid=(32, Dv // (32 // lanes), B * Hv),
+                threadgroup=(32, 2, 1),
+                output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
+                output_dtypes=[q.dtype, state_dtype],
+            )
+        )
     rows = B * Hv * Dv
     y, new_state = _kernel(
         inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
@@ -289,20 +301,33 @@ def delta_rule_steps_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32)
         state = mx.zeros((B, Hv, Dv, Dk), dtype=state_dtype)
     if _packed_fits(q, v, decay, state_dtype):
         lanes = packed_lanes(Dk, Dv)
-        return tuple(_packed_steps_kernel(
+        return tuple(
+            _packed_steps_kernel(
+                inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
+                template=[
+                    ("InT", q.dtype),
+                    ("OutT", q.dtype),
+                    ("BetaT", beta.dtype),
+                    ("StateT", state_dtype),
+                    ("LANES", lanes),
+                    ("Hk", Hk),
+                    ("Hv", Hv),
+                    ("Dk", Dk),
+                    ("Dv", Dv),
+                ],
+                grid=(32, Dv // (32 // lanes), B * Hv),
+                threadgroup=(32, 2, 1),
+                output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk), (T - 1, B, Hv, Dv, Dk)],
+                output_dtypes=[q.dtype, state_dtype, state_dtype],
+            )
+        )
+    return tuple(
+        _steps_kernel(
             inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
-            template=[("InT", q.dtype), ("OutT", q.dtype), ("BetaT", beta.dtype), ("StateT", state_dtype),
-                      ("LANES", lanes), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
-            grid=(32, Dv // (32 // lanes), B * Hv),
-            threadgroup=(32, 2, 1),
+            template=[("OutT", q.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
+            grid=(32, B * Hv * Dv, 1),
+            threadgroup=(32, ROWS_PER_THREADGROUP, 1),
             output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk), (T - 1, B, Hv, Dv, Dk)],
             output_dtypes=[q.dtype, state_dtype, state_dtype],
-        ))
-    return tuple(_steps_kernel(
-        inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
-        template=[("OutT", q.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
-        grid=(32, B * Hv * Dv, 1),
-        threadgroup=(32, ROWS_PER_THREADGROUP, 1),
-        output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk), (T - 1, B, Hv, Dv, Dk)],
-        output_dtypes=[q.dtype, state_dtype, state_dtype],
-    ))
+        )
+    )

@@ -84,10 +84,20 @@ def main():
         mx.synchronize()
         seconds = time.perf_counter() - t
         swap = (swapped_out_bytes() - swap0) / 1e6
-        print(json.dumps({"engine": args.engine, "prompt": n, "chunk": args.chunk or n, "tok_s": round(n / seconds),
-                          "peak_growth_gb": round((mx.get_peak_memory() - base) / 1e9, 2),
-                          "peak_gb": round(mx.get_peak_memory() / 1e9, 1),
-                          "swapped_out_mb_during_run": round(swap, 1)}), flush=True)
+        print(
+            json.dumps(
+                {
+                    "engine": args.engine,
+                    "prompt": n,
+                    "chunk": args.chunk or n,
+                    "tok_s": round(n / seconds),
+                    "peak_growth_gb": round((mx.get_peak_memory() - base) / 1e9, 2),
+                    "peak_gb": round(mx.get_peak_memory() / 1e9, 1),
+                    "swapped_out_mb_during_run": round(swap, 1),
+                }
+            ),
+            flush=True,
+        )
         del cache
         mx.clear_cache()
         if swap > 0:

@@ -170,8 +170,9 @@ class Cache:
     def __post_init__(self):
         self._all = list(_slots(self.states))
         self._kept = list(_slots(self.states, KEPT_BY_SNAPSHOTS))
-        self._positional = [(o, f.name, f.metadata["axis"]) for o, f in _fields(self.states)
-                            if f.metadata["kind"] == POSITIONAL]
+        self._positional = [
+            (o, f.name, f.metadata["axis"]) for o, f in _fields(self.states) if f.metadata["kind"] == POSITIONAL
+        ]
 
     @property
     def capacity(self) -> int:
@@ -307,7 +308,12 @@ class Runtime:
         self._prune_steps()
 
     def forward(
-        self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
+        self,
+        tokens: mx.array,
+        cache: Cache,
+        keep_steps: bool = False,
+        with_hidden: bool = False,
+        inputs: tuple = (),
         last_logits: bool = False,
     ):
         """Run `tokens` (1, S) at the cache's position and advance it.

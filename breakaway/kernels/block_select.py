@@ -137,8 +137,10 @@ _SOURCE = """
 """
 
 _kernel = mx.fast.metal_kernel(
-    name="block_select", input_names=["scores", "n_complete", "last_visible", "last_row"],
-    output_names=["tok", "valid"], source=_SOURCE,
+    name="block_select",
+    input_names=["scores", "n_complete", "last_visible", "last_row"],
+    output_names=["tok", "valid"],
+    source=_SOURCE,
 )
 
 
@@ -156,10 +158,16 @@ def select(scores: mx.array, n_complete: mx.array, last_visible: mx.array, last_
     ept = 1 << max(-(-n // TG) - 1, 0).bit_length()  # keys per thread; any value gives the same selection
     lv = mx.broadcast_to(last_visible, (B, S, 1)).reshape(R).astype(mx.int32)
     tok, valid = _kernel(
-        inputs=[scores.reshape(R, n).astype(mx.float32), n_complete.reshape(R).astype(mx.int32), lv,
-                mx.array([last_row], dtype=mx.int32)],
+        inputs=[
+            scores.reshape(R, n).astype(mx.float32),
+            n_complete.reshape(R).astype(mx.int32),
+            lv,
+            mx.array([last_row], dtype=mx.int32),
+        ],
         template=[("K", k), ("KP", kp), ("RR", r), ("EPT", ept), ("TG", TG)],
-        grid=(TG, R, 1), threadgroup=(TG, 1, 1),
-        output_shapes=[(R, (k + 1) * r), (R, (k + 1) * r)], output_dtypes=[mx.int32, mx.bool_],
+        grid=(TG, R, 1),
+        threadgroup=(TG, 1, 1),
+        output_shapes=[(R, (k + 1) * r), (R, (k + 1) * r)],
+        output_dtypes=[mx.int32, mx.bool_],
     )
     return tok.reshape(B, S, -1), valid.reshape(B, S, -1)

@@ -2,7 +2,6 @@
 its own bits, and only layers of equal bits are stacked. Small synthetic tensors on
 the CPU: no model, no GPU."""
 
-
 import mlx.core as mx
 import pytest
 
@@ -16,8 +15,6 @@ BITS = [4, 5, 8]  # what unsloth's Qwen4-35B-A3B-MLX-4bit uses (5: expert down_p
 def cpu():
     with mx.stream(mx.cpu):
         yield
-
-
 
 
 def _model():
@@ -42,7 +39,9 @@ def _load(m, w):
 @pytest.mark.parametrize("bits", BITS)
 def test_a_layer_takes_its_own_bits_and_multiplies_like_the_reference(bits):
     m = _model()
-    assert set_quantization(m, {"proj": (64, bits), "experts": (64, bits), "table": (64, bits), "layers.0": (64, bits)}) == (0 if bits == 4 else 4)
+    assert set_quantization(
+        m, {"proj": (64, bits), "experts": (64, bits), "table": (64, bits), "layers.0": (64, bits)}
+    ) == (0 if bits == 4 else 4)
     assert (m.proj.bits, m.proj.weight.shape) == (bits, (64, 128 * bits // 32))
     assert m.experts.weight.shape == (4, 32, 128 * bits // 32) and m.table.scales.shape == (16, 2)
     mx.random.seed(0)
@@ -50,7 +49,9 @@ def test_a_layer_takes_its_own_bits_and_multiplies_like_the_reference(bits):
     _load(m.proj, w)
     ref = x @ mx.dequantize(m.proj.weight, m.proj.scales, m.proj.biases, group_size=64, bits=bits).T
     assert mx.allclose(m.proj(x), ref, atol=1e-3, rtol=1e-3)
-    assert float(mx.abs(m.proj(x) - x @ w.T).max()) < {4: 0.2, 5: 0.1, 8: 0.01}[bits]  # more bits, closer to the float product
+    assert (
+        float(mx.abs(m.proj(x) - x @ w.T).max()) < {4: 0.2, 5: 0.1, 8: 0.01}[bits]
+    )  # more bits, closer to the float product
     # experts through gather_qmm, at the same bits
     we = mx.random.normal((4, 32, 128)) * 0.05
     _load(m.experts, we)
@@ -63,7 +64,9 @@ def test_a_layer_takes_its_own_bits_and_multiplies_like_the_reference(bits):
     wt = mx.random.normal((16, 128))
     _load(m.table, wt)
     rows = m.table(mx.array([3, 7]))
-    assert mx.allclose(rows, mx.dequantize(m.table.weight, m.table.scales, m.table.biases, group_size=64, bits=bits)[mx.array([3, 7])])
+    assert mx.allclose(
+        rows, mx.dequantize(m.table.weight, m.table.scales, m.table.biases, group_size=64, bits=bits)[mx.array([3, 7])]
+    )
 
 
 def test_wrong_names_and_unquantized_layers_are_errors():
@@ -86,11 +89,18 @@ def test_only_layers_of_equal_bits_stack():
 
 
 def test_the_config_reads_per_layer_quantization():
-    quant = {"group_size": 64, "bits": 4, "mode": "affine",
-             "model.layers.0.mlp.switch_mlp.down_proj": {"group_size": 64, "bits": 5, "mode": "affine"},
-             "model.layers.0.self_attn.q_proj": {"group_size": 64, "bits": 8},
-             "model.layers.0.mlp.gate": False}
-    assert _per_layer(quant) == (("model.layers.0.mlp.gate", None), ("model.layers.0.mlp.switch_mlp.down_proj", (64, 5)),
-                                 ("model.layers.0.self_attn.q_proj", (64, 8)))
+    quant = {
+        "group_size": 64,
+        "bits": 4,
+        "mode": "affine",
+        "model.layers.0.mlp.switch_mlp.down_proj": {"group_size": 64, "bits": 5, "mode": "affine"},
+        "model.layers.0.self_attn.q_proj": {"group_size": 64, "bits": 8},
+        "model.layers.0.mlp.gate": False,
+    }
+    assert _per_layer(quant) == (
+        ("model.layers.0.mlp.gate", None),
+        ("model.layers.0.mlp.switch_mlp.down_proj", (64, 5)),
+        ("model.layers.0.self_attn.q_proj", (64, 8)),
+    )
     with pytest.raises(ValueError, match="affine only"):
         _per_layer({"x": {"bits": 4, "mode": "mxfp4"}})

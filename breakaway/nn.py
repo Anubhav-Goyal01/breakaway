@@ -27,7 +27,7 @@ def set_quantization(model: nn.Module, overrides: dict, prefix: str = "") -> int
     for path, q in overrides.items():
         if not path.startswith(prefix):
             continue
-        m = layers.get(path[len(prefix):])
+        m = layers.get(path[len(prefix) :])
         if m is None:
             raise ValueError(f"quantization for {path}: no quantized layer by that name")
         if q is None:
@@ -63,8 +63,13 @@ class QLinear(nn.Module):
         if one_row_at_a_time() and x.ndim >= 2 and x.shape[-2] > 1:
             return mx.concatenate([self(mx.contiguous(x[..., i : i + 1, :])) for i in range(x.shape[-2])], axis=-2)
         return mx.quantized_matmul(
-            x, self.weight, self.scales, self.biases,
-            transpose=True, group_size=self.group_size, bits=self.bits,
+            x,
+            self.weight,
+            self.scales,
+            self.biases,
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
         )
 
 
@@ -109,10 +114,15 @@ class QExperts(nn.Module):
         given, MLX takes another kernel path and the results differ.
         """
         return mx.gather_qmm(
-            x, self.weight, self.scales, self.biases,
+            x,
+            self.weight,
+            self.scales,
+            self.biases,
             lhs_indices=None if sorted_indices else row_ids(tuple(x.shape[:-2])),
-            rhs_indices=indices, transpose=True,
-            group_size=self.group_size, bits=self.bits,
+            rhs_indices=indices,
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
             sorted_indices=sorted_indices,
         )
 

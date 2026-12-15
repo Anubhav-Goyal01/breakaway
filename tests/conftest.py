@@ -18,8 +18,9 @@ def share_stacks(model, other) -> None:
     if not (model.options.use_kernels and model.options.stack_projections):
         return
     for mine, theirs in zip(model.model.layers, other.model.layers, strict=True):
-        for (dst, attr, parts), (src, _, their_parts) in zip(layer_stack_groups(mine), layer_stack_groups(theirs),
-                                                             strict=True):
+        for (dst, attr, parts), (src, _, their_parts) in zip(
+            layer_stack_groups(mine), layer_stack_groups(theirs), strict=True
+        ):
             stacked = src.__dict__.get(attr)
             if stacked is None and not same_quantization(their_parts):
                 continue
@@ -29,6 +30,7 @@ def share_stacks(model, other) -> None:
                 if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
                     raise ValueError(f"not loaded on the other instance's parameters ({type(src).__name__}.{attr})")
             object.__setattr__(dst, attr, stacked)
+
 
 @pytest.fixture(scope="session")
 def qwen4_path() -> Path:
@@ -129,7 +131,9 @@ def qwen4_with(pair, qwen4_path):
         key = tuple(sorted(options.items()))
         if key not in built:
             weights = dict(tree_flatten(pair[1].parameters()))
-            model = load(qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options), map_host=False)
+            model = load(
+                qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options), map_host=False
+            )
             share_stacks(model, pair[1])
             if model.options.use_kernels and model.options.stack_projections:  # else it runs unstacked by design
                 assert_same_stacks(model, pair[1])

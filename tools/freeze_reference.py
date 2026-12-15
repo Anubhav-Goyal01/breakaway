@@ -57,8 +57,12 @@ def main(model_dir: str, name: str) -> None:
         base = teacher_forced_logprobs(reference_step(ref), ids, floor["prefill"])
         path = out_dir / f"{name}.npy"
         np.save(path, np.asarray(base))
-        meta = {"sha256": _sha256(path), "shape": list(base.shape), "prefill": floor["prefill"],
-                "eval_ids_sha256": floor["eval_ids_sha256"]}
+        meta = {
+            "sha256": _sha256(path),
+            "shape": list(base.shape),
+            "prefill": floor["prefill"],
+            "eval_ids_sha256": floor["eval_ids_sha256"],
+        }
         if name == "short":
             meta["end"] = floor["end"]
     elif name == "long":
@@ -74,13 +78,21 @@ def main(model_dir: str, name: str) -> None:
             np.save(path, np.array(lp))
             shas.append(_sha256(path))
             shapes.append(list(lp.shape))
-        meta = {"sha256": shas, "shape": shapes, "windows": list(LONG_WINDOWS),
-                "long_eval_ids_sha256": floor["long_eval_ids_sha256"], "feed_chunk": 2048}
+        meta = {
+            "sha256": shas,
+            "shape": shapes,
+            "windows": list(LONG_WINDOWS),
+            "long_eval_ids_sha256": floor["long_eval_ids_sha256"],
+            "feed_chunk": 2048,
+        }
     else:
         raise SystemExit(f"unknown array {name!r}: main, short or long")
 
-    meta["made_with"] = {"mlx": importlib.metadata.version("mlx"), "mlx-lm": importlib.metadata.version("mlx-lm"),
-                         "reference_kernels": True}
+    meta["made_with"] = {
+        "mlx": importlib.metadata.version("mlx"),
+        "mlx-lm": importlib.metadata.version("mlx-lm"),
+        "reference_kernels": True,
+    }
     rec_path = frozen_record_path(model_dir)
     record = json.loads(rec_path.read_text()) if rec_path.exists() else {}
     if record.get("weights_key") not in (None, key):

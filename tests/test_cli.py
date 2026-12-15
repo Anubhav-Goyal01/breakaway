@@ -9,8 +9,15 @@ def test_claude_gets_the_tested_settings_under_the_users_own(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-real")
     monkeypatch.delenv("BREAKAWAY_API_KEY", raising=False)
     env = cli.claude_env(8123)
-    assert all(env[k] == "qwen4" for k in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                                           "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"))
+    assert all(
+        env[k] == "qwen4"
+        for k in (
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        )
+    )
     assert env["CLAUDE_CODE_EFFORT_LEVEL"] == "high"
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8123"
     assert "ANTHROPIC_API_KEY" not in env and env["ANTHROPIC_AUTH_TOKEN"] == "local"

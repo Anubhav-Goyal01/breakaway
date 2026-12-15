@@ -32,8 +32,18 @@ sys.path.insert(0, str(REPO))
 
 from tests.reference import DATA, our_step, reference_step, set_reference_kernels  # noqa: E402
 
-VIEW = {"Broadcast", "Reshape", "ExpandDims", "Squeeze", "Slice", "Transpose", "StopGradient", "AsStrided",
-        "Flatten", "Unflatten"}
+VIEW = {
+    "Broadcast",
+    "Reshape",
+    "ExpandDims",
+    "Squeeze",
+    "Slice",
+    "Transpose",
+    "StopGradient",
+    "AsStrided",
+    "Flatten",
+    "Unflatten",
+}
 
 
 def greedy(logits):
@@ -100,8 +110,11 @@ def step_profile(step, prompt, steps=60):
             build.append(t1 - t0)
             gpu.append(t2 - t1)
         y = nxt
-    return {"build_ms": round(statistics.median(build) * 1e3, 2), "gpu_ms": round(statistics.median(gpu) * 1e3, 2),
-            "ops": ops}
+    return {
+        "build_ms": round(statistics.median(build) * 1e3, 2),
+        "gpu_ms": round(statistics.median(gpu) * 1e3, 2),
+        "ops": ops,
+    }
 
 
 def main():
@@ -135,13 +148,23 @@ def main():
         tps = [decode_tps(make(), prompt, args.tokens) for _ in range(args.runs)]
         sync = [decode_tps_sync(make(), prompt, args.tokens) for _ in range(args.runs)]
         prof = step_profile(make(), prompt)
-        print(json.dumps({"engine": name, "prompt": args.prompt, "decode_tok_s": round(statistics.median(tps), 1),
-                          "runs": [round(x, 1) for x in tps],
-                          "decode_tok_s_sync": round(statistics.median(sync), 1), "runs_sync": [round(x, 1) for x in sync],
-                          "warmup_s": round(warm_s, 1), **prof,
-                          "peak_gb": round(mx.get_peak_memory() / 1e9, 1),
-                          "swapped_out_mb_during_run": round((swapped_out_bytes() - swap0) / 1e6, 1)}),
-              flush=True)
+        print(
+            json.dumps(
+                {
+                    "engine": name,
+                    "prompt": args.prompt,
+                    "decode_tok_s": round(statistics.median(tps), 1),
+                    "runs": [round(x, 1) for x in tps],
+                    "decode_tok_s_sync": round(statistics.median(sync), 1),
+                    "runs_sync": [round(x, 1) for x in sync],
+                    "warmup_s": round(warm_s, 1),
+                    **prof,
+                    "peak_gb": round(mx.get_peak_memory() / 1e9, 1),
+                    "swapped_out_mb_during_run": round((swapped_out_bytes() - swap0) / 1e6, 1),
+                }
+            ),
+            flush=True,
+        )
         del model, make
         mx.clear_cache()
 

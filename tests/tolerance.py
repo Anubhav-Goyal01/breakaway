@@ -38,6 +38,5 @@ def assert_close(ours: mx.array, ref: mx.array, what: str = "") -> None:
     assert ours.shape == ref.shape, f"{what}: shape {ours.shape} vs {ref.shape}"
     max_rel, mean_rel = errors(ours, ref)
     assert max_rel <= MAX_REL and mean_rel <= MEAN_REL, (
-        f"{what}: max rel {max_rel:.2e} (limit {MAX_REL:.2e}), "
-        f"mean rel {mean_rel:.2e} (limit {MEAN_REL:.2e})"
+        f"{what}: max rel {max_rel:.2e} (limit {MAX_REL:.2e}), mean rel {mean_rel:.2e} (limit {MEAN_REL:.2e})"
     )

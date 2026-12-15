@@ -32,16 +32,22 @@ def _write_safetensors(path, tensors):
 def checkpoint(tmp_path_factory):
     rng = np.random.default_rng(0)
     d = tmp_path_factory.mktemp("ckpt")
-    _write_safetensors(d / "model-00001-of-00002.safetensors", {
-        "odd": ("U8", rng.integers(0, 255, 3, dtype=np.uint8)),  # 3 bytes: what follows is misaligned
-        "table.weight": ("U32", rng.integers(0, 2**32, (1001, 16), dtype=np.uint32)),
-        "table.scales": ("BF16", rng.integers(0, 2**16, (1001, 2), dtype=np.uint16)),
-    })
-    _write_safetensors(d / "model-00002-of-00002.safetensors", {
-        "pad": ("U8", rng.integers(0, 255, 5, dtype=np.uint8)),
-        "other.biases": ("BF16", rng.integers(0, 2**16, (513, 2), dtype=np.uint16)),
-        "other.weight": ("U32", rng.integers(0, 2**32, (513, 4), dtype=np.uint32)),
-    })
+    _write_safetensors(
+        d / "model-00001-of-00002.safetensors",
+        {
+            "odd": ("U8", rng.integers(0, 255, 3, dtype=np.uint8)),  # 3 bytes: what follows is misaligned
+            "table.weight": ("U32", rng.integers(0, 2**32, (1001, 16), dtype=np.uint32)),
+            "table.scales": ("BF16", rng.integers(0, 2**16, (1001, 2), dtype=np.uint16)),
+        },
+    )
+    _write_safetensors(
+        d / "model-00002-of-00002.safetensors",
+        {
+            "pad": ("U8", rng.integers(0, 255, 5, dtype=np.uint8)),
+            "other.biases": ("BF16", rng.integers(0, 2**16, (513, 2), dtype=np.uint16)),
+            "other.weight": ("U32", rng.integers(0, 2**32, (513, 4), dtype=np.uint32)),
+        },
+    )
     return d
 
 

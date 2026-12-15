@@ -104,9 +104,12 @@ def main():
         mx.eval(list(records.values()))
         token = mx.argmax(logits[:, -1], axis=-1)
 
-    meta = {"tokens": str(args.tokens), "decode_steps": str(args.decode_steps),
-            "part_layers": json.dumps(sorted(PART_LAYERS)),
-            "depth_layers": json.dumps(sorted(DEPTH_LAYERS))}
+    meta = {
+        "tokens": str(args.tokens),
+        "decode_steps": str(args.decode_steps),
+        "part_layers": json.dumps(sorted(PART_LAYERS)),
+        "depth_layers": json.dumps(sorted(DEPTH_LAYERS)),
+    }
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     mx.save_safetensors(args.out, records, metadata=meta)
     print(f"saved {len(records)} arrays to {args.out}")

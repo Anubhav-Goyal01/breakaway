@@ -22,7 +22,12 @@ class LanguageModel(Protocol):
         """A cache for up to max_len tokens; growing it raises MemoryError when memory runs short."""
 
     def forward(
-        self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
+        self,
+        tokens: mx.array,
+        cache: Cache,
+        keep_steps: bool = False,
+        with_hidden: bool = False,
+        inputs: tuple = (),
         last_logits: bool = False,
     ) -> mx.array:
         """Run tokens (1, S) at cache.position and advance it; evaluating the (1, S, vocab) logits updates it.

@@ -175,28 +175,46 @@ _INJECT = """
     }"""
 
 _down_add = mx.fast.metal_kernel(
-    name="hc_down_add", input_names=["h", "x", "inject", "weight", "eps", "w", "scales", "biases"],
-    output_names=["h_out", "out", "down"], source=_DOWN_SOURCE.replace("ADD_RESIDUAL", _RESIDUAL), header=qmv.HEADER,
+    name="hc_down_add",
+    input_names=["h", "x", "inject", "weight", "eps", "w", "scales", "biases"],
+    output_names=["h_out", "out", "down"],
+    source=_DOWN_SOURCE.replace("ADD_RESIDUAL", _RESIDUAL),
+    header=qmv.HEADER,
 )
 _down = mx.fast.metal_kernel(
-    name="hc_down", input_names=["h", "weight", "eps", "w", "scales", "biases"],
-    output_names=["out", "down"], source=_DOWN_SOURCE.replace("ADD_RESIDUAL", ""), header=qmv.HEADER,
+    name="hc_down",
+    input_names=["h", "weight", "eps", "w", "scales", "biases"],
+    output_names=["out", "down"],
+    source=_DOWN_SOURCE.replace("ADD_RESIDUAL", ""),
+    header=qmv.HEADER,
 )
 _mix_inject = mx.fast.metal_kernel(
-    name="hc_mix_inject", input_names=["down", "normed", "scale", "w", "scales", "biases"],
-    output_names=["mixed", "inject"], source=_MIX_SOURCE.replace("WRITE_INJECT", _INJECT), header=qmv.HEADER,
+    name="hc_mix_inject",
+    input_names=["down", "normed", "scale", "w", "scales", "biases"],
+    output_names=["mixed", "inject"],
+    source=_MIX_SOURCE.replace("WRITE_INJECT", _INJECT),
+    header=qmv.HEADER,
 )
 _mix = mx.fast.metal_kernel(
-    name="hc_mix", input_names=["down", "normed", "scale", "w", "scales", "biases"],
-    output_names=["mixed"], source=_MIX_SOURCE.replace("WRITE_INJECT", ""), header=qmv.HEADER,
+    name="hc_mix",
+    input_names=["down", "normed", "scale", "w", "scales", "biases"],
+    output_names=["mixed"],
+    source=_MIX_SOURCE.replace("WRITE_INJECT", ""),
+    header=qmv.HEADER,
 )
 _mix_sg_inject = mx.fast.metal_kernel(
-    name="hc_mix_sg_inject", input_names=["down", "normed", "scale", "w", "scales", "biases"],
-    output_names=["mixed", "inject"], source=_MIX_SG_SOURCE.replace("WRITE_INJECT", _INJECT), header=qmv.HEADER,
+    name="hc_mix_sg_inject",
+    input_names=["down", "normed", "scale", "w", "scales", "biases"],
+    output_names=["mixed", "inject"],
+    source=_MIX_SG_SOURCE.replace("WRITE_INJECT", _INJECT),
+    header=qmv.HEADER,
 )
 _mix_sg = mx.fast.metal_kernel(
-    name="hc_mix_sg", input_names=["down", "normed", "scale", "w", "scales", "biases"],
-    output_names=["mixed"], source=_MIX_SG_SOURCE.replace("WRITE_INJECT", ""), header=qmv.HEADER,
+    name="hc_mix_sg",
+    input_names=["down", "normed", "scale", "w", "scales", "biases"],
+    output_names=["mixed"],
+    source=_MIX_SG_SOURCE.replace("WRITE_INJECT", ""),
+    header=qmv.HEADER,
 )
 
 
@@ -212,19 +230,37 @@ def fits(h: mx.array, d: int, down, up, lowrank: int) -> bool:
     streams = h.shape[-1] // d if d else 0
     return (
         h.dtype in (mx.bfloat16, mx.float16)
-        and d % (N_READS * 32) == 0 and d // N_READS <= 1024 and h.shape[-1] == streams * d
-        and bits_d in (4, 5, 8) and h.shape[-1] % qmv.block(bits_d) == 0
-        and bits_u in (4, 5, 8) and gs_u in (32, 64, 128) and lowrank % gs_u == 0
-        and ((_quad(lowrank, bits_u) and (lowrank // 4) <= gs_u)
-             or (not _quad(lowrank, bits_u) and lowrank % qmv.block(bits_u) == 0 and d % MIX_SG == 0))
+        and d % (N_READS * 32) == 0
+        and d // N_READS <= 1024
+        and h.shape[-1] == streams * d
+        and bits_d in (4, 5, 8)
+        and h.shape[-1] % qmv.block(bits_d) == 0
+        and bits_u in (4, 5, 8)
+        and gs_u in (32, 64, 128)
+        and lowrank % gs_u == 0
+        and (
+            (_quad(lowrank, bits_u) and (lowrank // 4) <= gs_u)
+            or (not _quad(lowrank, bits_u) and lowrank % qmv.block(bits_u) == 0 and d % MIX_SG == 0)
+        )
         and all(a.dtype == h.dtype for a in (sd, bd, su, bu))
-        and wd.shape[-1] * 32 // bits_d == h.shape[-1] and wu.shape[0] == h.shape[-1] and wu.shape[-1] * 32 // bits_u == lowrank
+        and wd.shape[-1] * 32 // bits_d == h.shape[-1]
+        and wu.shape[0] == h.shape[-1]
+        and wu.shape[-1] * 32 // bits_u == lowrank
         and wd.shape[0] in (lowrank, lowrank + streams)
     )
 
 
-def read(h: mx.array, norm_weight: mx.array, eps: float, d: int, down, up, lowrank: int,
-         x: mx.array | None = None, inject: mx.array | None = None):
+def read(
+    h: mx.array,
+    norm_weight: mx.array,
+    eps: float,
+    d: int,
+    down,
+    up,
+    lowrank: int,
+    x: mx.array | None = None,
+    inject: mx.array | None = None,
+):
     """GatedResidual.read: h (..., streams * d); with x (..., d) and inject (..., streams),
     first the pending add. down, up: ((w, scales, biases), group_size, bits). Returns
     (h, normed, mixed, inject): inject None when the down product has no write rows."""
@@ -238,27 +274,53 @@ def read(h: mx.array, norm_weight: mx.array, eps: float, d: int, down, up, lowra
     eps_arr = mx.array([eps], dtype=mx.float32)
     tgs = -(-ndown // (threads // 32))
     kw = dict(
-        template=[("T", h.dtype), ("STREAMS", streams), ("D", d), ("N_READS", N_READS), ("NDOWN", ndown),
-                  ("GS", gs_d), ("BITS", bits_d)],
-        grid=(tgs * threads, R, 1), threadgroup=(threads, 1, 1),
+        template=[
+            ("T", h.dtype),
+            ("STREAMS", streams),
+            ("D", d),
+            ("N_READS", N_READS),
+            ("NDOWN", ndown),
+            ("GS", gs_d),
+            ("BITS", bits_d),
+        ],
+        grid=(tgs * threads, R, 1),
+        threadgroup=(threads, 1, 1),
     )
     if x is not None:
-        h, normed, dn = _down_add(inputs=[h, x, inject, norm_weight, eps_arr, wd, sd, bd],
-                                  output_shapes=[h.shape, h.shape, (R, ndown)], output_dtypes=[h.dtype] * 3, **kw)
+        h, normed, dn = _down_add(
+            inputs=[h, x, inject, norm_weight, eps_arr, wd, sd, bd],
+            output_shapes=[h.shape, h.shape, (R, ndown)],
+            output_dtypes=[h.dtype] * 3,
+            **kw,
+        )
     else:
-        normed, dn = _down(inputs=[h, norm_weight, eps_arr, wd, sd, bd],
-                           output_shapes=[h.shape, (R, ndown)], output_dtypes=[h.dtype] * 2, **kw)
+        normed, dn = _down(
+            inputs=[h, norm_weight, eps_arr, wd, sd, bd],
+            output_shapes=[h.shape, (R, ndown)],
+            output_dtypes=[h.dtype] * 2,
+            **kw,
+        )
     scale = mx.array([1 / streams], dtype=h.dtype)
     with_inject = ndown > lowrank
-    template = [("T", h.dtype), ("STREAMS", streams), ("D", d), ("NDOWN", ndown), ("LOWRANK", lowrank),
-                ("GS", gs_u), ("BITS", bits_u)]
+    template = [
+        ("T", h.dtype),
+        ("STREAMS", streams),
+        ("D", d),
+        ("NDOWN", ndown),
+        ("LOWRANK", lowrank),
+        ("GS", gs_u),
+        ("BITS", bits_u),
+    ]
     if _quad(lowrank, bits_u):  # a quad per channel, 8 per simdgroup
         kernel, grid, tg = (_mix_inject if with_inject else _mix), (d // 8 * 32, R, 1), (32, 1, 1)
     else:  # a simdgroup per channel, MIX_SG per threadgroup
         kernel, grid, tg = (_mix_sg_inject if with_inject else _mix_sg), (d * 32, R, 1), (MIX_SG * 32, 1, 1)
         template.append(("MIX_SG", MIX_SG))
     out = kernel(
-        inputs=[dn, normed, scale, wu, su, bu], template=template, grid=grid, threadgroup=tg,
+        inputs=[dn, normed, scale, wu, su, bu],
+        template=template,
+        grid=grid,
+        threadgroup=tg,
         output_shapes=[(*lead, d)] + ([(*lead, streams)] if with_inject else []),
         output_dtypes=[h.dtype] * (2 if with_inject else 1),
     )

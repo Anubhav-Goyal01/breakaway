@@ -19,7 +19,9 @@ _ROWS = """
 
 # One simdgroup per job, 2 per threadgroup as in MLX's qmv. Jobs per token: 4 gate and up rows of
 # one picked expert, 4 of the shared expert, and one for the shared gate logit and the route.
-_IN_SOURCE = _ROWS + """
+_IN_SOURCE = (
+    _ROWS
+    + """
     uint job = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
     constexpr int RB = I / 4, SB = IS / 4;
@@ -94,6 +96,7 @@ _IN_SOURCE = _ROWS + """
         }
     }
 """
+)
 
 # One simdgroup per 4 output values of one token, then moe_tail's arithmetic.
 _OUT_SOURCE = """
@@ -146,12 +149,18 @@ _OUT_SOURCE = """
 """
 
 _in = mx.fast.metal_kernel(
-    name="moe_in", input_names=["x", "scores", "w_r", "s_r", "b_r", "w_s", "s_s", "b_s"],
-    output_names=["act", "shared_act", "gate", "weights", "idx"], source=_IN_SOURCE, header=router.HEADER + qmv.HEADER,
+    name="moe_in",
+    input_names=["x", "scores", "w_r", "s_r", "b_r", "w_s", "s_s", "b_s"],
+    output_names=["act", "shared_act", "gate", "weights", "idx"],
+    source=_IN_SOURCE,
+    header=router.HEADER + qmv.HEADER,
 )
 _out = mx.fast.metal_kernel(
-    name="moe_out", input_names=["act", "shared_act", "gate", "idx", "weights", "w_d", "s_d", "b_d", "w_sd", "s_sd", "b_sd"],
-    output_names=["out"], source=_OUT_SOURCE, header=qmv.HEADER,
+    name="moe_out",
+    input_names=["act", "shared_act", "gate", "idx", "weights", "w_d", "s_d", "b_d", "w_sd", "s_sd", "b_sd"],
+    output_names=["out"],
+    source=_OUT_SOURCE,
+    header=qmv.HEADER,
 )
 
 _BITS = (4, 5, 8)
@@ -173,12 +182,20 @@ def fits(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared
     I = wd.shape[-1] * 32 // bits_d
     IS = wsd.shape[-1] * 32 // bits_sd
     return (
-        D % qmv.block(bits_r) == 0 and D % qmv.block(bits_s) == 0
-        and I % qmv.block(bits_d) == 0 and IS % qmv.block(bits_sd) == 0
-        and I % 4 == 0 and IS % 4 == 0 and D % 4 == 0
-        and wr.shape[-2] == I and wr.shape[0] == 2 * scores.shape[-1]
-        and ws.shape[-2] == 2 * IS + 1 and wd.shape[-2] == D and wsd.shape[-2] == D
-        and wr.shape[-1] * 32 // bits_r == D and ws.shape[-1] * 32 // bits_s == D
+        D % qmv.block(bits_r) == 0
+        and D % qmv.block(bits_s) == 0
+        and I % qmv.block(bits_d) == 0
+        and IS % qmv.block(bits_sd) == 0
+        and I % 4 == 0
+        and IS % 4 == 0
+        and D % 4 == 0
+        and wr.shape[-2] == I
+        and wr.shape[0] == 2 * scores.shape[-1]
+        and ws.shape[-2] == 2 * IS + 1
+        and wd.shape[-2] == D
+        and wsd.shape[-2] == D
+        and wr.shape[-1] * 32 // bits_r == D
+        and ws.shape[-1] * 32 // bits_s == D
     )
 
 
@@ -199,17 +216,39 @@ def moe(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared_
     jobs = R * (k * (I // 4) + IS // 4 + 1)
     act, shared_act, gate, weights, idx = _in(
         inputs=[x, scores, wr, sr, br, ws, ss, bs],
-        template=[("T", x.dtype), ("D", D), ("K", k), ("E", E), ("I", I), ("IS", IS),
-                  ("GS_R", gs_r), ("BITS_R", bits_r), ("GS_S", gs_s), ("BITS_S", bits_s)],
-        grid=(((jobs + 1) // 2) * 64, 1, 1), threadgroup=(64, 1, 1),
+        template=[
+            ("T", x.dtype),
+            ("D", D),
+            ("K", k),
+            ("E", E),
+            ("I", I),
+            ("IS", IS),
+            ("GS_R", gs_r),
+            ("BITS_R", bits_r),
+            ("GS_S", gs_s),
+            ("BITS_S", bits_s),
+        ],
+        grid=(((jobs + 1) // 2) * 64, 1, 1),
+        threadgroup=(64, 1, 1),
         output_shapes=[(R, k, I), (R, IS), (R,), (R, k), (R, k)],
         output_dtypes=[x.dtype, x.dtype, x.dtype, mx.float32, mx.uint32],
     )
     jobs = R * (D // 4)
     return _out(
         inputs=[act, shared_act, gate, idx, weights, wd, sd, bd, wsd, ssd, bsd],
-        template=[("T", x.dtype), ("D", D), ("K", k), ("I", I), ("IS", IS),
-                  ("GS_D", gs_d), ("BITS_D", bits_d), ("GS_SD", gs_sd), ("BITS_SD", bits_sd)],
-        grid=(((jobs + 1) // 2) * 64, 1, 1), threadgroup=(64, 1, 1),
-        output_shapes=[(*lead, D)], output_dtypes=[x.dtype],
+        template=[
+            ("T", x.dtype),
+            ("D", D),
+            ("K", k),
+            ("I", I),
+            ("IS", IS),
+            ("GS_D", gs_d),
+            ("BITS_D", bits_d),
+            ("GS_SD", gs_sd),
+            ("BITS_SD", bits_sd),
+        ],
+        grid=(((jobs + 1) // 2) * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(*lead, D)],
+        output_dtypes=[x.dtype],
     )[0]

@@ -12,7 +12,9 @@ from .delta_rule import PAIRWISE
 N_READS = 4
 LANES = 4  # threads per row of the state, as PACKED_LANES[(128, 128)]
 
-_HEADER = PAIRWISE + """
+_HEADER = (
+    PAIRWISE
+    + """
 // MLX's LogAddExp (binary_ops.h), unchanged.
 template <typename T>
 inline T bx_logaddexp(T x, T y) {
@@ -34,6 +36,7 @@ inline T bx_sigmoid(T x) {
     return (x < 0) ? y : 1 - y;
 }
 """
+)
 
 _SOURCE = """
     constexpr int W = K - 1;
@@ -198,15 +201,35 @@ _STEPS = """
             }
         }"""
 
-_INPUTS = ["src", "past", "w", "eps", "q_scale", "k_scale", "z_src", "b_src", "a_src", "A_log", "dt_bias",
-           "state_in", "norm_w", "eps_n"]
+_INPUTS = [
+    "src",
+    "past",
+    "w",
+    "eps",
+    "q_scale",
+    "k_scale",
+    "z_src",
+    "b_src",
+    "a_src",
+    "A_log",
+    "dt_bias",
+    "state_in",
+    "norm_w",
+    "eps_n",
+]
 _kernel = mx.fast.metal_kernel(
-    name="deltanet_step", input_names=_INPUTS, output_names=["out", "state_out", "window", "conv_in"],
-    source=_SOURCE.replace("WRITE_STEPS", ""), header=_HEADER,
+    name="deltanet_step",
+    input_names=_INPUTS,
+    output_names=["out", "state_out", "window", "conv_in"],
+    source=_SOURCE.replace("WRITE_STEPS", ""),
+    header=_HEADER,
 )
 _steps_kernel = mx.fast.metal_kernel(
-    name="deltanet_step_steps", input_names=_INPUTS, output_names=["out", "state_out", "window", "conv_in", "steps"],
-    source=_SOURCE.replace("WRITE_STEPS", _STEPS), header=_HEADER,
+    name="deltanet_step_steps",
+    input_names=_INPUTS,
+    output_names=["out", "state_out", "window", "conv_in", "steps"],
+    source=_SOURCE.replace("WRITE_STEPS", _STEPS),
+    header=_HEADER,
 )
 
 MAX_TOKENS = 8
@@ -215,12 +238,38 @@ MAX_TOKENS = 8
 def fits(S: int, key_dim: int, n_k: int, n_v: int, dk: int, dv: int, kernel: int, dtype, state) -> bool:
     """Whether the kernel takes this call: up to MAX_TOKENS tokens, heads of 128, bf16 or fp16
     activations, a float32 state."""
-    return (1 <= S <= MAX_TOKENS and dk == dv == 128 and key_dim == n_k * dk and n_v % n_k == 0 and kernel >= 2
-            and dtype in (mx.bfloat16, mx.float16) and (state is None or state.dtype == mx.float32))
+    return (
+        1 <= S <= MAX_TOKENS
+        and dk == dv == 128
+        and key_dim == n_k * dk
+        and n_v % n_k == 0
+        and kernel >= 2
+        and dtype in (mx.bfloat16, mx.float16)
+        and (state is None or state.dtype == mx.float32)
+    )
 
 
-def deltanet_step(src, past, conv_w, key_dim, n_k, n_v, d, eps, q_scale, k_scale, z, b, a,
-                  A_log, dt_bias, state, norm_w, eps_n, steps: bool = False):
+def deltanet_step(
+    src,
+    past,
+    conv_w,
+    key_dim,
+    n_k,
+    n_v,
+    d,
+    eps,
+    q_scale,
+    k_scale,
+    z,
+    b,
+    a,
+    A_log,
+    dt_bias,
+    state,
+    norm_w,
+    eps_n,
+    steps: bool = False,
+):
     """src (B, S, >= conv_dim), qkv inputs in its first conv_dim columns; past (B, kernel - 1,
     conv_dim); z, b, a: (array (B, S, .), column offset) each; state (B, n_v, d, d) float32 or
     None. Returns (out (B, S, n_v * d), new state, next window, joined window), plus with steps
@@ -236,14 +285,45 @@ def deltanet_step(src, past, conv_w, key_dim, n_k, n_v, d, eps, q_scale, k_scale
     if steps:
         outs.append((S - 1, B, n_v, d, d))
         dts.append(mx.float32)
-    return tuple((_steps_kernel if steps else _kernel)(
-        inputs=[src, past, conv_w, mx.array([eps], dtype=mx.float32), mx.array([q_scale], dtype=T),
-                mx.array([k_scale], dtype=T), z_src, b_src, a_src, A_log, dt_bias, state, norm_w,
-                mx.array([eps_n], dtype=mx.float32)],
-        template=[("T", T), ("C", conv_dim), ("K", K), ("D", d), ("KEY_DIM", key_dim), ("Hk", n_k), ("Hv", n_v),
-                  ("N_READS", N_READS), ("LANES", LANES), ("SRC_STRIDE", stride),
-                  ("Z_STRIDE", z_src.shape[-1]), ("Z_OFF", z_off), ("B_STRIDE", b_src.shape[-1]), ("B_OFF", b_off),
-                  ("A_STRIDE", a_src.shape[-1]), ("A_OFF", a_off)],
-        grid=(32, d // (32 // LANES), B * n_v), threadgroup=(32, d // (32 // LANES), 1),
-        output_shapes=outs, output_dtypes=dts,
-    ))
+    return tuple(
+        (_steps_kernel if steps else _kernel)(
+            inputs=[
+                src,
+                past,
+                conv_w,
+                mx.array([eps], dtype=mx.float32),
+                mx.array([q_scale], dtype=T),
+                mx.array([k_scale], dtype=T),
+                z_src,
+                b_src,
+                a_src,
+                A_log,
+                dt_bias,
+                state,
+                norm_w,
+                mx.array([eps_n], dtype=mx.float32),
+            ],
+            template=[
+                ("T", T),
+                ("C", conv_dim),
+                ("K", K),
+                ("D", d),
+                ("KEY_DIM", key_dim),
+                ("Hk", n_k),
+                ("Hv", n_v),
+                ("N_READS", N_READS),
+                ("LANES", LANES),
+                ("SRC_STRIDE", stride),
+                ("Z_STRIDE", z_src.shape[-1]),
+                ("Z_OFF", z_off),
+                ("B_STRIDE", b_src.shape[-1]),
+                ("B_OFF", b_off),
+                ("A_STRIDE", a_src.shape[-1]),
+                ("A_OFF", a_off),
+            ],
+            grid=(32, d // (32 // LANES), B * n_v),
+            threadgroup=(32, d // (32 // LANES), 1),
+            output_shapes=outs,
+            output_dtypes=dts,
+        )
+    )

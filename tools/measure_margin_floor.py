@@ -41,17 +41,27 @@ def main():
             a = call(caches[True], x, True)[0, -1].astype(mx.float32)
             b = call(caches[False], x, False)[0, -1].astype(mx.float32)
             top2 = mx.topk(a, 2)
-            d, flip, margin = mx.stack([mx.abs(a - b).max(), (mx.argmax(a) != mx.argmax(b)).astype(mx.float32),
-                                        top2.max() - top2.min()]).tolist()
+            d, flip, margin = mx.stack(
+                [mx.abs(a - b).max(), (mx.argmax(a) != mx.argmax(b)).astype(mx.float32), top2.max() - top2.min()]
+            ).tolist()
             rows.append((d, bool(flip), margin))
         del caches
         mx.clear_cache()
     diffs = sorted(d for d, _, _ in rows)
     flipped = [m for _, f, m in rows if f]
     largest = max(flipped, default=None)
-    print(json.dumps({"positions": len(rows), "max_abs_logit_diff_median": statistics.median(diffs),
-                      "max_abs_logit_diff_p99": diffs[int(0.99 * len(diffs))], "argmax_flips": len(flipped),
-                      "largest_margin_flipped": largest, "allowed_margin": None if largest is None else 2 * largest}))
+    print(
+        json.dumps(
+            {
+                "positions": len(rows),
+                "max_abs_logit_diff_median": statistics.median(diffs),
+                "max_abs_logit_diff_p99": diffs[int(0.99 * len(diffs))],
+                "argmax_flips": len(flipped),
+                "largest_margin_flipped": largest,
+                "allowed_margin": None if largest is None else 2 * largest,
+            }
+        )
+    )
 
 
 if __name__ == "__main__":

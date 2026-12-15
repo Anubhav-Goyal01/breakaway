@@ -5,7 +5,6 @@ rope.cpp's copy of the values past dims. The same fusion as oMLX's attention pre
 qwen4_exp attn_fused.py prep_qk, Apache-2.0).
 """
 
-
 import mlx.core as mx
 import numpy as np
 
@@ -95,8 +94,18 @@ def fits(x: mx.array, D: int, rot: int) -> bool:
     return x.dtype in (mx.bfloat16, mx.float16, mx.float32) and rot % 2 == 0 and 0 < rot <= D and D <= 4096
 
 
-def norm_rope(x: mx.array, w: mx.array, eps: float, offset: mx.array, rot: int, base: float,
-              heads: int, D: int, head_stride: int, first: int = 0) -> mx.array:
+def norm_rope(
+    x: mx.array,
+    w: mx.array,
+    eps: float,
+    offset: mx.array,
+    rot: int,
+    base: float,
+    heads: int,
+    D: int,
+    head_stride: int,
+    first: int = 0,
+) -> mx.array:
     """rope(rms_norm(h, w, eps).transpose(0, 2, 1, 3), rot, base, offset) for the heads h of
     x (1, S, C), read in place: head j of row s is x[0, s, first + j * head_stride : ... + D].
     offset: int32 (1,), the position of row 0. Returns (1, heads, S, D)."""
@@ -104,10 +113,22 @@ def norm_rope(x: mx.array, w: mx.array, eps: float, offset: mx.array, rot: int, 
     tpb = 32 * -(-D // 128)
     log2_base = np.log2(np.float32(base)).astype(np.float32)
     return _kernel(
-        inputs=[x, w, mx.array([eps], mx.float32), offset.astype(mx.int32).reshape(-1)[:1],
-                mx.array([float(log2_base)], mx.float32), mx.array([1.0], mx.float32)],
-        template=[("T", x.dtype), ("D", D), ("ROT", rot), ("TPB", tpb),
-                  ("HEAD_STRIDE", head_stride), ("OFFSET", first)],
+        inputs=[
+            x,
+            w,
+            mx.array([eps], mx.float32),
+            offset.astype(mx.int32).reshape(-1)[:1],
+            mx.array([float(log2_base)], mx.float32),
+            mx.array([1.0], mx.float32),
+        ],
+        template=[
+            ("T", x.dtype),
+            ("D", D),
+            ("ROT", rot),
+            ("TPB", tpb),
+            ("HEAD_STRIDE", head_stride),
+            ("OFFSET", first),
+        ],
         grid=(tpb * heads, S, 1),
         threadgroup=(tpb, 1, 1),
         output_shapes=[(1, heads, S, D)],

@@ -27,7 +27,11 @@ def floor_dir(model_dir) -> Path:
 
     raw = json.loads((Path(model_dir) / "config.json").read_text())
     q = raw.get("quantization") or {}
-    if all(not isinstance(v, (dict, bool)) for v in q.values()) and q.get("bits", 4) == 4 and q.get("group_size", 64) == 64:
+    if (
+        all(not isinstance(v, (dict, bool)) for v in q.values())
+        and q.get("bits", 4) == 4
+        and q.get("group_size", 64) == 64
+    ):
         return DATA
     key = hashlib.sha256(json.dumps(q, sort_keys=True).encode()).hexdigest()[:12]
     return DATA / "floors" / key
@@ -335,11 +339,18 @@ def frozen_reference(model_dir):
     main_f = json.loads((fdir / "noise_floor.json").read_text())
     short_f = json.loads((fdir / "noise_floor_short.json").read_text())
     long_f = json.loads((fdir / "noise_floor_long.json").read_text())
-    assert (a["main"]["prefill"], a["main"]["eval_ids_sha256"]) == (main_f["prefill"], main_f["eval_ids_sha256"]), rec_path
+    assert (a["main"]["prefill"], a["main"]["eval_ids_sha256"]) == (main_f["prefill"], main_f["eval_ids_sha256"]), (
+        rec_path
+    )
     assert (a["short"]["prefill"], a["short"]["end"], a["short"]["eval_ids_sha256"]) == (
-        short_f["prefill"], short_f["end"], short_f["eval_ids_sha256"]), rec_path
+        short_f["prefill"],
+        short_f["end"],
+        short_f["eval_ids_sha256"],
+    ), rec_path
     assert (tuple(a["long"]["windows"]), a["long"]["long_eval_ids_sha256"]) == (
-        LONG_WINDOWS, long_f["long_eval_ids_sha256"]), rec_path
+        LONG_WINDOWS,
+        long_f["long_eval_ids_sha256"],
+    ), rec_path
     out = {}
     for n in FROZEN:
         meta = record["arrays"][n]

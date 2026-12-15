@@ -22,8 +22,10 @@ class RequestError(Exception):
 
 # What the model reads in place of an image or a document block (it reads text only): a
 # client that sends a screenshot or a PDF goes on, and the model can say what it cannot see.
-OMITTED = {"image": "[image omitted: this model reads text only]",
-           "document": "[document omitted: this model reads text only]"}
+OMITTED = {
+    "image": "[image omitted: this model reads text only]",
+    "document": "[document omitted: this model reads text only]",
+}
 
 
 def _text(content, where) -> str:
@@ -119,9 +121,17 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
             elif kind == "tool_use" and role == "assistant":
                 if not isinstance(b.get("input"), dict):
                     raise RequestError(f"{where}.input: expected an object")
-                calls.append({"id": b.get("id"), "type": "function", "function": {"name": b.get("name", ""), "arguments": b["input"]}})
+                calls.append(
+                    {
+                        "id": b.get("id"),
+                        "type": "function",
+                        "function": {"name": b.get("name", ""), "arguments": b["input"]},
+                    }
+                )
             elif kind == "tool_result" and role == "user":
-                results.append({"role": "tool", "tool_call_id": b.get("tool_use_id"), "content": _tool_result_text(b, where)})
+                results.append(
+                    {"role": "tool", "tool_call_id": b.get("tool_use_id"), "content": _tool_result_text(b, where)}
+                )
             else:
                 raise RequestError(f"{where}: block type {kind} is not supported in a {role} message")
         if role == "user":
@@ -203,15 +213,29 @@ class Assembler:
         self.think_end = chat.special.get("</think>")
         self.call_open, self.call_close = chat.special.get("<tool_call>"), chat.special.get("</tool_call>")
         # name -> {parameter: its JSON schema}; None: the request has no tools
-        self.tools = None if not tools else {
-            t["function"]["name"]: {k: v for k, v in (t["function"]["parameters"].get("properties") or {}).items() if isinstance(v, dict)}
-            for t in tools
-        }
+        self.tools = (
+            None
+            if not tools
+            else {
+                t["function"]["name"]: {
+                    k: v
+                    for k, v in (t["function"]["parameters"].get("properties") or {}).items()
+                    if isinstance(v, dict)
+                }
+                for t in tools
+            }
+        )
         # name -> the parameters its schema requires; a call missing one is counted as bad
-        self.required = {} if not tools else {
-            t["function"]["name"]: [k for k in t["function"]["parameters"].get("required") or [] if isinstance(k, str)]
-            for t in tools
-        }
+        self.required = (
+            {}
+            if not tools
+            else {
+                t["function"]["name"]: [
+                    k for k in t["function"]["parameters"].get("required") or [] if isinstance(k, str)
+                ]
+                for t in tools
+            }
+        )
         self.call = None  # ids of a tool call being read
         self.tool_uses = 0
         self.bad_calls = 0  # tool calls that did not parse (left as text) or miss a required parameter
@@ -267,9 +291,18 @@ class Assembler:
         ev = []
         if self.index is None:
             self.index = len(self.content)
-            block = {"type": "thinking", "thinking": "", "signature": ""} if self.kind == "thinking" else {"type": "text", "text": ""}
+            block = (
+                {"type": "thinking", "thinking": "", "signature": ""}
+                if self.kind == "thinking"
+                else {"type": "text", "text": ""}
+            )
             self.content.append(block)
-            ev.append(("content_block_start", {"type": "content_block_start", "index": self.index, "content_block": dict(block)}))
+            ev.append(
+                (
+                    "content_block_start",
+                    {"type": "content_block_start", "index": self.index, "content_block": dict(block)},
+                )
+            )
         self.started = True
         block = self.content[self.index]
         if self.kind == "thinking":
@@ -297,9 +330,18 @@ class Assembler:
         self.content.append(block)
         self.tool_uses += 1
         return [
-            ("content_block_start", {"type": "content_block_start", "index": i, "content_block": {**block, "input": {}}}),
-            ("content_block_delta", {"type": "content_block_delta", "index": i,
-                                     "delta": {"type": "input_json_delta", "partial_json": json.dumps(args, ensure_ascii=False)}}),
+            (
+                "content_block_start",
+                {"type": "content_block_start", "index": i, "content_block": {**block, "input": {}}},
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": i,
+                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(args, ensure_ascii=False)},
+                },
+            ),
             ("content_block_stop", {"type": "content_block_stop", "index": i}),
         ]
 
