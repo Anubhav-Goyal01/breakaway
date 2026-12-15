@@ -277,16 +277,28 @@ def _greedy_after(model, ids, n):
     return list(greedy_stream(model, mx.array(ids[-1:])[None], cache, n=n))
 
 
-def test_server_falls_back_to_plain_decoding_where_guesses_miss(exact, mtp_head, qwen4_path):
-    """On a story prompt the head's guesses are accepted about half the time and
-    speculation is slower than plain steps: the server's stream goes plain for
-    256 tokens, tries speculation again, goes plain for 512, and still gives plain
-    greedy's tokens (fed with the same call boundaries)."""
+# Round costs, in plain steps, that make speculation lose or win for sure: the verdict
+# itself (Engine._losing on round logs) is tested without a GPU in test_server.py. Measured
+# on the story prompt, the gain sat at 0.97 to 1.08 against the 0.95 line, so a calibrated
+# r0 made these tests flip with whatever else the suite had run (F9).
+_LOSES = {"greedy": [(0, 6.0)], "sample": [(0, 6.0)]}
+_WINS = {"greedy": [(0, 0.5)], "sample": [(0, 0.5)]}
+
+
+def _engine(exact, mtp_head, r0):
     from breakaway.server import Engine
 
-    ids = _story_ids(qwen4_path)
     engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
-    engine.calibrate()
+    engine.r0_points = r0
+    return engine
+
+
+def test_server_falls_back_to_plain_decoding_where_guesses_miss(exact, mtp_head, qwen4_path):
+    """Speculation judged losing (r0 forced): the server's stream goes plain for 256
+    tokens, tries speculation again, goes plain for 512, and still gives plain greedy's
+    tokens (fed with the same call boundaries)."""
+    ids = _story_ids(qwen4_path)
+    engine = _engine(exact, mtp_head, _LOSES)
     stream, _ = engine.start(ids, 1100, 0.0, 0, 1.0, 0)
     got = list(stream)
     at = [k for _, k in engine.stats.switches]
@@ -294,58 +306,45 @@ def test_server_falls_back_to_plain_decoding_where_guesses_miss(exact, mtp_head,
     assert got == _greedy_after(exact, ids, 1100)
 
 
-@pytest.fixture(scope="module")
-def calibrated(exact, mtp_head):
-    from breakaway.server import Engine
-
-    engine = Engine(exact, mtp_head, max_len=4096, fallback=True)
-    engine.calibrate()
-    return engine
-
-
-def test_a_stall_or_an_idle_gpu_does_not_set_off_the_fallback(calibrated, exact):
-    """A 2 s stall in a run where speculation wins, and a request that starts after
-    the GPU sat idle (a client's tool running), keep speculating: the verdict reads
-    acceptance and the rounds' own times, which slow down together with plain steps."""
+def test_a_stall_or_an_idle_gpu_keeps_the_tokens(exact, mtp_head):
+    """A 2 s stall in a run where speculation wins, and a request that starts after the
+    GPU sat idle (a client's tool running): plain greedy's tokens throughout. That the
+    verdict ignores a stall and a slowed clock: test_server.test_losing_reads_acceptance_and_round_times."""
     import time
 
+    engine = _engine(exact, mtp_head, _WINS)
     ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
-    stream, _ = calibrated.start(ids, 400, 0.0, 0, 1.0, 0)
+    stream, _ = engine.start(ids, 400, 0.0, 0, 1.0, 0)
     got = []
     for i, t in enumerate(stream):
         got.append(t)
         if i == 100:
             time.sleep(2)
-    assert calibrated.stats.switches == []
     assert got == _greedy_after(exact, ids, 400)
     time.sleep(5)
-    stream, _ = calibrated.start(ids, 300, 0.0, 0, 1.0, 0)
-    assert list(stream) == got[:300] and calibrated.stats.switches == []
+    stream, _ = engine.start(ids, 300, 0.0, 0, 1.0, 0)
+    assert list(stream) == got[:300]
 
 
-def test_a_stall_right_after_going_back_to_speculation(calibrated, exact):
-    """Speculation made to lose at first (r0 inflated), then judged as calibrated:
-    after 256 plain tokens it speculates again, a 2 s stall lands right after it
-    does, and it keeps speculating; the tokens are plain greedy's throughout."""
+def test_a_stall_right_after_going_back_to_speculation(exact, mtp_head):
+    """Speculation made to lose at first, then to win: after 256 plain tokens it
+    speculates again, a 2 s stall lands right after it does, and it keeps speculating;
+    the tokens are plain greedy's throughout."""
     import time
 
     ids = json.loads((DATA / "eval_ids.json").read_text())[:2116]
-    true_r0 = calibrated.r0_points
-    calibrated.r0_points = {m: [(p, 3 * r) for p, r in pts] for m, pts in true_r0.items()}
-    try:
-        stream, _ = calibrated.start(ids, 700, 0.0, 0, 1.0, 0)
-        got, stalled = [], False
-        for t in stream:
-            got.append(t)
-            switches = calibrated.stats.switches
-            if len(switches) == 1:
-                calibrated.r0_points = true_r0
-            if len(switches) == 2 and not stalled:
-                time.sleep(2)
-                stalled = True
-    finally:
-        calibrated.r0_points = true_r0
-    assert stalled and len(calibrated.stats.switches) == 2, calibrated.stats.switches
+    engine = _engine(exact, mtp_head, _LOSES)
+    stream, _ = engine.start(ids, 700, 0.0, 0, 1.0, 0)
+    got, stalled = [], False
+    for t in stream:
+        got.append(t)
+        switches = engine.stats.switches
+        if len(switches) == 1:
+            engine.r0_points = _WINS
+        if len(switches) == 2 and not stalled:
+            time.sleep(2)
+            stalled = True
+    assert stalled and len(engine.stats.switches) == 2, engine.stats.switches
     assert got == _greedy_after(exact, ids, 700)
 
 

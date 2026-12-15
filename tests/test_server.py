@@ -284,13 +284,13 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
 
 @pytest.fixture(scope="module")
 def server(qwen4, head, qwen4_path):
-    from breakaway.server import Engine, serve
+    from breakaway.server import Engine, serve, stop
 
     args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8, verbose=False)
     srv = serve(args, make_engine=lambda: Engine(qwen4, head, 8192))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
-    srv.shutdown()
+    stop(srv)  # the worker and its two-slot engine too, not only the HTTP side (F9)
 
 
 def _post(url, body):
@@ -1134,3 +1134,72 @@ def test_the_logged_peak_starts_after_loading():
     threading.Thread(target=worker, args=(load, queue.Queue(), ready, set()), daemon=True).start()
     assert ready["event"].wait(30) and "error" not in ready
     assert mx.get_peak_memory() < mx.get_active_memory() + 200e6
+
+
+def _judged(times, oks, r0=1.6):
+    """Engine._losing over a synthetic round log (no model, no GPU): the rounds at
+    which it checked, with the gain it read, and the round it first said losing (None:
+    never)."""
+    from breakaway import speculative as sp
+    from breakaway.server import Engine
+
+    engine = Engine.__new__(Engine)
+    engine.r0 = lambda at, mode: r0
+    stats = sp.Stats(round_log=[(0.0, True)])
+    losing = engine._losing(0, "greedy", stats)
+    t, checks = 0.0, []
+    for i, (dt, ok) in enumerate(zip(times, oks)):
+        t += dt
+        stats.round_log.append((t, ok))
+        losing.gain = None
+        lost = losing()
+        if losing.gain is not None:
+            checks.append((i + 1, losing.gain))
+        if lost:
+            return checks, i + 1
+    return checks, None
+
+
+def _rounds(n, every_miss, ok_s=0.020, miss_s=0.024):
+    """n rounds, every `every_miss`-th rejected; a round after an acceptance takes
+    ok_s, after a rejection miss_s."""
+    oks = [i % every_miss != every_miss - 1 for i in range(n)]
+    return [miss_s if not prev else ok_s for prev in [True] + oks[:-1]], oks
+
+
+def test_losing_waits_for_a_window_then_checks_every_16_rounds():
+    """F9: no verdict before 64 rounds of the stretch, then one every 16."""
+    times, oks = _rounds(200, 10)
+    checks, lost = _judged(times, oks)
+    assert lost is None and [i for i, _ in checks] == [65, 81, 97, 113, 129, 145, 161, 177, 193]
+
+
+def test_losing_reads_acceptance_and_round_times():
+    """F9, the fallback tests' verdicts without a GPU: a = 0.9 with rounds of 1.6 plain
+    steps wins (gain ~1.16); a = 0.5 with a 30% dearer round after a miss loses at the
+    first check (~0.82); a 2 s stall or every round 3x slower changes no gain."""
+    times, oks = _rounds(200, 10)
+    checks, lost = _judged(times, oks)
+    assert lost is None and all(g > 1.1 for _, g in checks)
+    assert _judged(*_rounds(200, 2, miss_s=0.026))[1] == 65
+    stalled = list(times)
+    stalled[100] += 2.0
+    assert _judged(stalled, oks) == (checks, None)
+    slow = _judged([3 * t for t in times], oks)
+    assert slow[1] is None and all(abs(g - h) < 1e-9 for (_, g), (_, h) in zip(slow[0], checks))
+
+
+@pytest.mark.parametrize("side, lost", [(0.99, 65), (1.01, None)])
+def test_losing_at_the_line(side, lost):
+    """F9: the switch line is gain < 0.95, exactly. One check (65 rounds); r0 set so the
+    gain lands 1% under or over the line (the gain is proportional to 1 / r0)."""
+    from breakaway.speculative import round_gain
+
+    times, oks = _rounds(65, 10)
+    log, t = [(0.0, True)], 0.0
+    for dt, ok in zip(times, oks):
+        t += dt
+        log.append((t, ok))
+    g1 = round_gain(log[-65:], 1.0)
+    checks, got = _judged(times, oks, r0=g1 / (0.95 * side))
+    assert len(checks) == 1 and abs(checks[0][1] - 0.95 * side) < 1e-9 and got == lost
