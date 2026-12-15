@@ -254,14 +254,14 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
 
     engine = PrefixCache(qwen4, head, max_len=8192)
     first = _ids(chat, "Name three rivers in Europe.", enable_thinking=False)
-    stream, hit = engine.start(first, 40, 0.0, 0, 1.0, 0)
+    stream, hit = engine.start(first, 40, None, 0)
     reply = list(stream)
     stream.close()
     assert hit == 0
     second = chat.encode([{"role": "user", "content": "Name three rivers in Europe."},
                           {"role": "assistant", "content": chat.decode(reply)},
                           {"role": "user", "content": "And in Asia?"}], enable_thinking=False)
-    stream, hit = engine.start(second, 24, 0.0, 0, 1.0, 0)
+    stream, hit = engine.start(second, 24, None, 0)
     warm = list(stream)
     stream.close()
     assert hit == len(first) - 1  # the previous prompt, not the reply (re-rendered)
@@ -270,7 +270,7 @@ def test_prefix_cache_restores_what_feeding_gives(qwen4, head, chat):
     engine._restore(engine.empty)
     _, pending = sp.feed(qwen4, head, mx.array(first[:hit])[None], engine.cache, engine.head_cache)
     engine.entries.append(_Entry(tuple(first[:hit]), qwen4.snapshot(engine.cache), head.snapshot(engine.head_cache), pending))
-    stream, hit2 = engine.start(second, 24, 0.0, 0, 1.0, 0)
+    stream, hit2 = engine.start(second, 24, None, 0)
     cold = list(stream)
     stream.close()
     assert hit2 == hit
@@ -379,10 +379,10 @@ def test_prefix_cache_reuses_a_shared_start(qwen4, head, chat):
     ids = eval_ids()
     a, b = ids[:100], ids[:70] + ids[200:230]
     engine = PrefixCache(qwen4, head, max_len=4096, chunk=32)
-    s, hit = engine.start(a, 8, 0.0, 0, 1.0, 0)
+    s, hit = engine.start(a, 8, None, 0)
     list(s)
     assert hit == 0 and [len(e.ids) for e in engine.entries] == [32, 64, 96, 99]
-    s, hit = engine.start(b, 24, 0.0, 0, 1.0, 0)
+    s, hit = engine.start(b, 24, None, 0)
     got = list(s)
     assert hit == 64  # the first 70 tokens are shared; 96 and 99 were the other prompt's
     assert [e.ids for e in engine.entries] == [tuple(b[:n]) for n in (32, 64, 96, 99)]
@@ -566,10 +566,10 @@ def test_prefix_cache_evicts_turn_ends_before_chunk_snapshots(qwen4):
     ids = eval_ids()
     engine = PrefixCache(qwen4, None, max_len=4096, snapshots=3, chunk=32)
     for n in (40, 50, 70):  # one conversation growing: ends at 39, 49, 69; multiples 32, 64
-        list(engine.start(ids[:n], 1, 0.0, 0, 1.0, 0)[0])
+        list(engine.start(ids[:n], 1, None, 0)[0])
     assert [len(e.ids) for e in engine.entries] == [32, 64, 69]
     engine = PrefixCache(qwen4, None, max_len=4096, snapshots=0, chunk=32)
-    list(engine.start(ids[:40], 1, 0.0, 0, 1.0, 0)[0])
+    list(engine.start(ids[:40], 1, None, 0)[0])
     assert engine.entries == []
 
 
@@ -584,7 +584,7 @@ def test_a_side_request_leaves_the_conversation_warm(qwen4, head, slots):
     ids = eval_ids()
     engine = PrefixCache(qwen4, head, max_len=4096, slots=slots)
     for prompt, want_hit, want_slot in ((ids[:300], 0, 0), (ids[1000:1200], 0, 1), (ids[:450], 299, 0)):
-        s, hit = engine.start(prompt, 8, 0.0, 0, 1.0, 0)
+        s, hit = engine.start(prompt, 8, None, 0)
         list(s)
         s.close()
         if slots == 2:
@@ -628,7 +628,7 @@ def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
     main, sub = ids[:900], ids[:128] + ids[1500:1700]
     late = ids[:960] + ids[2000:2100]  # leaves the conversation at 960 (a chunk multiple): loses 39 cached tokens
     for prompt, want_hit, want_slot in ((main, 0, 0), (sub, 0, 1), (ids[:1000], 899, 0), (late, 960, 0)):
-        s, hit = engine.start(prompt, 4, 0.0, 0, 1.0, 0)
+        s, hit = engine.start(prompt, 4, None, 0)
         list(s)
         s.close()
         assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
@@ -684,18 +684,18 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
     engine = PrefixCache(qwen4, head, max_len=4096)
     # Up to 90 tokens no pick after the cut is a near tie that the order of rounds could flip.
     N = 90
-    s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+    s, _ = engine.start(ids, N, None, 0)
     whole = list(s)
     s.close()
     for fed in (0, 1, 7):
-        s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+        s, _ = engine.start(ids, N, None, 0)
         got = []
         for t in s:
             got.append(t)
             if len(got) == 40:
                 break
         s.close()
-        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, 0.0, 0, 1.0, 0)
+        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, None, 0)
         assert tail is not None
         resumed = got + whole[40 : 40 + fed] + list(tail)
         assert len(resumed) == len(whole), fed
@@ -719,18 +719,18 @@ def test_resume_without_the_head_goes_on_exactly(qwen4_with):
     ids = eval_ids()[:700]
     engine = PrefixCache(exact, None, max_len=4096)
     N = 90
-    s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+    s, _ = engine.start(ids, N, None, 0)
     whole = list(s)
     s.close()
     for fed in (1, 3, 0):  # the double feed is checked first
-        s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+        s, _ = engine.start(ids, N, None, 0)
         got = []
         for t in s:
             got.append(t)
             if len(got) == 40:
                 break
         s.close()
-        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, 0.0, 0, 1.0, 0)
+        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, None, 0)
         if fed == 0:
             assert tail is None
             continue
@@ -752,18 +752,18 @@ def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with, mtp_path):
     ids = eval_ids()[:700]
     engine = PrefixCache(exact, load_mtp(exact, mtp_path, bits=4), max_len=4096)
     N = 90
-    s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+    s, _ = engine.start(ids, N, None, 0)
     whole = list(s)
     s.close()
     for fed in (0, 1, 3):
-        s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+        s, _ = engine.start(ids, N, None, 0)
         got = []
         for t in s:
             got.append(t)
             if len(got) == 40:
                 break
         s.close()
-        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, 0.0, 0, 1.0, 0)
+        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, None, 0)
         assert tail is not None
         assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
 
@@ -799,13 +799,13 @@ def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
 
     ids = eval_ids()
     engine = PrefixCache(qwen4, head, max_len=4096, snapshots=6, chunk=64, slots=1)
-    s, _ = engine.start(ids[:1500], 2, 0.0, 0, 1.0, 0)
+    s, _ = engine.start(ids[:1500], 2, None, 0)
     list(s)
     s.close()
     lens = sorted(len(e.ids) for e in engine.entries)
     assert len(lens) == 6 and lens[0] == 64 and lens[-1] == 1499, lens
     assert max(b - a for a, b in zip(lens, lens[1:])) <= 2 * 1499 // 5, lens  # spread, not bunched at the end
-    s, hit = engine.start(ids[:700] + ids[2000:2100], 2, 0.0, 0, 1.0, 0)
+    s, hit = engine.start(ids[:700] + ids[2000:2100], 2, None, 0)
     list(s)
     s.close()
     assert 700 - hit <= 2 * 1499 // 5 and hit > 0, (hit, lens)
@@ -823,13 +823,13 @@ def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
     # The conversation; an unrelated short request; another (the short slot again,
     # not the conversation's); the conversation goes on, still warm.
     for prompt, n, want_slot in ((ids[:1200], 4, 0), (ids[1300:1600], 4, 1), (ids[1600:2000], 4, 1), (ids[:1250], 4, 0)):
-        s, _ = engine.start(prompt, n, 0.0, 0, 1.0, 0)
+        s, _ = engine.start(prompt, n, None, 0)
         list(s)
         s.close()
         assert engine.last["slot"] == want_slot, (len(prompt), engine.last)
     assert engine.last["hit"] == 1199
     # Fits the prompt but not prompt + reply: stays long.
-    s, _ = engine.start(ids[1300:1700], 200, 0.0, 0, 1.0, 0)
+    s, _ = engine.start(ids[1300:1700], 200, None, 0)
     list(s)
     s.close()
     assert engine.last["slot"] == 0
@@ -854,12 +854,12 @@ def test_a_pinned_snapshot_at_the_system_prompt_end_is_kept(qwen4, head):
 
     ids = eval_ids()
     engine = PrefixCache(qwen4, head, max_len=4096, snapshots=3, chunk=64, slots=1)
-    s, _ = engine.start(ids[:1500], 2, 0.0, 0, 1.0, 0, pin=301)
+    s, _ = engine.start(ids[:1500], 2, None, 0, pin=301)
     list(s)
     s.close()
     lens = [len(e.ids) for e in engine.entries]
     assert 301 in lens and len([n for n in lens if n != 301]) == 3, lens
-    s, hit = engine.start(ids[:301] + ids[2000:2200], 2, 0.0, 0, 1.0, 0, pin=301)
+    s, hit = engine.start(ids[:301] + ids[2000:2200], 2, None, 0, pin=301)
     list(s)
     s.close()
     assert hit == 301
@@ -876,7 +876,7 @@ def test_a_rewind_stays_in_its_slot(qwen4, head):
     side = ids[1000:1100]  # an unrelated request (another start): takes the other slot
     # The conversation is the most recent: the other slot is the least recently used.
     for prompt, want_hit, want_slot in ((ids[:1500], 0, 0), (side, 0, 1), (ids[:1510], 1499, 0), (ids[:900] + ids[2000:2050], 896, 0)):
-        s, hit = engine.start(prompt, 4, 0.0, 0, 1.0, 0)
+        s, hit = engine.start(prompt, 4, None, 0)
         list(s)
         s.close()
         assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
@@ -899,7 +899,7 @@ def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4
     engine = PrefixCache(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=8, held_cap=3072)
 
     def run(prompt, eng=engine, n=4):
-        s, hit = eng.start(prompt, n, 0.0, 0, 1.0, 0, pin=301 if prompt[:301] == ids[:301] else None, reserve=n)
+        s, hit = eng.start(prompt, n, None, 0, pin=301 if prompt[:301] == ids[:301] else None, reserve=n)
         out = list(s)
         s.close()
         return hit, out
@@ -943,7 +943,7 @@ class _FakeEngine:
             raise RuntimeError("numbers failed")
         return {"slot": 0, "hit": 0}
 
-    def start(self, ids, n, temperature, top_k, top_p, seed, pin=None, reserve=None, cancel=None):
+    def start(self, ids, n, sampling, seed, pin=None, reserve=None, cancel=None):
         self.calls += 1
         if self.hold:
             self.hold = False
@@ -1127,9 +1127,9 @@ def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
     ids = chat.encode([{"role": "user", "content": "word " * 900}])
     cancel = threading.Event()
     cancel.set()
-    stream, hit = engine.start(ids, 8, 0.0, 0, 1.0, 0, cancel=cancel)
+    stream, hit = engine.start(ids, 8, None, 0, cancel=cancel)
     assert stream is None and hit == 0 and not engine.entries
-    stream, hit = engine.start(ids, 8, 0.0, 0, 1.0, 0)  # the engine is still usable
+    stream, hit = engine.start(ids, 8, None, 0)  # the engine is still usable
     assert next(stream) is not None
     stream.close()
 
@@ -1140,7 +1140,7 @@ def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, hea
 
     engine = PrefixCache(qwen4, head, 4096, chunk=256, slots=1)
     warm = chat.encode([{"role": "user", "content": "word " * 900}])
-    stream, _ = engine.start(warm, 4, 0.0, 0, 1.0, 0)
+    stream, _ = engine.start(warm, 4, None, 0)
     list(stream)
     state = lambda: (engine.clock, [s.used for s in engine.slots], [e.ids for e in engine.entries],
                      [len(s.entries) for s in engine.slots], engine.cache.position)
@@ -1148,7 +1148,7 @@ def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, hea
     other = chat.encode([{"role": "user", "content": "other " * 3000}])  # would need the room the warm one holds
     cancel = threading.Event()
     cancel.set()
-    assert engine.start(other, 8, 0.0, 0, 1.0, 0, cancel=cancel) == (None, 0)
+    assert engine.start(other, 8, None, 0, cancel=cancel) == (None, 0)
     assert state() == before
 
 

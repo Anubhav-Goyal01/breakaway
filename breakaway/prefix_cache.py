@@ -179,9 +179,9 @@ class PrefixCache:
         if self.head:
             self.head.restore(self.head_cache, e.head)
 
-    def start(self, ids: list, n: int, temperature: float, top_k: int, top_p: float, seed: int, pin: int | None = None,
-              reserve: int | None = None, cancel=None):
-        """A token stream for the reply to ids, and how many prompt tokens came from the prefix cache."""
+    def start(self, ids: list, n: int, sampling, seed: int, pin: int | None = None, reserve: int | None = None,
+              cancel=None):
+        """A token stream for the reply to ids (sampling None: greedy), and how many prompt tokens came from the cache."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
@@ -233,9 +233,9 @@ class PrefixCache:
             self.entries.append(_Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin))
             a = b
         self._evict()
-        return self._stream(x[:, P - 1 :], n, temperature, top_k, top_p, seed, pending), hit
+        return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
 
-    def resume(self, position: int, tokens: list, n: int, temperature: float, top_k: int, top_p: float, seed: int):
+    def resume(self, position: int, tokens: list, n: int, sampling, seed: int):
         """A stream that goes on from where the last one was closed, feeding `tokens` first; None if it can't."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
@@ -258,12 +258,11 @@ class PrefixCache:
                 prefill(self.model, x[:, :-1], self.cache, self.chunk)
         elif self.head:
             pending = self.stats.pending
-        return self._stream(x[:, -1:], n, temperature, top_k, top_p, seed, pending)
+        return self._stream(x[:, -1:], n, sampling, seed, pending)
 
-    def _stream(self, last, n: int, temperature: float, top_k: int, top_p: float, seed: int, pending):
+    def _stream(self, last, n: int, sampling, seed: int, pending):
         from breakaway import speculative as sp
 
-        sampling = sp.Sampling(temperature, top_k, top_p) if temperature > 0 else None
         if not self.head:
             if sampling:
                 return sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n)

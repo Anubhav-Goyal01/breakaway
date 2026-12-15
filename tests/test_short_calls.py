@@ -292,9 +292,9 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head):
         tokens = list(speculative_greedy_stream(exact, mtp_head, x[:, 39:], cache, head_cache, stats=want, n=48, pending=pending))
         engine = PrefixCache(exact, mtp_head, max_len=4096)
         if first:
-            s, _ = engine.start(first, 32, 0.0, 0, 1.0, 0)
+            s, _ = engine.start(first, 32, None, 0)
             list(s)
-        s, hit = engine.start(ids, 48, 0.0, 0, 1.0, 0)
+        s, hit = engine.start(ids, 48, None, 0)
         assert hit == (23 if first else 0)
         assert list(s) == tokens
         assert (engine.stats.rounds, engine.stats.accepted) == (want.rounds, want.accepted) and want.accepted > 0
@@ -349,7 +349,7 @@ def test_the_server_at_depth_2_emits_plain_greedys_tokens(exact, mtp_head):
 
     engine = PrefixCache(exact, mtp_head, max_len=4096, depth=2)
     ids = eval_ids()[:2116]
-    stream, _ = engine.start(ids, 96, 0.0, 0, 1.0, 0)
+    stream, _ = engine.start(ids, 96, None, 0)
     assert list(stream) == _greedy_after(exact, ids, 96)
 
 

@@ -36,9 +36,7 @@ LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 class Job:
     ids: list
     n: int
-    temperature: float
-    top_k: int
-    top_p: float
+    sampling: object  # speculative.Sampling, or None for greedy
     seed: int
     # After think_budget tokens with no think_end, think_close is fed and the reply goes on:
     # Qwen's documented way to cap thinking. None: no budget.
@@ -82,8 +80,8 @@ def _run_job(engine, job, eos: set) -> None:
         try:
             # Hold room for the thinking budget and some answer, not the client's max_tokens.
             reserve = job.think_budget + 2048 if job.think_budget else None
-            stream, hit = engine.start(job.ids, job.n, job.temperature, job.top_k, job.top_p, job.seed, pin=job.pin,
-                                       reserve=reserve, cancel=job.cancel)
+            stream, hit = engine.start(job.ids, job.n, job.sampling, job.seed, pin=job.pin, reserve=reserve,
+                                       cancel=job.cancel)
             job.events.put(("start", hit))
             thinking = job.think_budget is not None
             while stream is not None:
@@ -115,10 +113,10 @@ def _run_job(engine, job, eos: set) -> None:
                     break
                 t0 = time.perf_counter()
                 stream = engine.resume(len(job.ids) + len(out), [out[-len(job.think_close) - 1], *job.think_close], left,
-                                       job.temperature, job.top_k, job.top_p, job.seed + 1)
+                                   job.sampling, job.seed + 1)
                 if stream is None:  # the live cache can't be trusted: reread from the last snapshot
-                    stream, hit2 = engine.start(job.ids + out, left, job.temperature, job.top_k, job.top_p, job.seed + 1,
-                                                reserve=2048, cancel=job.cancel)
+                    stream, hit2 = engine.start(job.ids + out, left, job.sampling, job.seed + 1, reserve=2048,
+                                                cancel=job.cancel)
                     think["think_resume_hit"] = hit2
                 think["think_resume_s"] = round(time.perf_counter() - t0, 3)
         except Exception as e:  # noqa: BLE001 - reported to the request
@@ -304,6 +302,8 @@ class Handler(BaseHTTPRequestHandler):
         return min(given) if given else None
 
     def _messages(self, body: dict) -> None:
+        from breakaway.speculative import Sampling
+
         chat_format = self.server.chat
         chat, options = to_chat(body, getattr(self.server, "default_effort", None))
         max_tokens = body.get("max_tokens")
@@ -332,7 +332,8 @@ class Handler(BaseHTTPRequestHandler):
         n = min(max_tokens, room)
         thinking = ids[-1] == chat_format.special.get("<think>")
         budget = self._think_budget(budget)
-        job = Job(ids, n, temperature, top_k, top_p, secrets.randbits(31))
+        sampling = Sampling(temperature, top_k, top_p) if temperature > 0 else None
+        job = Job(ids, n, sampling, secrets.randbits(31))
         # The system prompt and tools end where the second turn starts.
         starts = [i for i, t in enumerate(ids[:65536]) if t == chat_format.special.get("<|im_start|>")][:2]
         job.pin = starts[1] if len(starts) == 2 else None
