@@ -111,6 +111,7 @@ def test_stale_snapshot_is_refused():
     model.forward(TOKENS[:, 6:10], cache)  # rewrites positions 3..6
     with pytest.raises(ValueError, match="stale"):
         model.restore(cache, late)
+    model.restore(cache, early)  # still fine
 
 
 def test_cache_full_and_unallocated_state_are_errors():

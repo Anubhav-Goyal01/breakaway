@@ -293,19 +293,6 @@ def test_snapshot_restore_replays_exactly(qwen4, plain, ids, compiled):
         assert mx.array_equal(a, b).item()
 
 
-def test_stale_snapshot_is_refused(qwen4, ids):
-    cache = qwen4.make_cache(128)
-    qwen4.forward(ids[:, :30], cache)
-    early = qwen4.snapshot(cache)
-    qwen4.forward(ids[:, 30:50], cache)
-    late = qwen4.snapshot(cache)
-    qwen4.restore(cache, early)
-    qwen4.forward(ids[:, 60:90], cache)  # rewrites positions 30-59
-    with pytest.raises(ValueError, match="stale"):
-        qwen4.restore(cache, late)
-    qwen4.restore(cache, early)  # still fine
-
-
 def test_cache_full_is_an_error(qwen4, ids):
     cache = qwen4.make_cache(16)
     qwen4.forward(ids[:, :16], cache)
