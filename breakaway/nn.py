@@ -9,6 +9,7 @@ checkpoint on load; they are never materialized.
 """
 
 import functools
+import os
 import math
 
 import mlx.core as mx
@@ -64,6 +65,23 @@ def same_quantization(modules) -> bool:
     return len({(m.group_size, m.bits) for m in modules}) == 1
 
 
+# One-row products through kernels/qmv_narrow (same bits as quantized_matmul, more
+# threadgroups): 1 output row per simdgroup up to 4,096 rows, 2 above, MLX's own
+# kernel past 32,768 (the vocabulary head already streams at full speed).
+NARROW = os.environ.get("BREAKAWAY_QMV_NARROW", "0") == "1"
+
+
+def qmatmul(x: mx.array, w: mx.array, scales: mx.array, biases, group_size: int, bits: int) -> mx.array:
+    """mx.quantized_matmul(x, w, scales, biases, transpose=True), one-row calls narrow-tiled."""
+    if NARROW and x.size == x.shape[-1] and w.shape[0] <= 32768:
+        from breakaway.kernels import qmv_narrow
+
+        nr = 1 if w.shape[0] <= 4096 else 2
+        if qmv_narrow.fits(x, w, scales, biases, bits, group_size, nr):
+            return qmv_narrow.matmul(x, w, scales, biases, bits, group_size, nr)
+    return mx.quantized_matmul(x, w, scales, biases, transpose=True, group_size=group_size, bits=bits)
+
+
 class QLinear(nn.Module):
     """y = x @ W.T for a quantized W of shape (out_dims, in_dims). No bias term."""
 
@@ -76,10 +94,7 @@ class QLinear(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         if one_row_at_a_time() and x.ndim >= 2 and x.shape[-2] > 1:
             return mx.concatenate([self(mx.contiguous(x[..., i : i + 1, :])) for i in range(x.shape[-2])], axis=-2)
-        return mx.quantized_matmul(
-            x, self.weight, self.scales, self.biases,
-            transpose=True, group_size=self.group_size, bits=self.bits,
-        )
+        return qmatmul(x, self.weight, self.scales, self.biases, self.group_size, self.bits)
 
 
 @functools.lru_cache(maxsize=64)
