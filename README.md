@@ -8,12 +8,12 @@ This is an early release. It has been tested on one Mac, an M5 Pro with 48 GB of
 27.2. [RAM tiers: the smallest Mac expected to work, from the release run.] Setting it up needs
 about 70 GB of free disk space, and about 34 GB stays in use afterwards.
 
-Qwen4-35B-A3B is a mixture-of-experts model. All 35B parameters must fit in memory, but each token
-uses only about 3B of them, so it decodes fast for its size. breakaway has its own GPU kernels for
-the model's layers. With `--mtp`, it also uses the model's MTP (multi-token prediction) head for
-speculative decoding: the head drafts the next token, and the main model verifies the draft in the
-same forward pass as its own token. The server keeps the prompt cache of two conversations, so a
-follow-up request only processes its new tokens.
+Qwen4-35B-A3B is large, but for each token (a word or part of one) it uses only about 3B of its 35B
+parameters, so it runs fast for its size. breakaway adds its own GPU code for the model's layers.
+With `--mtp` it also uses a small extra layer that ships with the model, the MTP head, to guess the
+next token. The full model checks the guess while it works on its own token, so a right guess comes
+almost free. This is called speculative decoding. The server also remembers the last two
+conversations, so a follow-up request only processes what is new.
 
 [One decode number against oMLX and mlx-lm on the same weights, from the release run, linked to
 Speed. If oMLX is faster, say so here.]
@@ -67,8 +67,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local \
 ANTHROPIC_MODEL=qwen4 ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4 \
 ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4 ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 \
 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \
-CLAUDE_CODE_EFFORT_LEVEL=low CLAUDE_CODE_SUBAGENT_EFFORT=low \
-CLAUDE_CODE_ATTRIBUTION_HEADER=0 claude
+CLAUDE_CODE_EFFORT_LEVEL=low CLAUDE_CODE_SUBAGENT_EFFORT=low claude
 ```
 
 Point every model alias at qwen4. Otherwise a subagent that asks for sonnet or opus sends a Claude
@@ -76,10 +75,8 @@ model name, and Claude Code sizes its context for that model instead of for this
 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` must not be larger than the server's `--max-len`, which is 65,536
 by default.
 
-Claude Code sends an effort level with every request, high unless you set it. At low effort the
-model thinks less, and that is how my Claude Code sessions were run. Claude Code also puts a header
-at the start of the prompt that changes with every request. That defeats the server's prompt cache,
-so `CLAUDE_CODE_ATTRIBUTION_HEADER=0` turns it off.
+Claude Code asks for high effort unless you set it. At higher effort the model thinks longer, so each
+turn takes longer. My Claude Code sessions ran at low effort.
 
 ## Speed
 
