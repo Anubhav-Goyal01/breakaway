@@ -62,7 +62,7 @@ _SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint S = threadgroups_per_grid.y;  // rows: a runtime value, so each call length reuses one kernel (MLX hashes template args into the source)
+    const uint S = threadgroups_per_grid.y;  // at run time, so each call length reuses one kernel
     device T* o = out + (size_t(head) * S + row) * D;
     float L = scale[0] * static_cast<float>(offset[0] + int(row));
     for (int c = lid; c < D; c += TPB) {

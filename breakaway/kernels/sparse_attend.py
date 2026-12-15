@@ -25,8 +25,7 @@ _PASS1 = """
     const int q_batch_head_idx = batch_idx * num_q_heads + q_head_idx;
     const int o_offset = q_batch_head_idx;  // one query a head
     const uint simd_lid = thread_index_in_simdgroup;
-    // Cache rows and selection length at run time: as template values each new cache size or
-    // selection length (it grows with the context up to the budget) compiled a new kernel.
+    // At run time, so every cache size and selection length shares one kernel.
     const int ROWS = int(keys_shape[2]);
     const int N = int(tok_shape[2]);
 

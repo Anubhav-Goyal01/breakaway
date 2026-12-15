@@ -7,11 +7,8 @@ argsort order (largest first, ties by lower index), then MLX's softmax_single_ro
 import mlx.core as mx
 
 HEADER = """
-// Top K of row's E scores in argsort order: the largest first, equal scores by
-// lower index. Lane i < K ends holding pick i (its score and expert). Always K
-// distinct experts below E: a NaN score counts as -inf, and picks are marked taken
-// (not set to -inf), so a row of NaN or -inf picks experts 0..K-1 instead of an
-// expert id past the weights.
+// Top K in argsort order (largest first, ties by lower index); lane i < K holds pick i. NaN counts
+// as -inf and picks are marked taken, so a row of NaN or -inf still gets K distinct experts below E.
 template <int E, int K>
 inline void route_pick(const device float* scores, uint lane, thread float& picked_v, thread uint& picked_e) {
     constexpr int SIMD_SIZE = 32;
@@ -50,8 +47,7 @@ inline void route_pick(const device float* scores, uint lane, thread float& pick
     }
 }
 
-// softmax_single_row over the K picks: lane l holds picks N_READS*l.. (a shuffle
-// brings them over), the rest of the simdgroup pads. Writes weights[0..K).
+// softmax_single_row over the K picks: lane l holds picks N_READS*l.., the other lanes pad.
 template <int K, typename OutT>
 inline void route_softmax(float picked_v, uint lane, device OutT* weights) {
     constexpr int N_READS = 4;  // as SOFTMAX_N_READS

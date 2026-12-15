@@ -27,11 +27,7 @@ _IN_SOURCE = _ROWS + """
     if (job >= uint(R * PER_ROW)) {
         return;
     }
-    // Block-major order: the jobs of one block b (every row's every pick, then the
-    // shared expert's) run next to each other, so an expert block two rows both
-    // picked is read by both at about the same time and the second read comes
-    // from cache (the grouping oMLX's verify gather gets by sorting the pairs).
-    // One row keeps routing order (pick-major: an expert's blocks back to back).
+    // Block-major for several rows, so the second read of an expert block two rows picked hits cache.
     uint r;
     int j;
     if (R == 1) {

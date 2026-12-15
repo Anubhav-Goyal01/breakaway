@@ -7,11 +7,9 @@ Copyright (c) 2023 Apple Inc.): at LANES = 4 and Dk = 128 the result is the refe
 import mlx.core as mx
 
 _SOURCE = """
-    // Number of tokens in this call, read at run time so one compiled kernel
-    // serves every prompt length.
+    // At run time, so one compiled kernel serves every prompt length.
     const int T = q_shape[1];
 
-    // Which row of which head this SIMD group owns.
     uint lane = thread_position_in_threadgroup.x;          // 0..31 within the row
     uint row  = thread_position_in_grid.y;                 // 0 .. B*Hv*Dv - 1
     uint i    = row % Dv;                                  // row inside the head
@@ -41,7 +39,7 @@ _SOURCE = """
             s[j] *= decay;
             kv += s[j] * static_cast<float>(k[qk + lane + 32 * j]);
         }
-        kv = simd_sum(kv);                                 // add up the 32 partial sums
+        kv = simd_sum(kv);
 
         // d = beta * (v - S k), then S += d k^T and y = S q, in one pass.
         float d = (static_cast<float>(v[vi]) - kv) * static_cast<float>(beta[gb]);

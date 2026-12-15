@@ -44,11 +44,8 @@ METAL_FUNC short2 smla_coord(ushort lane) {
   return short2{fn, fm};
 }
 
-// The lane's part of a 16 x COLS float32 tile (the scores s or the output o) whose rows are
-// the threadgroup's heads (G used, the others padding). Each lane holds 2 rows and
-// COLS / 4 columns of it:
-// lane row r < 2 is head fm + 8 * r and lane column c < kCols is value c % F::kCols of
-// fragment column c / F::kCols.
+// The lane's part of a 16 x COLS float32 tile whose rows are the threadgroup's heads: lane row
+// r < 2 is head fm + 8 * r, lane column c is value c % F::kCols of fragment column c / F::kCols.
 template <typename F, short COLS>
 struct SmlaTile {
   SMLA_CONST short kM = 16 / F::kSize;  // fragments along the heads
@@ -70,11 +67,6 @@ struct SmlaTile {
 };
 
 // One step of Q.K^T, dims c .. c + kStep: s[16 x 32] += q[16 x kStep] * k^T[kStep x 32].
-//   s: the score tile, 16 heads x the simdgroup's 32 picks.
-//   q: the lane's 2 query rows (heads fm, fm + 8), offset by F::q_offset to its first dim.
-//   k: the lane's F::kKeys pick rows of the cache, offset by F::k_offset to its first dim.
-//   c: the first dim of the step, the same for all lanes.
-// Each lane loads only its own values; F::score puts them into fragments.
 template <typename F, typename T>
 METAL_FUNC void smla_score_step(
     thread SmlaTile<F, 32>& s,
@@ -123,9 +115,7 @@ struct SmlaFrag {
     return SmlaTile<SmlaFrag, 32>::col(c, fn);
   }
 
-  // c[16 x 32] += a[16 x 16] * b[16 x 32]: one matmul2d by the whole simdgroup, each lane
-  // passing its 8 values of every fragment. b and c come as two 16x16 fragments along the
-  // columns (b0, b1 and c0, c1).
+  // c[16 x 32] += a[16 x 16] * b[16 x 32]; b and c as two 16x16 fragments along the columns.
   template <bool TB, typename AT, typename BT>
   METAL_FUNC static void mma(
       thread frag<float>& c0,
@@ -158,9 +148,6 @@ struct SmlaFrag {
   }
 
   // s[16 x 32] += q[16 x 16] * k^T[16 x 32]: one product.
-  //   s: the score tile, 16 heads x the simdgroup's 32 picks.
-  //   q: dims fn .. fn + 3 of the lane's 2 query rows (heads fm, fm + 8).
-  //   k: the same 4 dims of the lane's 4 picks (rows fm, fm + 8 of both pick fragments).
   template <typename T>
   METAL_FUNC static void score(
       thread SmlaTile<SmlaFrag, 32>& s,
@@ -178,11 +165,7 @@ struct SmlaFrag {
     mma<true>(s.f[0][0], s.f[0][1], a, b0, b1);
   }
 
-  // o[16 x 32] += p[16 x 16] * v[16 x 32]: 32 latent columns from 16 picks, one product.
-  //   o:  the output tile, 16 heads x the simdgroup's latent columns; updates its fragment
-  //       columns n0, n0 + 1.
-  //   p:  the probabilities of the 16 heads for the 16 picks, one fragment.
-  //   v:  the 16 picks' rows of the latent cache, 32 columns as 2 fragments.
+  // o[16 x 32] += p[16 x 16] * v[16 x 32]: one product into o's fragment columns n0, n0 + 1.
   template <typename T, short N>
   METAL_FUNC static void accumulate(
       thread frag<float> (&o)[1][N],
@@ -204,9 +187,7 @@ struct SmlaFrag {
   template <typename U>
   using frag = vec<U, kRows * kCols>;
 
-  // Q.K^T in steps of 8 dims. The lane loads dims fn, fn + 1 of its 2 query rows (its
-  // values of Q) and dim fm of 8 picks, which are its score columns (its values of K^T:
-  // row fm, columns fn, fn + 1 of each 8-pick fragment).
+  // Q.K^T in steps of 8 dims: the lane loads dims fn, fn + 1 of its 2 query rows and dim fm of 8 picks.
   SMLA_CONST short kStep = 8;
   SMLA_CONST short kKeys = 8;  // picks per lane
   SMLA_CONST short kQVals = 2;  // dims per query row
@@ -223,8 +204,7 @@ struct SmlaFrag {
     return SmlaTile<SmlaFrag, 32>::col(c, fn);
   }
 
-  // c[8 x 8] += a[8 x 8] * b[8 x 8]: one simdgroup_matrix product by the whole simdgroup,
-  // each lane passing its 2 values of a, b and c.
+  // c[8 x 8] += a[8 x 8] * b[8 x 8].
   METAL_FUNC static void mma(
       thread frag<float>& c,
       const thread frag<float>& a,
@@ -238,9 +218,6 @@ struct SmlaFrag {
   }
 
   // s[16 x 32] += q[16 x 8] * k^T[8 x 32]: 2 x 4 products.
-  //   s: the score tile, 16 heads x the simdgroup's 32 picks.
-  //   q: dims fn, fn + 1 of the lane's 2 query rows (heads fm, fm + 8).
-  //   k: dim fm of the lane's 8 picks.
   template <typename T>
   METAL_FUNC static void score(
       thread SmlaTile<SmlaFrag, 32>& s,
@@ -258,11 +235,7 @@ struct SmlaFrag {
     }
   }
 
-  // o[16 x 32] += p[16 x 8] * v[8 x 32]: 32 latent columns from 8 picks, 2 x 4 products.
-  //   o:  the output tile, 16 heads x the simdgroup's latent columns; updates its fragment
-  //       columns n0 .. n0 + 3.
-  //   p:  the probabilities of the 16 heads for the 8 picks, one fragment per 8 heads.
-  //   v:  the 8 picks' rows of the latent cache, 32 columns as 4 fragments.
+  // o[16 x 32] += p[16 x 8] * v[8 x 32]: 2 x 4 products into o's fragment columns n0 .. n0 + 3.
   template <typename T, short N>
   METAL_FUNC static void accumulate(
       thread frag<float> (&o)[2][N],
@@ -311,9 +284,7 @@ _SOURCE = r"""
     qrow[i] = q + row * R + F::q_offset(fn);
     prow[i] = q_pe + row * RP + F::q_offset(fn);
   }
-  // Online softmax state for the lane's 2 heads, carried over all blocks: the unnormalized
-  // output o (each block adds its picks' P.V, after rescaling o to the new row max), the
-  // row max m (of the scores in log2 units) and the row sum l. Set once, here.
+  // Online softmax state of the lane's 2 heads over all blocks: output o, row max m (log2 units), row sum l.
   OutTile o;
   SMLA_UNROLL for (short i = 0; i < TM; i++) {
     SMLA_UNROLL for (short n = 0; n < OutTile::kN; n++) o.f[i][n] = 0;
@@ -336,8 +307,7 @@ _SOURCE = r"""
       kr[n] = kv + row * R + F::k_offset(fn, fm);
       kpr[n] = k_pe + row * RP + F::k_offset(fn, fm);
     }
-    // s holds only this block's scores, so it starts at zero in every block (the steps
-    // below add into it, one step of dims at a time).
+    // s holds only this block's scores.
     ScoreTile s;
     SMLA_UNROLL for (short i = 0; i < TM; i++) {
       SMLA_UNROLL for (short n = 0; n < ScoreTile::kN; n++) s.f[i][n] = 0;
