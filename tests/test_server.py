@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import queue
 import threading
 import urllib.error
 import urllib.request
@@ -1029,3 +1030,25 @@ def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_p
         assert "assembler bug" in events[-1]["error"]["message"]
     finally:
         srv.shutdown()
+
+
+def test_the_logged_peak_starts_after_loading():
+    """Loading sets a high-water mark (weights converted and freed, warm-up) serving never reaches
+    again; the peak --log reports is counted from the end of loading."""
+    from breakaway.server import worker
+
+    class Loaded:
+        pass
+
+    def load():
+        x = mx.zeros((64, 1024, 1024))  # 256 MB, freed before serving starts
+        mx.eval(x)
+        del x
+        e = Loaded()
+        e.mx = mx
+        return e
+
+    ready = {"event": threading.Event()}
+    threading.Thread(target=worker, args=(load, queue.Queue(), ready, set()), daemon=True).start()
+    assert ready["event"].wait(30) and "error" not in ready
+    assert mx.get_peak_memory() < mx.get_active_memory() + 200e6

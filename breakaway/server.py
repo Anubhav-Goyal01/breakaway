@@ -967,6 +967,13 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
         ready["error"] = e
         ready["event"].set()
         return
+    mx = getattr(engine, "mx", None)
+    if mx is not None:
+        # Loading (weights converted and freed, the warm-up) sets a high-water mark serving never
+        # reaches again: start the peak --log reports from here, so it is serving's own.
+        print(f"breakaway: loaded, peak {mx.get_peak_memory() / 1e9:.2f} GB, in use {mx.get_active_memory() / 1e9:.2f} GB",
+              flush=True)
+        mx.reset_peak_memory()
     ready["event"].set()
     while True:
         job = jobs.get()
@@ -1044,7 +1051,7 @@ def _job_info(engine, think: dict, logs: list) -> dict:
     """The numbers --log records for a job (never text)."""
     info = dict(engine.last)
     info.update(think)
-    mx = engine.mx  # MLX's memory after the request, GB: in use, peak since start, freed buffers kept
+    mx = engine.mx  # MLX's memory after the request, GB: in use, peak since loading finished, freed buffers kept
     info.update(active_gb=round(mx.get_active_memory() / 1e9, 2), peak_gb=round(mx.get_peak_memory() / 1e9, 2),
                 cache_gb=round(mx.get_cache_memory() / 1e9, 2))
     if engine.head is not None:
