@@ -255,7 +255,8 @@ def test_streams_mix_is_the_separate_ops(rows, compiled):
 @pytest.mark.parametrize("compiled", [False, True])
 def test_route_is_the_separate_ops(rows, ties, compiled):
     """Top 8 of 256 expert scores and their softmax weights, bit for bit as
-    argpartition + take_along_axis + softmax (MoE.__call__), order included."""
+    argpartition + take_along_axis + softmax (MoE.__call__), order included; and
+    with stacked=True."""
     from breakaway.kernels.router import route
 
     mx.random.seed(30 + rows)
@@ -275,6 +276,13 @@ def test_route_is_the_separate_ops(rows, ties, compiled):
     for a, b in zip(separate(scores), fused(scores)):
         assert a.dtype == b.dtype and a.shape == b.shape
         assert mx.array_equal(a, b).item(), (a, b)
+    # stacked=True: the same experts and weights, plus the experts then the experts + E
+    # (the up half of stacked gate and up).
+    idx, w = separate(scores)
+    idx2, w2, both = route(scores, 8, stacked=True)
+    assert mx.array_equal(idx, idx2).item() and mx.array_equal(w, w2).item()
+    assert both.dtype == mx.uint32
+    assert mx.array_equal(both, mx.concatenate([idx2, idx2 + 256], axis=-1)).item()
 
 
 @pytest.mark.parametrize("row", ["all_nan", "all_neg_inf", "some_nan"])
@@ -301,21 +309,6 @@ def test_route_never_picks_an_expert_past_the_weights(row):
         assert picks == mx.argpartition(-clean, 7, axis=-1)[0, 0, :8].tolist()
     else:
         assert sorted(picks) == list(range(8))
-
-
-@pytest.mark.parametrize("rows", [1, 2, 7])
-def test_route_stacked_gives_both_halves(rows):
-    """stacked=True: the same experts and weights, plus the experts then the
-    experts + E (the up half of stacked gate and up)."""
-    from breakaway.kernels.router import route
-
-    mx.random.seed(40 + rows)
-    scores = mx.random.normal((1, rows, 256)) * 3
-    idx, w = route(scores, 8)
-    idx2, w2, both = route(scores, 8, stacked=True)
-    assert mx.array_equal(idx, idx2).item() and mx.array_equal(w, w2).item()
-    assert both.dtype == mx.uint32
-    assert mx.array_equal(both, mx.concatenate([idx, idx + 256], axis=-1)).item()
 
 
 def test_stacked_projections_are_the_separate_ones():
