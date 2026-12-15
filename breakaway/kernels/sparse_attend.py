@@ -1,17 +1,8 @@
-"""Attention of one query per head over selected cache rows, read in place.
-
-Qwen4's indexer selects ~2,052 of the cached positions for each decode step.
-Gathering their keys and values into new arrays and running
-mx.fast.scaled_dot_product_attention on them copies ~4 MB a layer and adds two
-launches. Here MLX's own two-pass vector attention (sdpa_vector_2pass_1 and
-sdpa_vector_2pass_2, kernels/sdpa_vector.h, MLX v0.32.5) runs with one change:
-the k-th key and value are read at the cache row tok[k] instead of at row k of
-a gathered array. The order of every sum, the block count and the reduction are
-MLX's, so the result is bit for bit the gather-then-attend one (test_kernels).
-
-Only the case MLX itself runs as two passes with a boolean mask: a device whose
-architecture ends in 'd' or 's' and 1,024 selected keys or more (sdpa.cpp,
-ScaledDotProductAttention::eval_gpu); the block count as sdpa_vector_2pass picks it.
+"""Attention of one query per head over selected cache rows, read in place instead of gathered.
+MLX's sdpa_vector_2pass_1 and sdpa_vector_2pass_2 (kernels/sdpa_vector.h, MLX v0.32.5) with
+key and value k read at cache row tok[k]: bit for bit the gather-then-attend result, only in
+the case MLX runs as two passes with a boolean mask (architecture ending in 'd' or 's',
+1,024 selected keys or more; sdpa.cpp, ScaledDotProductAttention::eval_gpu).
 """
 
 import mlx.core as mx
@@ -242,10 +233,8 @@ def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: 
 
 
 def attend_rows(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float) -> mx.array:
-    """Each of S queries (batch 1) over its own selection: what Attention._attend_selected_rows
-    gives (the S queries as S batch entries of MLX's attention over their gathered rows),
-    without gathering. q (1, Hq, S, D); keys, values (1, Hkv, rows, D); tok, valid (1, S, N).
-    Returns (1, Hq, S, V)."""
+    """attend for S queries (batch 1), each over its own selection: Attention._attend_selected_rows.
+    q (1, Hq, S, D); keys, values (1, Hkv, rows, D); tok, valid (1, S, N). Returns (1, Hq, S, V)."""
     out = attend(q.transpose(2, 1, 0, 3), keys, values, tok[0][:, None], valid[0][:, None], scale, shared=True)
     return out.transpose(2, 1, 0, 3)
 

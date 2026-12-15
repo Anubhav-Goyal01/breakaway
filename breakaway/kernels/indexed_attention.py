@@ -1,20 +1,8 @@
-"""Sparse attention as one Metal kernel: each query attends to its own selected key
-rows, read by index straight from the cache. No dense mask over the whole cache and no
-gathered [L, topk, ...] copy: cost follows the selection, not the context length.
+"""Sparse attention in one Metal kernel: each query attends to its own selected key rows, read by
+index from the cache, with no dense mask and no gathered copy.
 
 Port of mlx-lm's kernels/sparse_attention.py (commit 7b35ab5; MIT License, Copyright
-(c) 2026 Apple Inc.), kept bit-identical to it (tests/test_kernels.py). Shared: any
-model that attends over a per-query selection of cache rows can call it.
-
-- One threadgroup per (query, group of at most 16 heads that read one kv head) with WN
-  SIMD groups; the heads are the rows of the Q.K^T and P.V tiles, so each selected key
-  row is read once per group.
-- Keys go in blocks of 32 * WN selected indices, with an online softmax in float32
-  shared through threadgroup memory; only the final [heads, L, d] output is written.
-- Two variants differ only in their matrix fragments: ``tensor_ops`` (Metal 4 tensor
-  ops, M5 and later on macOS 26.2+) and ``simdgroup_matrix`` (every Apple GPU).
-- Two layouts: GQA (separate key and value rows, as Qwen4's QSA) and MLA (values are
-  the key rows, optional rope part, as DeepSeek's DSA).
+(c) 2026 Apple Inc.), kept bit-identical to it (tests/test_kernels.py).
 """
 
 import platform
@@ -36,8 +24,7 @@ __all__ = [
     "supports",
 ]
 
-# Shared by both variants. A variant defines SmlaFrag: the fragment size and lane layout,
-# which rows and columns of the cache a lane loads for Q.K^T, and the matrix products.
+# Shared by both variants; each variant defines SmlaFrag, its fragment layout and products.
 _HEADER = r"""
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -291,12 +278,8 @@ struct SmlaFrag {
 };
 """
 
-# Inputs: q [H, L, R], q_pe [H, L, RP], kv [KVH * N, R], k_pe [KVH * N, RP], v [KVH * N, R],
-# idx [L, TOPK] (entries outside [0, N) are skipped), scale [1]. Output: out [H, L, R].
-# Each group of G heads (the tile rows; rows G .. 15 are not used) reads one kv head of N
-# rows. The values are the rows of v if SEPV, else the rows of kv (MLA). RP is 0 without a
-# rope part. The latent part of Q.K^T is unrolled by QK_UNROLL (full unrolling hoists all its
-# loads and spills), the P.V key loop by PV_UNROLL.
+# Inputs: q [H, L, R], q_pe [H, L, RP], kv, k_pe, v [KVH * N, .], idx [L, TOPK] (entries outside
+# [0, N) skipped). QK_UNROLL stays partial: full unrolling hoists all its loads and spills.
 _SOURCE = r"""
   using F = SmlaFrag;
   using ScoreTile = SmlaTile<F, 32>;
@@ -455,8 +438,7 @@ class Variant:
     pv_unroll: int
 
 
-# Loop unroll counts as tuned upstream at GLM-5.3 sizes (tensor_ops on M5 Ultra, simdgroup_matrix on
-# M3 Ultra).
+# Unroll counts as tuned upstream.
 TENSOR_OPS = Variant("tensor_ops", _TENSOR_OPS, 16, qk_unroll=4, pv_unroll=2)
 SIMDGROUP_MATRIX = Variant(
     "simdgroup_matrix", _SIMDGROUP_MATRIX, 8, qk_unroll=2, pv_unroll=1
@@ -482,21 +464,18 @@ def _kernel(variant: Variant, separate_values: bool):
 
 @lru_cache(maxsize=None)
 def _gpu_architecture() -> str:
-    # For example applegpu_g17d (M5 Ultra); empty without a Metal GPU.
     if not mx.metal.is_available():
         return ""
     return mx.device_info(mx.gpu).get("architecture", "")
 
 
 def _gpu_generation() -> int:
-    # For example 17 for applegpu_g17d; 0 without a Metal GPU.
     gen = re.search(r"applegpu_g(\d+)", _gpu_architecture())
     return int(gen.group(1)) if gen else 0
 
 
 @lru_cache(maxsize=None)
 def _macos_version() -> tuple:
-    # For example (26, 2); (0,) on other systems.
     version = platform.mac_ver()[0]
     return tuple(int(v) for v in version.split(".")) if version else (0,)
 
@@ -527,9 +506,7 @@ def _simdgroups(dim: int) -> Optional[int]:
 
 
 def _group(heads: int, kv_heads: Optional[int]) -> Optional[int]:
-    # The heads of one threadgroup (the tile rows), all of one kv head, or None: groups of
-    # 16 (for k [N, d] only these), or for k [kv_heads, N, d] all heads of a
-    # kv head when it has fewer.
+    # Heads per threadgroup, all of one kv head: 16 for k [N, d], else up to 16 per kv head.
     if kv_heads is None:
         group, kv_heads = 16, 1
     elif kv_heads > 0 and heads % kv_heads == 0:
@@ -549,9 +526,8 @@ def supports(
 ) -> bool:
     """Whether ``indexed_attention`` runs for these sizes and dtypes on this device.
 
-    ``dtypes`` are the dtypes of the inputs: all bfloat16 or all float16. ``kv_heads`` is
-    ``None`` for ``k`` [N, d], else ``k.shape[0]``; ``rope`` is the width of ``q_pe`` (0
-    without a rope part). ``indexed_attention`` also checks its arrays.
+    ``dtypes``: all bfloat16 or all float16. ``kv_heads``: ``None`` for ``k`` [N, d], else
+    ``k.shape[0]``. ``rope``: the width of ``q_pe`` (0 without a rope part).
     """
     variant = variant or default_variant()
     return (
@@ -578,13 +554,10 @@ def indexed_attention(
 ) -> Optional[mx.array]:
     """Attention of each query over its selected key rows, or ``None`` when unsupported.
 
-    ``q`` [heads, L, d]; ``k`` [N, d] or [kv_heads, N, d] (query head h reads kv head
-    h // (heads // kv_heads)); ``v`` like ``k``, or ``None`` when the values are the key rows
-    (MLA latent); ``q_pe`` [heads, L, rope] and ``k_pe`` like ``k`` with width rope, or
-    ``None`` for no rope part; ``indices`` [L, topk] the selected rows per query, where
-    entries outside ``[0, N)`` (for example -1 for masked keys) are skipped. Returns
-    [heads, L, d] in the input dtype. ``variant`` (``tensor_ops`` or ``simdgroup_matrix``)
-    defaults to ``default_variant()``.
+    ``q`` [heads, L, d]; ``k`` [N, d] or [kv_heads, N, d]; ``v`` like ``k``, or ``None`` when
+    the values are the key rows (MLA); ``q_pe`` [heads, L, rope] and ``k_pe`` like ``k`` with
+    width rope, or ``None``; ``indices`` [L, topk], entries outside ``[0, N)`` skipped.
+    Returns [heads, L, d] in the input dtype.
     """
     variant = variant or default_variant()
     if q.ndim != 3 or k.ndim not in (2, 3) or (q_pe is None) != (k_pe is None):
@@ -609,8 +582,7 @@ def indexed_attention(
         return None
     group = _group(heads, kv_heads)
     wn = _simdgroups(dim)
-    # The kernel does not read the unused inputs below. A one-element input becomes a
-    # scalar in the kernel: use 64.
+    # Placeholder for unread inputs; 64 elements because a one-element input becomes a scalar.
     unused = mx.zeros((64,), q.dtype)
     if q_pe is not None:
         k_pe = k_pe.reshape(-1, rope)

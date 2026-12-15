@@ -1,25 +1,8 @@
-"""DeltaNet between its in-projection and its out-projection in one kernel, for calls
-of a few tokens (decode steps and checking calls).
-
-GatedDeltaNet runs, per call: the window and convolution with the q/k norms
-(kernels/deltanet_prep.py), the write strength sigmoid(b), the decay
-exp(-exp(A_log) * softplus(a + dt_bias)), the delta rule (kernels/delta_rule.py,
-packed), and the output norm and gate (deltanet_prep.norm_gate): about six launches
-per layer, 30 layers. Here one threadgroup per (batch entry, value head) does all of
-it, token by token:
-
-    simdgroups 0, 1, 2: the head's q, k (its key head's) and v for the token
-    every thread:       the decay and the write strength
-    simdgroups 0..15:   the delta rule, 8 rows of the state each (the packed layout,
-                        4 lanes per row), the state in registers across the tokens
-    simdgroup 0:        the output norm and gate
-
-Bit-identical to the separate ops: each part is the code of the kernel it replaces
-(the same per-thread layout; a norm's second-level sum over one simdgroup's partial
-is the partial itself), and the decay and the write strength are MLX's ops as the
-model's graph rounds them: Sigmoid, Add and LogAddExp in the activation dtype, then
-float32 Exp, Negative, Multiply, Exp (mlx/backend/metal/kernels/unary_ops.h,
-binary_ops.h, utils.h log1p; MLX v0.32.5, MIT, Copyright Apple Inc.).
+"""DeltaNet from its in-projection to its out-projection in one kernel, for calls of a few
+tokens: one threadgroup per (batch entry, value head), token by token. Bit-identical to the
+separate ops: each part is the code of the kernel it replaces, and the decay and write strength
+are MLX's ops as the graph rounds them (mlx/backend/metal/kernels/unary_ops.h, binary_ops.h,
+utils.h log1p; MLX v0.32.5, MIT, Copyright Apple Inc.).
 """
 
 import mlx.core as mx
@@ -230,20 +213,18 @@ MAX_TOKENS = 8
 
 
 def fits(S: int, key_dim: int, n_k: int, n_v: int, dk: int, dv: int, kernel: int, dtype, state) -> bool:
-    """Calls of up to MAX_TOKENS tokens, heads of 128 (the packed layout's measured
-    shape and deltanet_prep's), a float32 state, bf16 or fp16 activations."""
+    """Whether the kernel takes this call: up to MAX_TOKENS tokens, heads of 128, bf16 or fp16
+    activations, a float32 state."""
     return (1 <= S <= MAX_TOKENS and dk == dv == 128 and key_dim == n_k * dk and n_v % n_k == 0 and kernel >= 2
             and dtype in (mx.bfloat16, mx.float16) and (state is None or state.dtype == mx.float32))
 
 
 def deltanet_step(src, past, conv_w, key_dim, n_k, n_v, d, eps, q_scale, k_scale, z, b, a,
                   A_log, dt_bias, state, norm_w, eps_n, steps: bool = False):
-    """src (B, S, >= conv_dim) with the qkv inputs in its first conv_dim columns; past
-    (B, kernel - 1, conv_dim); z, b, a: (array, column offset) each, the array (B, S, .)
-    holding the head values from that column (the stacked in-projection's output, or
-    their own). state (B, n_v, d, d) float32 or None. Returns (out (B, S, n_v * d) before
-    the out-projection, the new state, the next window, the joined window (B, kernel - 1
-    + S, conv_dim)) and with steps the state after each token but the last."""
+    """src (B, S, >= conv_dim), qkv inputs in its first conv_dim columns; past (B, kernel - 1,
+    conv_dim); z, b, a: (array (B, S, .), column offset) each; state (B, n_v, d, d) float32 or
+    None. Returns (out (B, S, n_v * d), new state, next window, joined window), plus with steps
+    the state after each token but the last."""
     B, S, stride = src.shape
     conv_dim, K = conv_w.shape[0], conv_w.shape[1]
     T = src.dtype

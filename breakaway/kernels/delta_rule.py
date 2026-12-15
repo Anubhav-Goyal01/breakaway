@@ -1,14 +1,7 @@
-"""Gated delta rule as one Metal kernel: one read and one write of each state.
-
-Per value head the state S is a (Dv, Dk) float32 matrix. For each token t:
-    S   = decay_t * S
-    d   = beta_t * (v_t - S k_t)       one number per row of S
-    S   = S + d k_t^T
-    y_t = S q_t
-Row i of S needs only v_t[i] and the shared k_t, q_t, so rows are independent.
-One SIMD group (32 threads) owns one row; each thread keeps Dk / 32 of the
-row's values in registers for all T tokens, so S is read once and written once
-per call, however many tokens the call has.
+"""Gated delta rule in one Metal kernel, each state read and written once per call. Per token:
+S = decay * S, d = beta * (v - S k), S += d k^T, y = S q (S is (Dv, Dk) float32, rows independent).
+Packed layout ported from mlx-lm's kernels/gated_delta.py (commit 7b35ab5; MIT License,
+Copyright (c) 2023 Apple Inc.): at LANES = 4 and Dk = 128 the result is the reference's, bit for bit.
 """
 
 import mlx.core as mx
@@ -76,12 +69,8 @@ _kernel = mx.fast.metal_kernel(
     source=_SOURCE,
 )
 
-# The per-row kernel that also writes the state after each token but the last:
-# steps[t] (t < T - 1) is the state after token t + 1. A short call checking
-# guessed tokens keeps only the tokens that match and takes the state after the
-# last of them (Runtime.keep), instead of running them again. Per row the state
-# stays in float32 registers between tokens, so steps[t] equals what t + 1
-# one-token calls give, bit for bit.
+# Also writes steps[t] (t < T - 1), the state after token t + 1: bit for bit what t + 1 one-token
+# calls give, as the state stays in float32 registers between tokens.
 _STEPS_SOURCE = _SOURCE.replace(
     """        if (lane == 0) {
             y[vi] = static_cast<OutT>(yv);
@@ -111,24 +100,8 @@ _steps_kernel = mx.fast.metal_kernel(
 
 ROWS_PER_THREADGROUP = 4
 
-# Every call the layout fits uses a packed layout (one-token calls too, as the
-# reference does: with the per-row kernel at T = 1, decode drifted from the
-# reference's, and long-context windows showed it), ported from the pinned mlx-lm
-# (kernels/gated_delta.py, the packed "btree" kernel). With one SIMD group per
-# row, each thread holds only Dk / 32 = 4 values and every token pays two full
-# 32-lane reductions. Packed: LANES threads own a row, 32 / LANES rows per SIMD
-# group, each thread keeps Dk / LANES contiguous values; a token's dot products
-# reduce inside the thread first, then across only LANES lanes. The reduction
-# order is fixed: 4-element chains, a pairwise tree over them, then shuffles xor
-# 1, 2, ... For LANES = 4 and Dk = 128 that is the reference's order (eight
-# chains, ((0+1)+(2+3))+((4+5)+(6+7)), xor 1 and 2), so the result is the
-# reference's, bit for bit. Ported from mlx-lm's kernels/gated_delta.py
-# (commit 7b35ab5; MIT License, Copyright (c) 2023 Apple Inc.).
-#
-# The best LANES depends on the shape and the chip, so it is measured
-# (bench/delta_lanes.py) and stored per (Dk, Dv) in PACKED_LANES; a shape not in it
-# runs the per-row kernel. Qwen4's shape on an M5 Pro, 30 layers x 2,304 tokens:
-# lanes 1/2/4/8/16/32 took 644/105/71/78/589/171 ms.
+# Packed layout: LANES threads per row, reduced in a fixed order (4-element chains, a pairwise tree,
+# shuffles xor 1, 2, ...). One-token calls use it too, as the reference does; other shapes run per row.
 PACKED_LANES = {(128, 128): 4}
 _PACKED_SOURCE = """
     const int T = q_shape[1];
@@ -204,9 +177,7 @@ _PACKED_SOURCE = """
     }
 """
 
-# A pairwise tree over N values, written out by the compiler: for N = 8,
-# ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)). (A loop adding into the array
-# in place gives the same order but kept the array out of registers: 115 vs 73 ms.)
+# A pairwise tree the compiler writes out; a loop adding in place keeps the array out of registers.
 _PAIRWISE = """
 template <int N>
 struct Pairwise {
@@ -230,10 +201,7 @@ _packed_kernel = mx.fast.metal_kernel(
     header=_PAIRWISE,
 )
 
-# The packed kernel that also writes the state after each token but the last
-# (steps[t]: after token t + 1), as _steps_kernel does for the per-row layout. The
-# state stays in float32 registers between tokens, so steps[t] equals t + 1
-# one-token calls of the packed kernel, bit for bit.
+# The packed kernel that also writes steps[t], as _STEPS_SOURCE does.
 _packed_steps_kernel = mx.fast.metal_kernel(
     name="gated_delta_rule_packed_steps",
     input_names=["q", "k", "v", "g", "beta", "state_in"],
@@ -259,16 +227,14 @@ _packed_steps_kernel = mx.fast.metal_kernel(
 
 
 def packed_lanes(Dk: int, Dv: int) -> int | None:
-    """Threads per row for the packed kernel at this shape: the measured setting,
-    or None if the shape was never measured (the per-row kernel runs instead)."""
+    """Threads per row for the packed kernel at this shape, or None to run the per-row kernel."""
     lanes = PACKED_LANES.get((Dk, Dv))
     return lanes if lanes is not None and lanes_fit(lanes, Dk, Dv) else None
 
 
 def lanes_fit(lanes: int, Dk: int, Dv: int) -> bool:
-    """Whether the packed layout works with `lanes` threads per row: a power of two
-    up to 32, whole 4-element chains per thread, a power-of-two count of them for
-    the tree, and whole SIMD groups of rows (two per threadgroup)."""
+    """Whether `lanes` threads per row fit: a power of two up to 32, a power-of-two count of
+    4-element chains per thread, whole SIMD groups of rows (two per threadgroup)."""
     if lanes < 1 or lanes > 32 or lanes & (lanes - 1) or Dk % (4 * lanes):
         return False
     chains, rows = Dk // lanes // 4, 32 // lanes
@@ -281,12 +247,9 @@ def _packed_fits(q, v, decay, state_dtype) -> bool:
 
 
 def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, packed: bool = True, lanes: int | None = None):
-    """Same contract as models.qwen4.model.delta_rule: q, k (B, T, Hk, Dk);
-    v (B, T, Hv, Dv); decay, beta (B, T, Hv); state (B, Hv, Dv, Dk) or None.
-    Returns y (B, T, Hv, Dv) in q's dtype and the new state in `state_dtype`.
-    The math always runs in float32; `state_dtype` is only how the state is
-    stored between calls. lanes: run the packed kernel with this many threads per
-    row instead of the stored setting (for measuring, bench/delta_lanes.py)."""
+    """models.qwen4.model.delta_rule's contract: q, k (B, T, Hk, Dk); v (B, T, Hv, Dv); decay,
+    beta (B, T, Hv); state (B, Hv, Dv, Dk) or None. Returns y in q's dtype and the new state as
+    state_dtype (the math is float32). lanes overrides PACKED_LANES (bench/delta_lanes.py)."""
     B, T, Hk, Dk = q.shape
     Hv, Dv = v.shape[-2:]
     assert Dk % 32 == 0 and Hv % Hk == 0
@@ -318,10 +281,9 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, packe
 
 
 def delta_rule_steps_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
-    """delta_rule_kernel for short calls (T >= 2) that may keep only their first
-    tokens, on the same layout one-token calls use (packed where it fits). Returns
-    y, the new state, and steps (T - 1, B, Hv, Dv, Dk): the state after each token
-    but the last."""
+    """delta_rule_kernel for calls (T >= 2) that may keep only their first tokens, on one-token
+    calls' layout. Also returns steps (T - 1, B, Hv, Dv, Dk): the state after each token but the
+    last."""
     B, T, Hk, Dk = q.shape
     Hv, Dv = v.shape[-2:]
     assert T >= 2 and Dk % 32 == 0 and Hv % Hk == 0

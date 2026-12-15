@@ -1,19 +1,8 @@
-"""DeltaNet's work between its in-projection and the delta rule, in one kernel.
-
-Per call, GatedDeltaNet runs: the past window joined to the new inputs, the short
-causal convolution (one filter per channel), SiLU, the split into q, k and v, an
-RMS norm of every q and k head, and q's and k's scales; then it keeps the last
-(kernel - 1) inputs as the next call's window. As separate ops that is about eight
-launches per layer for a few tens of kilobytes at decode time. This kernel does
-all of it in one pass: one threadgroup per (row, head of 128 channels).
-
-Every result is bit-identical to the separate ops: each step rounds to the
-activation dtype where they do. The convolution reproduces MLX's
-depthwise_conv_1d (mlx/backend/metal/kernels/conv.metal, MLX v0.32.5, MIT,
-Copyright Apple Inc.): a float accumulator, taps in order. SiLU is MLX's Sigmoid
-(unary_ops.h) and a multiply, each in the activation dtype. The norm reproduces
-rms_single_row (rms_norm.metal) as streams.py does: 4 reads per thread, a simd
-sum, precise rsqrt.
+"""DeltaNet's work between its in-projection and the delta rule in one kernel (causal conv, SiLU,
+q/k RMS norms and scales, the next window), and the output norm and gate after it. Every result is
+bit-identical to the separate ops: the conv reproduces MLX's depthwise_conv_1d
+(mlx/backend/metal/kernels/conv.metal, MLX v0.32.5, MIT, Copyright Apple Inc.), SiLU uses MLX's
+Sigmoid (unary_ops.h) and the norm rms_single_row (rms_norm.metal).
 """
 
 import mlx.core as mx
@@ -115,23 +104,17 @@ _prep = mx.fast.metal_kernel(
 
 
 def fits(conv_dim: int, key_dim: int, head_dim: int, kernel: int) -> bool:
-    """Whether the kernel handles this layer: heads of a whole number of
-    simdgroups at N_READS values per thread (MLX's rms_single_row layout), q, k
-    and v made of whole heads, a window of at least one input."""
+    """Whether heads are whole simdgroups at N_READS per thread and q, k, v are whole heads."""
     return (head_dim % (N_READS * 32) == 0 and head_dim <= 4096 and key_dim % head_dim == 0
             and conv_dim % head_dim == 0 and kernel >= 2)
 
 
 def deltanet_prep(src: mx.array, past: mx.array, weight: mx.array, key_dim: int, head_dim: int,
                   eps: float, q_scale: float, k_scale: float):
-    """src (B, S, >= conv_dim): the new inputs in its first conv_dim columns (the
-    in-projection's output, alone or stacked with others); past (B, kernel - 1,
-    conv_dim); weight (conv_dim, kernel, 1). Returns (conv_in, state, q, k, v):
-    the joined window (B, kernel - 1 + S, conv_dim), the next call's window
-    (B, kernel - 1, conv_dim), and
-        q = q_scale * rms_norm(q_head), k = k_scale * rms_norm(k_head)
-    (B, S, key_dim / head_dim, head_dim) and v (B, S, n_v, head_dim), from
-    silu(conv1d(conv_in, weight, groups=conv_dim)) split [key_dim, key_dim, rest]."""
+    """Conv, SiLU, split and q/k norms of src (B, S, >= conv_dim), inputs in its first conv_dim
+    columns; past (B, kernel - 1, conv_dim); weight (conv_dim, kernel, 1). Returns (conv_in
+    (B, kernel - 1 + S, conv_dim), the next window (B, kernel - 1, conv_dim), q and k
+    (B, S, key_dim / head_dim, head_dim) as scale * rms_norm, v (B, S, n_v, head_dim))."""
     B, S, stride = src.shape
     conv_dim, K = weight.shape[0], weight.shape[1]
     T = src.dtype
@@ -152,13 +135,8 @@ def deltanet_prep(src: mx.array, past: mx.array, weight: mx.array, key_dim: int,
     return conv_in, state, q, k, v
 
 
-# After the delta rule: each value head's output RMS-normalized and scaled, then
-# gated by sigmoid(z) in float32 and rounded once to the activation dtype, as
-#     (rms_norm(y, weight) * sigmoid(z.astype(float32))).astype(dtype)
-# rounds it: the norm as rms_single_row (its weight multiply in the activation
-# dtype), Sigmoid as MLX's (unary_ops.h) in float32, the multiply in float32.
-# z is read in place from the in-projection's output (row stride Z_STRIDE,
-# columns from Z_OFFSET), so a stacked projection's z needs no copy.
+# (rms_norm(y, weight) * sigmoid(z.astype(float32))).astype(dtype), rounded as those ops round it.
+# z is read in place from the in-projection's output.
 _GATE_SOURCE = """
     constexpr int SIMD_SIZE = 32;
     constexpr int NH = VALUE_DIM / D;

@@ -1,10 +1,6 @@
-"""Quantized matrix-vector rows as MLX computes them, for kernels that fuse a product
-with what comes before or after it (kernels/moe_fused.py, kernels/hc_read.py).
-
-bx_rows is qmv_fast_impl's arithmetic for a few rows of one input vector (the lane
-split of the input, load_vector, qdot, simd_sum); bx_quad_rows is qmv_quad_impl's
-(inputs of 64 or 128: a quad of threads per row, quad_sum). Rows never share partial
-sums, so which rows a simdgroup or quad takes changes no bits.
+"""Quantized matrix-vector rows as MLX computes them, for kernels that fuse a product with the
+ops around it: bx_rows is qmv_fast_impl's arithmetic, bx_quad_row qmv_quad_impl's. Rows never
+share partial sums, so which rows a simdgroup or quad takes changes no bits.
 """
 
 # load_vector and qdot from mlx/backend/metal/kernels/quantized.h (MLX v0.32.5, MIT,
