@@ -18,6 +18,19 @@ conversations, so a follow-up request only processes what is new.
 [One decode number against oMLX and mlx-lm on the same weights, from the release run, linked to
 Speed. If oMLX is faster, say so here.]
 
+## How it was built
+
+I built breakaway with Claude Code. The ideas and the direction were mine, and so were the rules for
+how it's tested.
+
+With breakaway's own GPU kernels turned off, its output matches mlx-lm's reference implementation
+bit for bit. With them on, it has to stay within twice the difference between mlx-lm's own fast and
+plain modes, and that limit is never moved to make a test pass. Where it misses today is listed
+under Known issues. The tests are in `tests/` and the benchmarks in `bench/`, so you can check both
+yourself.
+
+If you'd rather not use AI-written code, breakaway is not for you.
+
 ## Install
 
 You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/) (or pipx).
@@ -125,8 +138,6 @@ opens an issue with them filled in. Add the command you ran and its output.
 Tests, benchmarks and how to add a model are in [docs/development.md](docs/development.md).
 
 ## Credits
-
-I built breakaway with Claude Code.
 
 - [MLX](https://github.com/ml-explore/mlx) (MIT) is the framework. Several kernels reproduce MLX's
   own GPU kernels exactly; `NOTICE` lists each one.
