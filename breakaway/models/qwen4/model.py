@@ -13,6 +13,7 @@ with no renaming. Layer by layer:
 """
 
 import math
+import os
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -21,8 +22,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
+from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, qmatmul, same_quantization, stack_in_place
 
+from breakaway.kernels import block_scores
+from breakaway.kernels.norm_rope import norm_rope
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels import block_select, hc_read, moe_fused, router, sparse_attend, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
@@ -85,6 +88,12 @@ _DN_STACKED_ROWS = 3
 # The same for attention's q, k, v and indexer projections (Attention.stack): up to this
 # many rows the stacked product equals the four (test_attention_stack_is_the_four_products).
 _ATT_STACKED_ROWS = 3
+
+
+# Indexer scores through kernels/block_scores (not bit-identical: another sum order).
+_SCORE_KERNEL = os.environ.get("BREAKAWAY_SCORE_KERNEL", "0") == "1"
+# q/k norms + rope through kernels/norm_rope (same bits, one launch per tensor).
+_NORM_ROPE = os.environ.get("BREAKAWAY_NORM_ROPE", "0") == "1"
 
 
 class GatedDeltaNet(nn.Module):
@@ -151,7 +160,7 @@ class GatedDeltaNet(nn.Module):
         stacked = self.__dict__.get("_in")
         if stacked is not None and x.size // x.shape[-1] <= _DN_STACKED_ROWS and not one_row_at_a_time():
             p = self.in_proj_qkv
-            src = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
+            src = qmatmul(x, *stacked, p.group_size, p.bits)
             at = [self.conv_dim, self.conv_dim + self.n_v * self.dv, self.conv_dim + self.n_v * self.dv + self.n_v]
             mixed, z, b, a = mx.split(src, at, axis=-1)
             z_src, z_offset = src, self.conv_dim  # z read in place by the gate kernel
@@ -368,18 +377,32 @@ class Indexer(nn.Module):
         window = mx.take(st.index_keys, mx.maximum(rows, 0).flatten(), axis=1).reshape(B, S, r, -1)
         window = mx.where((rows >= 0)[None, :, :, None], window, mx.zeros_like(window))
         pooled = window.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
-        block_key = self.rope(self.k_layernorm(pooled), offset=pos - (r - 1))
+        if self.use_kernels and _NORM_ROPE and B == 1:
+            n = self.k_layernorm
+            block_key = norm_rope(pooled, n.weight, n.eps, pos - (r - 1), self.rope_dims, self.theta, 1, self.dim, self.dim)
+            block_key = block_key.reshape(B, S, self.dim)
+        else:
+            block_key = self.rope(self.k_layernorm(pooled), offset=pos - (r - 1))
         st.block_keys = mx.slice_update(st.block_keys, block_key, pos, axes=(1,))
         if nb == 0:
             return None
 
         # Score the first nb blocks (a band that covers the positions); later ones are masked.
-        block_keys = st.block_keys[:, r - 1 : nb * r : r]
-        q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
+        if self.use_kernels and _NORM_ROPE and B == 1:
+            n = self.q_layernorm
+            q = norm_rope(qk, n.weight, n.eps, pos, self.rope_dims, self.theta, self.n_heads, self.dim, self.dim)
+            q = q.astype(mx.float32)
+        else:
+            q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
         n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
-        scores = self._block_scores(q, block_keys)  # (B, S, nb)
         cols = index_range(nb)
-        scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
+        if self.use_kernels and _SCORE_KERNEL and block_scores.fits(q, st.block_keys, nb, r):
+            # One launch, only the blocks that exist, keys read in place (kernels/block_scores.py).
+            scores = block_scores.scores(mx.contiguous(q), st.block_keys, n_complete, nb, r, math.sqrt(self.dim))
+        else:
+            block_keys = st.block_keys[:, r - 1 : nb * r : r]
+            scores = self._block_scores(q, block_keys)  # (B, S, nb)
+            scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
         # One selection for all rows. The scores above are per row where the call
         # must match one-token calls (_block_scores); the selection then is too:
         # MLX's argpartition is a merge sort whose blocks and merges depend only on
@@ -449,7 +472,7 @@ class Attention(nn.Module):
         stacked = self.__dict__.get("_in")
         if stacked is not None and x.size // x.shape[-1] <= _ATT_STACKED_ROWS and not one_row_at_a_time():
             p = self.q_proj
-            out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
+            out = qmatmul(x, *stacked, p.group_size, p.bits)
             nq, nk = self.q_proj.weight.shape[0], self.k_proj.weight.shape[0]
             q, k, v, qk = mx.split(out, [nq, nq + nk, nq + 2 * nk], axis=-1)
             # Checking guesses, the indexer computes its product per row (_decode: rows_apart),
@@ -463,6 +486,14 @@ class Attention(nn.Module):
         # Each head's q_proj output is [query (head_dim), output gate (head_dim)].
         q, gate = mx.split(qf.reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
+        if self.use_kernels and _NORM_ROPE and B == 1:
+            # norm + rope + transpose in one launch per tensor, q and k read in place.
+            off = offset if isinstance(offset, mx.array) else mx.array([offset], mx.int32)
+            D = self.head_dim
+            q = norm_rope(qf, self.q_norm.weight, self.q_norm.eps, off, self.rope_dims, self.theta, self.n_heads, D, 2 * D)
+            k = norm_rope(kf, self.k_norm.weight, self.k_norm.eps, off, self.rope_dims, self.theta, self.n_kv, D, D)
+            v = vf.reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
+            return q, k, v, gate
         q = self.q_norm(q).transpose(0, 2, 1, 3)
         k = self.k_norm(kf.reshape(B, S, self.n_kv, -1)).transpose(0, 2, 1, 3)
         v = vf.reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
