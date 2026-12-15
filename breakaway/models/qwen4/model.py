@@ -24,7 +24,6 @@ import numpy as np
 
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, qmatmul, same_quantization, stack_in_place
 
-from breakaway.kernels import block_scores
 from breakaway.kernels.norm_rope import norm_rope
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels import block_select, hc_read, moe_fused, router, sparse_attend, streams
@@ -90,8 +89,6 @@ _DN_STACKED_ROWS = 3
 _ATT_STACKED_ROWS = 3
 
 
-# Indexer scores through kernels/block_scores (not bit-identical: another sum order).
-_SCORE_KERNEL = os.environ.get("BREAKAWAY_SCORE_KERNEL", "0") == "1"
 # q/k norms + rope through kernels/norm_rope (same bits, one launch per tensor).
 _NORM_ROPE = os.environ.get("BREAKAWAY_NORM_ROPE", "0") == "1"
 
@@ -396,13 +393,9 @@ class Indexer(nn.Module):
             q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
         n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
         cols = index_range(nb)
-        if self.use_kernels and _SCORE_KERNEL and block_scores.fits(q, st.block_keys, nb, r):
-            # One launch, only the blocks that exist, keys read in place (kernels/block_scores.py).
-            scores = block_scores.scores(mx.contiguous(q), st.block_keys, n_complete, nb, r, math.sqrt(self.dim))
-        else:
-            block_keys = st.block_keys[:, r - 1 : nb * r : r]
-            scores = self._block_scores(q, block_keys)  # (B, S, nb)
-            scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
+        block_keys = st.block_keys[:, r - 1 : nb * r : r]
+        scores = self._block_scores(q, block_keys)  # (B, S, nb)
+        scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
         # One selection for all rows. The scores above are per row where the call
         # must match one-token calls (_block_scores); the selection then is too:
         # MLX's argpartition is a merge sort whose blocks and merges depend only on
