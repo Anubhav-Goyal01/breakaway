@@ -24,7 +24,7 @@ import numpy as np
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
-from breakaway.kernels import hc_read, moe_fused, router, streams
+from breakaway.kernels import hc_read, moe_fused, router, sparse_attend, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits, norm_gate
@@ -558,7 +558,10 @@ class Attention(nn.Module):
         return out.transpose(2, 1, 0, 3)  # (1, heads, S, head_dim)
 
     def _attend_selected(self, q, keys, values, tok, valid):
-        """One query: gather only the selected positions' keys and values."""
+        """One query: gather only the selected positions' keys and values. With kernels,
+        MLX's attention reading them in place (kernels.sparse_attend), bit for bit."""
+        if self.use_kernels and sparse_attend.fits(q, keys, tok[:, :1]):
+            return sparse_attend.attend(q, keys, values, tok[:, :1], valid[:, :1], self.scale)
         B, _, T, D = keys.shape
         first = index_range(0, B * self.n_kv * T, T).reshape(B, -1, 1)
         rows = first + tok[:, :1]

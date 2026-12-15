@@ -795,3 +795,29 @@ def test_attention_stack_is_the_four_products(bits, rows):
     split = mx.split(out, [8192, 8704, 9216], axis=-1)
     for a, b in zip(split, separate):
         assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("n", [2052, 1024, 3001, 9000])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_sparse_attend_is_gather_then_attention(n, dtype):
+    """kernels.sparse_attend: attention of one query a head over selected cache rows read in
+    place, bit for bit MLX's attention over the gathered rows with the selection as its mask,
+    at Qwen4's shapes (16 query heads, 2 kv heads, 256 dims), any rows, some masked."""
+    from breakaway.kernels import sparse_attend
+
+    mx.random.seed(n)
+    rows = 40960
+    keys = mx.random.normal((1, 2, rows, 256)).astype(dtype)
+    values = mx.random.normal((1, 2, rows, 256)).astype(dtype)
+    q = (mx.random.normal((1, 16, 1, 256)) * 0.3).astype(dtype)
+    tok = mx.random.randint(0, rows, (1, 1, n)).astype(mx.int32)
+    valid = mx.random.uniform(shape=(1, 1, n)) > 0.1
+    if not sparse_attend.fits(q, keys, tok):
+        pytest.skip("MLX runs this attention in one pass on this device")
+    first = mx.arange(0, 2 * rows, rows).reshape(1, -1, 1)
+    k = mx.take(keys.reshape(-1, 256), first + tok[:, :1], axis=0)
+    v = mx.take(values.reshape(-1, 256), first + tok[:, :1], axis=0)
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=256**-0.5, mask=valid[:, None])
+    got = sparse_attend.attend(q, keys, values, tok, valid, 256**-0.5)
+    assert got.shape == want.shape
+    assert mx.array_equal(got, want).item()
