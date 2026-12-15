@@ -1041,6 +1041,10 @@ class Qwen4(Runtime, nn.Module):
             out.append(mx.array(g.reshape(T, B, S, -1)))
         return tuple(out)
 
+    @property
+    def gathers_on_host(self) -> bool:
+        return bool(getattr(self, "_host_layers", None))
+
     def deferring(self, build):
         """build() with host gathers deferred to placeholder rows. Returns (result, fill); fill()
         gathers and writes the rows, and must run before anything that reads them is evaluated."""
