@@ -27,7 +27,7 @@ from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_ker
 from breakaway.kernels import router, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
-from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits
+from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits, norm_gate
 from breakaway.runtime import (
     Runtime,
     index_range,
@@ -147,17 +147,17 @@ class GatedDeltaNet(nn.Module):
         stacked = self.__dict__.get("_in")
         if stacked is not None and x.size // x.shape[-1] <= _DN_STACKED_ROWS and not one_row_at_a_time():
             p = self.in_proj_qkv
-            out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
+            src = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
             at = [self.conv_dim, self.conv_dim + self.n_v * self.dv, self.conv_dim + self.n_v * self.dv + self.n_v]
-            mixed, z, b, a = mx.split(out, at, axis=-1)
-            z = z.reshape(B, S, self.n_v, self.dv)
-            src = out
+            mixed, z, b, a = mx.split(src, at, axis=-1)
+            z_src, z_offset = src, self.conv_dim  # z read in place by the gate kernel
         else:
             mixed = self.in_proj_qkv(x)
-            z = self.in_proj_z(x).reshape(B, S, self.n_v, self.dv)
+            z = self.in_proj_z(x)
             b = self.in_proj_b(x)
             a = self.in_proj_a(x)
             src = mixed
+            z_src, z_offset = z, 0
 
         past = state.conv
         if past is None:
@@ -177,9 +177,18 @@ class GatedDeltaNet(nn.Module):
         else:
             rule = delta_rule_kernel if self.use_kernels else delta_rule
             out, state.state = rule(q, k, v, decay, beta, state.state)
-        out = mx.fast.rms_norm(out, self.norm.weight, self.norm.eps)
-        out = (out * self.gate_act(z.astype(mx.float32))).astype(x.dtype)
-        return self.out_proj(out.reshape(B, S, -1))
+        return self.out_proj(self.norm_gate(out, z, z_src, z_offset))
+
+    def norm_gate(self, y: mx.array, z: mx.array, z_src: mx.array, z_offset: int) -> mx.array:
+        """The output: each head of y (B, S, n_v, dv) normalized, gated by z (B, S, n_v * dv),
+        which is z_src's columns from z_offset. With kernels, one launch reading z in
+        place (kernels.deltanet_prep.norm_gate), bit-identical to the ops below."""
+        B, S = y.shape[:2]
+        if self.use_kernels and self.gate_act is mx.sigmoid and prep_fits(self.conv_dim, self.key_dim, self.dv, self.kernel):
+            return norm_gate(y, self.norm.weight, self.norm.eps, z_src, z_offset)
+        out = mx.fast.rms_norm(y, self.norm.weight, self.norm.eps)
+        out = out * self.gate_act(z.reshape(B, S, self.n_v, self.dv).astype(mx.float32))
+        return out.astype(y.dtype).reshape(B, S, -1)
 
 
 def delta_rule(q, k, v, decay, beta, state, steps: bool = False):

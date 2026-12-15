@@ -493,3 +493,41 @@ def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled):
     a, b = per_row(q, keys, values, tok, valid), rows(q, keys, values, tok, valid)
     assert a.shape == b.shape == (1, H, S, D) and a.dtype == b.dtype
     assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("S", [1, 2, 3, 300])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_deltanet_norm_gate_is_the_separate_ops(S, compiled, stacked):
+    """GatedDeltaNet.norm_gate with the kernel (z read in place) equals rms_norm,
+    sigmoid(z) in float32, the multiply and the cast, bit for bit, in and out of
+    mx.compile, z alone or inside a stacked projection's output."""
+    import types
+
+    from breakaway.models.qwen4.model import GatedDeltaNet
+
+    mx.random.seed(S)
+    c = types.SimpleNamespace(linear_num_key_heads=16, linear_key_head_dim=128, linear_num_value_heads=32,
+                              linear_value_head_dim=128, hidden_size=256, group_size=64, bits=4,
+                              linear_conv_kernel_dim=4, rms_norm_eps=1e-6, output_gate_type="sigmoid")
+    weight = (1 + 0.2 * mx.random.normal((128,))).astype(mx.bfloat16)
+    layers = {}
+    for kernels in (False, True):
+        layer = GatedDeltaNet(c, use_kernels=kernels)
+        layer.norm.weight = weight
+        layers[kernels] = layer
+    C, V = layers[True].conv_dim, 32 * 128
+    y = (0.3 * mx.random.normal((1, S, 32, 128))).astype(mx.bfloat16)
+    if stacked:
+        z_src, z_offset = (3 * mx.random.normal((1, S, C + V + 64))).astype(mx.bfloat16), C
+    else:
+        z_src, z_offset = (3 * mx.random.normal((1, S, V))).astype(mx.bfloat16), 0
+    z = z_src[..., z_offset : z_offset + V]
+    runs = []
+    for kernels in (False, True):
+        f = layers[kernels].norm_gate
+        f = mx.compile(f) if compiled else f
+        runs.append(f(y, z, z_src, z_offset))
+    a, b = runs
+    assert a.shape == b.shape == (1, S, V) and a.dtype == b.dtype
+    assert mx.array_equal(a, b).item()
