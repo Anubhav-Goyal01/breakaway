@@ -403,12 +403,13 @@ def speculative_greedy_stream(
         d = mx.argmax(head.forward(pending_ids, head_cache, inputs=(pending_h,))[:, -1], axis=-1)[:, None]
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         picks = mx.argmax(logits, axis=-1)  # (1, 2): after t, after d
+        packet = mx.concatenate([d, picks], axis=1)
 
         def read():
-            d_val, (a0, a1) = d.item(), picks[0].tolist()
+            d_val, a0, a1 = packet[0].tolist()
             return a0 == d_val, d_val, a0, a1
 
-        return _Round([d, picks], d, picks[:, :1], picks[:, 1:], hidden, read)
+        return _Round([d, picks, packet], d, picks[:, :1], picks[:, 1:], hidden, read)
 
     if depth == 1:
         yield from _speculate(model, head, cache, head_cache, round_, lambda: None, t, pending, stats, n)
@@ -420,13 +421,15 @@ def speculative_greedy_stream(
                              lambda scores, i: mx.argmax(scores, axis=-1)[:, None])
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         picks = mx.argmax(logits, axis=-1)  # (1, depth + 1)
+        packet = mx.concatenate([d, picks], axis=1)
 
         def read():
-            dv, pv = d[0].tolist(), picks[0].tolist()
+            row = packet[0].tolist()
+            dv, pv = row[:depth], row[depth:]
             k = _accepted([a == b for a, b in zip(pv, dv)], depth)
             return k, dv[:k] + [pv[k]]
 
-        return _DeepRound([d, picks], d, picks, hidden, read, depth=depth)
+        return _DeepRound([d, picks, packet], d, picks, hidden, read, depth=depth)
 
     yield from _speculate_deep(model, head, cache, head_cache, deep_round, lambda D: None, t, pending, stats, n, depth)
 
@@ -471,11 +474,13 @@ def speculative_sample_stream(
         else:
             accepted, replacement = accept_or_resample_candidates(p_idx[:, 0], p[:, 0], q_idx, q, d[:, 0], k_check)
         bonus = draw_candidate(p_idx[:, 1], p[:, 1], k_bonus)
+        packet = mx.concatenate([x.reshape(-1).astype(mx.int32) for x in (accepted, d, replacement, bonus)])
 
         def read():
-            return accepted.item(), d.item(), replacement.item(), bonus.item()
+            ok, d_val, r_val, b_val = packet.tolist()
+            return bool(ok), d_val, r_val, b_val
 
-        return _Round([accepted, d, replacement, bonus], d, replacement[:, None], bonus[:, None], hidden, read)
+        return _Round([accepted, d, replacement, bonus, packet], d, replacement[:, None], bonus[:, None], hidden, read)
 
     if depth == 1:
         yield from _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n)
@@ -507,13 +512,15 @@ def speculative_sample_stream(
             accepted, replacement = accept_or_resample_candidates(p_idx[:, :depth], p[:, :depth], q_idx, q, d, k_check)
         bonus = draw_candidate(p_idx[:, depth], p[:, depth], k_bonus)
         nexts = mx.concatenate([replacement, bonus[:, None]], axis=1)  # (1, depth + 1)
+        packet = mx.concatenate([accepted.astype(mx.int32), d.astype(mx.int32), nexts.astype(mx.int32)], axis=1)
 
         def read():
-            ok, dv, nv = accepted[0].tolist(), d[0].tolist(), nexts[0].tolist()
+            row = packet[0].tolist()
+            ok, dv, nv = row[:depth], row[depth : 2 * depth], row[2 * depth :]
             k = _accepted(ok, depth)
             return k, dv[:k] + [nv[k]]
 
-        return _DeepRound([accepted, d, nexts], d, nexts, hidden, read, depth=depth)
+        return _DeepRound([accepted, d, nexts, packet], d, nexts, hidden, read, depth=depth)
 
     yield from _speculate_deep(model, head, cache, head_cache, deep_round, deep_next_keys, t, pending, stats, n, depth)
 
