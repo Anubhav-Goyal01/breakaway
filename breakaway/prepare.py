@@ -146,42 +146,46 @@ def write(weights: dict[str, mx.array], dst: Path) -> None:
     (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=1))
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("dst", type=Path, help="folder to write the prepared model to")
-    p.add_argument("--source", default=REPO, help=f"a Hugging Face repo or a local folder (default {REPO})")
-    p.add_argument("--delete-source", action="store_true", help="delete the downloaded checkpoint afterwards")
-    args = p.parse_args()
-
-    args.dst.mkdir(parents=True, exist_ok=True)
-    src = source_dir(args.source, local_only=True)
+def prepare(dst: Path, source: str = REPO, delete_source: bool = False) -> None:
+    """Write the prepared model to dst, downloading the source if it isn't cached."""
+    dst.mkdir(parents=True, exist_ok=True)
+    src = source_dir(source, local_only=True)
     need = 34e9 if src else 68e9
-    free = shutil.disk_usage(args.dst).free
+    free = shutil.disk_usage(dst).free
     if free < need:
         sys.exit(f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available")
-    src = src or source_dir(args.source)
+    src = src or source_dir(source)
     raw = json.loads((src / "config.json").read_text())
     config = Qwen4Config.from_file(src / "config.json")
     mx.set_cache_limit(1 << 30)
     weights = {}
     for file in sorted(src.glob("model-0*.safetensors")):
         weights.update(mx.load(str(file)))
-    write(rewrite(weights, config), args.dst)
+    write(rewrite(weights, config), dst)
 
     quant = quantization(raw)
-    (args.dst / "config.json").write_text(json.dumps({**raw, "quantization": quant, "quantization_config": quant}, indent=2))
+    (dst / "config.json").write_text(json.dumps({**raw, "quantization": quant, "quantization_config": quant}, indent=2))
     for name in COPIED:
-        shutil.copy(src / name, args.dst / name)
+        shutil.copy(src / name, dst / name)
 
     from breakaway.load import load
 
-    load(args.dst, lazy=True)
-    print(f"done: {args.dst}", flush=True)
-    if args.delete_source and not Path(args.source).is_dir():
+    load(dst, lazy=True)
+    print(f"prepared {dst}", flush=True)
+    if delete_source and not Path(source).is_dir():
         from huggingface_hub import scan_cache_dir
 
         scan_cache_dir().delete_revisions(src.name).execute()
-        print(f"deleted the downloaded {args.source}")
+        print(f"deleted the download of {source}")
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("dst", type=Path, help="folder to write the prepared model to")
+    p.add_argument("--source", default=REPO, help=f"a Hugging Face repo or a local folder (default {REPO})")
+    p.add_argument("--delete-source", action="store_true", help="delete the downloaded checkpoint afterwards")
+    args = p.parse_args(argv)
+    prepare(args.dst, args.source, args.delete_source)
 
 
 if __name__ == "__main__":
