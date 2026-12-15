@@ -1,13 +1,7 @@
-"""The correctness bar: our engine against the reference as it normally runs
-(fast kernels on), teacher-forced on a frozen ~2,500-token text.
-
-The noise floor in data/noise_floor.json is how far the reference with its
-kernels off lands from the reference with its kernels on: two correct
-implementations of the same math. A correct change to our engine rounds
-differently and can land a little past the floor, so the bar is a multiple of
-it, set in the gap between measured correct variants and planted bugs
-(tools/calibrate_bar.py). Floor and bar were set once, before any speed work,
-and are never moved to make this test pass.
+"""The correctness bar: our engine against the reference with its kernels on, teacher-forced on a
+frozen ~2,500-token text. The floor (data/noise_floor.json) is the reference with kernels off against
+itself with kernels on. The floor is measured from the reference alone; the bar is a fixed multiple
+of it, set between correct variants and planted bugs (tools/calibrate_bar.py).
 """
 
 import hashlib
