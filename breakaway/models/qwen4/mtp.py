@@ -4,6 +4,7 @@ Row p pairs the main model's state h_p (before its final mixer) with t_{p+1} and
 as in SGLang's qwen4_exp_mtp.py and vLLM's Qwen4ExpMTP.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 import mlx.core as mx
@@ -31,8 +32,7 @@ class Qwen4MTP(Runtime, nn.Module):
         self.pre_fc_norm_hidden = Norm(hc * d, c.rms_norm_eps)
         self.fc_embedding = QLinear(d, d, *q)
         self.fc_hidden = QLinear(d, d, *q)
-        layer_config = _with_bits(c, bits)
-        self.layers = [DecoderLayer(layer_config, c.layer_types.index("full_attention"), None, main.options)]
+        self.layers = [DecoderLayer(replace(c, bits=bits), c.layer_types.index("full_attention"), None, main.options)]
         self.hyper_connection_mixer = GatedResidual(c, inject=False)
         self.hc, self.d, self.bits = hc, d, bits
         object.__setattr__(self, "_main", main)  # shared embedding and lm_head, not our parameters
@@ -61,12 +61,6 @@ class Qwen4MTP(Runtime, nn.Module):
             x = x[:, -1:]
         logits = self.__dict__.get("_draft_lm_head", main.lm_head)(self.hyper_connection_mixer(x))
         return (logits, hidden) if returning_hidden() else logits
-
-
-def _with_bits(c, bits):
-    from dataclasses import replace
-
-    return replace(c, bits=bits)
 
 
 def _module(root, path: str):
