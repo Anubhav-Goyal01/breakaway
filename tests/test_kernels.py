@@ -919,3 +919,28 @@ def test_sparse_attend_rows_is_gather_then_attention(S):
     got = sparse_attend.attend_rows(q, keys, values, tok, valid, 256**-0.5)
     assert got.shape == want.shape
     assert mx.array_equal(got, want).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("S", [1, 3, 17])
+@pytest.mark.parametrize("pos", [0, 2047, 32767])
+@pytest.mark.parametrize("heads,D,stride,first", [(16, 256, 512, 0), (2, 256, 256, 0), (4, 128, 128, 0), (1, 128, 128, 2048)])
+def test_norm_rope_is_rms_norm_then_rope(heads, D, stride, first, pos, S, dtype):
+    """kernels.norm_rope: rms_norm, the transpose and rope (non-traditional, the first
+    64 dims rotated) in one launch, bit for bit as mx.fast.rms_norm then mx.fast.rope,
+    reading the heads in place from a wider row (stride, first: attention's q next to
+    its gate, the indexer's q next to its k); call lengths share one kernel."""
+    from breakaway.kernels.norm_rope import norm_rope
+
+    mx.random.seed(S + pos)
+    x = (mx.random.normal((1, S, first + heads * stride)) * 3).astype(dtype)
+    w = (mx.random.normal((D,)) * 0.2 + 1).astype(dtype)
+    off = mx.array([pos], mx.int32)
+    h = mx.stack([x[0, :, first + j * stride : first + j * stride + D] for j in range(heads)], axis=1)[None]
+    want = mx.fast.rope(mx.fast.rms_norm(h, w, 1e-6).transpose(0, 2, 1, 3), 64, traditional=False, base=1e7, scale=1.0,
+                        offset=off)
+    got = norm_rope(x, w, 1e-6, off, 64, 1e7, heads, D, stride, first)
+    assert got.shape == want.shape and mx.array_equal(got, want).item()
+    # a column slice of a wider product, read in place
+    wide = mx.concatenate([x, mx.zeros((1, S, 40), dtype)], axis=-1)[..., : x.shape[-1]]
+    assert mx.array_equal(norm_rope(wide, w, 1e-6, off, 64, 1e7, heads, D, stride, first), want).item()

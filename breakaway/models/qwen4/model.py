@@ -24,6 +24,7 @@ import numpy as np
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
+from breakaway.kernels.norm_rope import norm_rope
 from breakaway.kernels import block_select, hc_read, moe_fused, router, sparse_attend, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
@@ -369,14 +370,24 @@ class Indexer(nn.Module):
         window = mx.take(st.index_keys, mx.maximum(rows, 0).flatten(), axis=1).reshape(B, S, r, -1)
         window = mx.where((rows >= 0)[None, :, :, None], window, mx.zeros_like(window))
         pooled = window.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
-        block_key = self.rope(self.k_layernorm(pooled), offset=pos - (r - 1))
+        if self.use_kernels and B == 1:
+            n = self.k_layernorm
+            block_key = norm_rope(pooled, n.weight, n.eps, pos - (r - 1), self.rope_dims, self.theta, 1, self.dim, self.dim)
+            block_key = block_key.reshape(B, S, self.dim)
+        else:
+            block_key = self.rope(self.k_layernorm(pooled), offset=pos - (r - 1))
         st.block_keys = mx.slice_update(st.block_keys, block_key, pos, axes=(1,))
         if nb == 0:
             return None
 
         # Score the first nb blocks (a band that covers the positions); later ones are masked.
         block_keys = st.block_keys[:, r - 1 : nb * r : r]
-        q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
+        if self.use_kernels and B == 1:
+            n = self.q_layernorm
+            q = norm_rope(qk, n.weight, n.eps, pos, self.rope_dims, self.theta, self.n_heads, self.dim, self.dim)
+            q = q.astype(mx.float32)
+        else:
+            q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
         n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
         scores = self._block_scores(q, block_keys)  # (B, S, nb)
         cols = index_range(nb)
@@ -465,6 +476,14 @@ class Attention(nn.Module):
         # Each head's q_proj output is [query (head_dim), output gate (head_dim)].
         q, gate = mx.split(qf.reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
+        if self.use_kernels and B == 1:
+            # norm + rope + transpose in one launch per tensor, q and k read in place.
+            off = offset if isinstance(offset, mx.array) else mx.array([offset], mx.int32)
+            D = self.head_dim
+            q = norm_rope(qf, self.q_norm.weight, self.q_norm.eps, off, self.rope_dims, self.theta, self.n_heads, D, 2 * D)
+            k = norm_rope(kf, self.k_norm.weight, self.k_norm.eps, off, self.rope_dims, self.theta, self.n_kv, D, D)
+            v = vf.reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
+            return q, k, v, gate
         q = self.q_norm(q).transpose(0, 2, 1, 3)
         k = self.k_norm(kf.reshape(B, S, self.n_kv, -1)).transpose(0, 2, 1, 3)
         v = vf.reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
