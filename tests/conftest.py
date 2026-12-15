@@ -103,7 +103,8 @@ def qwen4_with(pair, qwen4_path):
             weights = dict(tree_flatten(pair[1].parameters()))
             model = load(qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options), map_host=False)
             model.share_stacks(pair[1])
-            assert_same_stacks(model, pair[1])
+            if model.options.use_kernels and model.options.stack_projections:  # else it runs unstacked by design
+                assert_same_stacks(model, pair[1])
             built[key] = model
         return built[key]
 
