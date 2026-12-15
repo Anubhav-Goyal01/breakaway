@@ -16,7 +16,7 @@
   },
   "allowed_margin": 1.125,
   "why": "2x the largest margin that flipped in the floor (0.5625), the multiple the other bars use.",
-  "measured_on": "floor: mlx 0.32.5, mlx-lm 7b35ab5",
+  "measured_on": "floor: tools/measure_margin_floor.py, mlx 0.32.5, mlx-lm 7b35ab5",
   "windows": [
     [
       2116,
