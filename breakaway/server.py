@@ -764,6 +764,14 @@ class Engine:
 
         if self.head and (self.fallback or self.stats.switches or self.stats.pending is None):
             return None
+        # A closed speculative stream rolls back to before tokens[0]; a plain one closed early
+        # has already fed tokens[0] (its next step was queued: speculative.greedy_stream), one
+        # that ran to its n has not. Read which from the cache, never assume it.
+        held = self.cache.position - (position - len(tokens))
+        if held == 1 and not self.head and len(tokens) > 1:
+            tokens = tokens[1:]
+        elif held != 0:
+            return None  # the worker rereads from the last snapshot
         x = self.mx.array(tokens)[None]
         pending = None
         if x.shape[1] > 1:

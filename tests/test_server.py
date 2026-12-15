@@ -714,6 +714,35 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
         assert m <= allowed, (fed, i, m)
 
 
+def test_resume_without_the_head_goes_on_exactly(qwen4_with):
+    """F28: a plain stream (no --mtp) closed early has already fed its last token, so a
+    resume after a thinking cut must not feed it again. Exact short calls, so the resumed
+    run is the uninterrupted one token for token. Fed 1 and 3: the server feeds the close
+    of thinking; with nothing fed the cache can't go on (it reports None: reread)."""
+    from breakaway.server import Engine
+
+    exact = qwen4_with(exact_short_calls=True)
+    ids = json.loads((Path(__file__).parent / "data" / "eval_ids.json").read_text())[:700]
+    engine = Engine(exact, None, max_len=4096)
+    N = 90
+    s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+    whole = list(s)
+    s.close()
+    for fed in (0, 1, 3):
+        s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
+        got = []
+        for t in s:
+            got.append(t)
+            if len(got) == 40:
+                break
+        s.close()
+        tail = engine.resume(len(ids) + 40 + fed, whole[39 : 40 + fed], N - 40 - fed, 0.0, 0, 1.0, 0)
+        if fed == 0:
+            assert tail is None
+            continue
+        assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
+
+
 def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with):
     """The same resume with exact_short_calls, where a checking call rounds as one-token
     calls do: no near-tie allowance, the resumed run is the uninterrupted one token for
