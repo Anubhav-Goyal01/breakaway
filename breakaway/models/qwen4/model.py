@@ -89,8 +89,6 @@ _DN_STACKED_ROWS = 3
 _ATT_STACKED_ROWS = 3
 
 
-# q/k norms + rope through kernels/norm_rope (same bits, one launch per tensor).
-_NORM_ROPE = os.environ.get("BREAKAWAY_NORM_ROPE", "0") == "1"
 
 
 class GatedDeltaNet(nn.Module):
@@ -374,7 +372,7 @@ class Indexer(nn.Module):
         window = mx.take(st.index_keys, mx.maximum(rows, 0).flatten(), axis=1).reshape(B, S, r, -1)
         window = mx.where((rows >= 0)[None, :, :, None], window, mx.zeros_like(window))
         pooled = window.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
-        if self.use_kernels and _NORM_ROPE and B == 1:
+        if self.use_kernels and B == 1:
             n = self.k_layernorm
             block_key = norm_rope(pooled, n.weight, n.eps, pos - (r - 1), self.rope_dims, self.theta, 1, self.dim, self.dim)
             block_key = block_key.reshape(B, S, self.dim)
@@ -385,7 +383,7 @@ class Indexer(nn.Module):
             return None
 
         # Score the first nb blocks (a band that covers the positions); later ones are masked.
-        if self.use_kernels and _NORM_ROPE and B == 1:
+        if self.use_kernels and B == 1:
             n = self.q_layernorm
             q = norm_rope(qk, n.weight, n.eps, pos, self.rope_dims, self.theta, self.n_heads, self.dim, self.dim)
             q = q.astype(mx.float32)
@@ -479,7 +477,7 @@ class Attention(nn.Module):
         # Each head's q_proj output is [query (head_dim), output gate (head_dim)].
         q, gate = mx.split(qf.reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
-        if self.use_kernels and _NORM_ROPE and B == 1:
+        if self.use_kernels and B == 1:
             # norm + rope + transpose in one launch per tensor, q and k read in place.
             off = offset if isinstance(offset, mx.array) else mx.array([offset], mx.int32)
             D = self.head_dim

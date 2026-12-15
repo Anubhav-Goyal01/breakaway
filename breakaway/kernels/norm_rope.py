@@ -75,6 +75,7 @@ _SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const uint S = threadgroups_per_grid.y;  // rows: a runtime value, so each call length reuses one kernel (MLX hashes template args into the source)
     device T* o = out + (size_t(head) * S + row) * D;
     float L = scale[0] * static_cast<float>(offset[0] + int(row));
     for (int c = lid; c < D; c += TPB) {
@@ -119,7 +120,7 @@ def norm_rope(x: mx.array, w: mx.array, eps: float, offset: mx.array, rot: int, 
     return _kernel(
         inputs=[x, w, mx.array([eps], mx.float32), offset.astype(mx.int32).reshape(-1)[:1],
                 mx.array([float(log2_base)], mx.float32), mx.array([1.0], mx.float32)],
-        template=[("T", x.dtype), ("D", D), ("ROT", rot), ("S", S), ("TPB", tpb),
+        template=[("T", x.dtype), ("D", D), ("ROT", rot), ("TPB", tpb),
                   ("HEAD_STRIDE", head_stride), ("OFFSET", first)],
         grid=(tpb * heads, S, 1),
         threadgroup=(tpb, 1, 1),
