@@ -10,12 +10,15 @@ decode loop only GPU time is on the critical path.
 Timing parts in isolation overstates small ones: each isolated run pays fixed
 launch and wait costs that the real step shares.
 
---tokens 2: each step is a two-token call with hidden states (a checking call
-without keep_steps: the stand-ins do not record steps),
-as speculative decoding runs it; compare with the default one-token step to see
-what the second row costs per part.
+--tokens 2: each step is a two-token call with hidden states, as speculative
+decoding runs it; compare with the default one-token step to see what the second
+row costs per part. Add --keep-steps for the call exactly as served (keep_steps:
+the router kernel, the per-row indexer); the stand-ins that would skip recording
+a recurrent field's steps (DeltaNet, delta rule, PLE) are left out then.
+--ids: the token ids (a JSON list, or an object with "ids"); past the indexer's
+budget (2,048) the indexer selects, so position it like the served context.
 
-usage: python bench/split.py MODEL_DIR [--prompt N] [--rounds R] [--tokens T]
+usage: python bench/split.py MODEL_DIR [--prompt N] [--rounds R] [--tokens T] [--keep-steps] [--ids FILE]
 """
 
 import argparse
@@ -135,19 +138,31 @@ def main():
     a.add_argument("--rounds", type=int, default=6)
     a.add_argument("--steps", type=int, default=20)
     a.add_argument("--tokens", type=int, default=1)
+    a.add_argument("--keep-steps", action="store_true")
+    a.add_argument("--ids", default=str(REPO / "tests/data/eval_ids.json"))
     args = a.parse_args()
     model = load(Path(args.model_dir))
     config = json.loads((Path(args.model_dir) / "config.json").read_text())
     NGRAM_DIM[0] = config.get("text_config", config)["ple_embed_dim"]
-    ids = mx.array(json.loads((REPO / "tests/data/eval_ids.json").read_text())[: args.prompt])[None]
+    loaded = json.loads(Path(args.ids).read_text())
+    loaded = loaded["ids"] if isinstance(loaded, dict) else loaded
+    if len(loaded) < args.prompt:
+        raise SystemExit(f"{args.ids} has {len(loaded)} ids, fewer than --prompt {args.prompt}")
+    ids = mx.array(loaded[: args.prompt])[None]
     T = args.tokens
     cache = model.make_cache(args.prompt + T * args.steps + 256)
-    y = mx.argmax(model.forward(ids, cache)[:, -1], -1)[:, None]
+    start = 0
+    while args.prompt - start > 2048:  # a long prompt in chunks, as the server feeds it
+        mx.eval(model.forward(ids[:, start : start + 2048], cache, last_logits=True))
+        start += 2048
+    y = mx.argmax(model.forward(ids[:, start:], cache)[:, -1], -1)[:, None]
     mx.eval(y)
     mx.clear_cache()
     start = model.snapshot(cache)
 
-    variants = {"full step": contextlib.nullcontext, **STANDINS}
+    recording = {"ple hash+gathers", "ple gate+conv", "delta rule", "deltanet (whole)", "ple"}
+    standins = {n: f for n, f in STANDINS.items() if not (args.keep_steps and n in recording)}
+    variants = {"full step": contextlib.nullcontext, **standins}
     build = {n: [] for n in variants}
     gpu = {n: [] for n in variants}
     for r in range(args.rounds + 1):
@@ -161,7 +176,7 @@ def main():
                     if T == 1:
                         nxt = mx.argmax(model.forward(tok, cache)[:, -1], -1)[:, None]
                     else:
-                        logits, hidden = model.forward(tok, cache, with_hidden=True)  # keep_steps: stand-ins skip recording steps (it costs ~0.3 ms)
+                        logits, hidden = model.forward(tok, cache, with_hidden=True, keep_steps=args.keep_steps)
                         nxt = mx.argmax(logits, -1)
                     t1 = time.perf_counter()
                     mx.eval(nxt)
@@ -172,10 +187,10 @@ def main():
                     tok = nxt
     med = {n: (statistics.median(build[n]) * 1e3, statistics.median(gpu[n]) * 1e3) for n in variants}
     b0, g0 = med["full step"]
-    print(f"tokens per call {T}, position {args.prompt}, median of {args.rounds} interleaved rounds x {args.steps - 3} steps")
+    print(f"tokens per call {T}{' (keep_steps)' if args.keep_steps else ''}, position {args.prompt}, median of {args.rounds} interleaved rounds x {args.steps - 3} steps")
     print(f"{'':22s} {'build ms':>9s} {'gpu ms':>8s} {'gpu saved':>10s}")
     print(f"{'full step':22s} {b0:9.2f} {g0:8.2f}")
-    for name in sorted(STANDINS, key=lambda n: med[n][1]):
+    for name in sorted(standins, key=lambda n: med[n][1]):
         b, g = med[name]
         print(f"{name:22s} {b:9.2f} {g:8.2f} {g0 - g:10.2f}")
 
