@@ -1019,7 +1019,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 length = int(self.headers.get("content-length") or 0)
             except ValueError:
-                raise RequestError("invalid content-length") from None
+                length = -1
+            if length < 0:
+                raise RequestError("invalid content-length")
             if length > MAX_BODY:
                 raise RequestError(f"request body over {MAX_BODY} bytes", 413, "request_too_large")
             try:

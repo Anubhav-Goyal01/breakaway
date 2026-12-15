@@ -1023,6 +1023,7 @@ def test_only_json_bodies_within_the_size_limit_are_read():
     try:
         assert _status(srv, {"content-type": "text/plain"}) == 415
         assert _status(srv, {"content-length": str(MAX_BODY + 1)}, body=b"") == 413
+        assert _status(srv, {"content-length": "-5"}, body=b"") == 400
         assert _status(srv, {"content-type": "application/json; charset=utf-8"}) == 404
     finally:
         srv.shutdown()
