@@ -9,7 +9,9 @@ import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
-_HOLD = re.compile("(\\d+)")  # a held message text in the rendered template
+# Private-use characters, which the template never writes, mark where a held message text goes.
+OPEN, CLOSE = "\ue000", "\ue001"
+_HOLD = re.compile(OPEN + r"(\d+)" + CLOSE)
 
 
 class _Generation(jinja2.ext.Extension):
@@ -66,7 +68,7 @@ class ChatFormat:
 
         def hold(text):
             held.append(text)
-            return f"{len(held) - 1}"
+            return f"{OPEN}{len(held) - 1}{CLOSE}"
 
         flat = self.render(_hold_texts(messages, hold), tools, add_generation_prompt, **options)
         ids, run = [], []
