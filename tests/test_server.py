@@ -1182,11 +1182,10 @@ def test_losing_reads_acceptance_and_round_times():
     checks, lost = _judged(times, oks)
     assert lost is None and all(g > 1.1 for _, g in checks)
     assert _judged(*_rounds(200, 2, miss_s=0.026))[1] == 65
-    stalled = list(times)
-    stalled[100] += 2.0
-    assert _judged(stalled, oks) == (checks, None)
-    slow = _judged([3 * t for t in times], oks)
-    assert slow[1] is None and all(abs(g - h) < 1e-9 for (_, g), (_, h) in zip(slow[0], checks))
+    for other in ([t + 2.0 if i == 100 else t for i, t in enumerate(times)], [3 * t for t in times]):
+        got, lost = _judged(other, oks)  # the same checks and gains, to rounding (times are sums of floats)
+        assert lost is None and [i for i, _ in got] == [i for i, _ in checks]
+        assert all(abs(g - h) < 1e-9 for (_, g), (_, h) in zip(got, checks))
 
 
 @pytest.mark.parametrize("side, lost", [(0.99, 65), (1.01, None)])

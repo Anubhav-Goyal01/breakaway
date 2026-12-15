@@ -167,7 +167,7 @@ def test_growth_keeps_the_steps_other_caches_use():
     model.forward(TOKENS[:, 3:4], b)  # b, still at 4: the same compiled step, not a new trace
     assert b.capacity == 4
     assert {k: f for k, f in model._compiled_steps.items() if k[0] == 4} == at4
-    del b
+    del b, c  # c: the loop's last cache, b
     gc.collect()
     model.forward(TOKENS[:, 5:9], a)  # grows a to 12: no live cache at 4 or 8
     model.forward(TOKENS[:, 9:10], a)
