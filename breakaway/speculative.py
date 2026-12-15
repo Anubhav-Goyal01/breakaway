@@ -27,6 +27,8 @@ import mlx.core as mx
 
 from breakaway.engine import PREFILL_CHUNK
 
+BLOCK = 128
+
 
 @dataclass(frozen=True)
 class Sampling:
@@ -40,19 +42,29 @@ class Sampling:
 
 
 def candidates(logits: mx.array, s: Sampling) -> tuple[mx.array, mx.array]:
-    """The distribution tokens are drawn from, as its candidates: token ids (..., n)
-    and their probabilities (..., n), float32; tokens outside have probability 0.
-    With top_k, n = 2 * top_k (a partition, not a sort of the vocabulary: 2x
-    cheaper per row, measured). Every token tied with the k-th value is kept (the
-    usual top-k mask, x < k-th value); the pool holds up to top_k more of them."""
+    """Token ids and float32 probabilities (..., n) a draw picks from, by value then lower id."""
     x = logits.astype(mx.float32) / s.temperature
     V = x.shape[-1]
     if not s.top_k or s.top_k >= V:
         return mx.broadcast_to(mx.arange(V), x.shape), _top_p(mx.softmax(x, axis=-1), s.top_p)
-    pool = min(2 * s.top_k, V)
-    idx = mx.argpartition(-x, pool - 1, axis=-1)[..., :pool]
-    cand = mx.take_along_axis(x, idx, axis=-1)
-    kth = mx.sort(cand, axis=-1)[..., -s.top_k][..., None]
+    n = min(2 * s.top_k, V)
+    b = max(1, min(BLOCK, V // n))
+    lead = x.shape[:-1]
+    if V % b:
+        x = mx.pad(x, [(0, 0)] * len(lead) + [(0, b - V % b)], constant_values=-mx.inf)
+    blocks = x.reshape(*lead, -1, b)
+    # MLX's argpartition sorts the whole row. A token at or above the k-th value lies in a block
+    # whose largest entry is too, so the n best blocks hold every such token.
+    best = mx.argpartition(-blocks.max(axis=-1), n - 1, axis=-1)[..., :n]
+    near = mx.take_along_axis(blocks, best[..., None], axis=-2).reshape(*lead, n * b)
+    j = mx.argpartition(-near, n - 1, axis=-1)[..., :n]
+    idx = mx.take_along_axis(best, j // b, axis=-1) * b + j % b
+    cand = mx.take_along_axis(near, j, axis=-1)
+    a, c = cand[..., None, :], cand[..., :, None]
+    rank = ((a > c) | ((a == c) & (idx[..., None, :] < idx[..., :, None]))).sum(axis=-1)
+    idx = mx.put_along_axis(mx.zeros_like(idx), rank, idx, axis=-1)
+    cand = mx.put_along_axis(mx.zeros_like(cand), rank, cand, axis=-1)
+    kth = cand[..., s.top_k - 1 : s.top_k]
     return idx, _top_p(mx.softmax(mx.where(cand < kth, -mx.inf, cand), axis=-1), s.top_p)
 
 
