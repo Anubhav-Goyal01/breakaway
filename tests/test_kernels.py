@@ -714,8 +714,8 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
     fused = run()
     if lowrank % ((32 // bits) * 2 * 32) and lowrank not in (64, 128):
         # 4-bit rows of 256: MLX's plain qmv (not qmv_fast, whose block is 512), which hc_read does not do
-        assert not calls
-        pytest.skip("up product outside qmv_fast and qmv_quad: the separate ops")
+        assert not calls  # the up product is outside qmv_fast and qmv_quad: the separate ops run
+        return
     assert calls
     monkeypatch.setattr(hc_read, "fits", lambda *a: False)
     separate = run()
@@ -725,8 +725,7 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
         assert mx.array_equal(a, b).item(), (a != b).sum()
 
 
-@pytest.mark.parametrize("S", [1, 2, 3])
-@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("S,keep", [(1, False), (2, False), (2, True), (3, False), (3, True)])  # checking calls have 2+ tokens
 @pytest.mark.parametrize("rowwise", [False, True])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("bits", [4, 8])
@@ -741,8 +740,6 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
     from breakaway.models.qwen4 import model as qm
     from breakaway.models.qwen4.cache import DeltaNetState
 
-    if keep and S == 1:
-        pytest.skip("checking calls have 2 or more tokens")
     mx.random.seed(110 + S + bits)
     c = types.SimpleNamespace(linear_num_key_heads=16, linear_key_head_dim=128, linear_num_value_heads=32,
                               linear_value_head_dim=128, hidden_size=2048, group_size=64, bits=bits,
