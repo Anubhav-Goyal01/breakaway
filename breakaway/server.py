@@ -348,10 +348,12 @@ class Handler(BaseHTTPRequestHandler):
             "usage": {"input_tokens": len(ids), "cache_read_input_tokens": 0, "output_tokens": 0},
         }
         stream = bool(body.get("stream"))
-        send = self._stream_start() if stream else (lambda name, data: None)
+        send, release = self._stream_start() if stream else ((lambda name, data: None), (lambda: None))
         try:
             stop_reason, out, started, first = None, 0, False, None
             while True:
+                if job.events.empty():
+                    release()  # nothing more is ready: the client gets what is held in one write
                 kind, value = self._next_event(job)
                 if kind == "start":
                     self.stats.update(hit=value, queued=round(time.perf_counter() - self.t0, 3))
@@ -400,10 +402,15 @@ class Handler(BaseHTTPRequestHandler):
                 send("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": asm.stop_sequence},
                                        "usage": {"output_tokens": out}})
                 send("message_stop", {"type": "message_stop"})
+                release()
             else:
                 self._json(200, message)
         finally:
             job.cancel.set()  # done, failed or the client went away: stop generating
+            try:
+                release()
+            except OSError:
+                pass
 
     CHECK_EVERY = 0.5  # s between the worker / client checks, whether or not events are flowing
 
@@ -433,8 +440,8 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def _stream_start(self):
-        """send(name, data) for an SSE response; headers go out with the first event."""
-        opened = False
+        """send(name, data) and release() for an SSE response: events are held until release writes them at once."""
+        opened, held = False, []
 
         def send(name, data):
             nonlocal opened
@@ -448,10 +455,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.close_connection = True
                 opened = True
-            self.wfile.write(_sse(name, data))
-            self.wfile.flush()
+            held.append(_sse(name, data))
 
-        return send
+        def release():
+            if held:
+                self.wfile.write(b"".join(held))
+                self.wfile.flush()
+                held.clear()
+
+        return send, release
 
 
 @dataclass(frozen=True)
