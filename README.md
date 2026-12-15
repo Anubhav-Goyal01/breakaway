@@ -57,6 +57,10 @@ In Claude Code sessions (prompts of 20K to 90K tokens, sampled), decode ran at a
 - At 32K tokens of context, speculative greedy output can differ from plain greedy output
   after some tokens (each step is checked against the model, so this is a numerics question, not
   lost quality); under investigation.
+- Three of the quality tests in `tests/test_quality.py` fail on this release, by small margins:
+  a long text read in 512-token pieces, a short text, and checking drafted tokens at 8K tokens of
+  context. In all three, agreement with mlx-lm on the chosen tokens is within the limit. Only
+  perplexity is over it. The cause is being tracked down.
 - `--fallback` is experimental.
 - Memory: the model, its draft head, the n-gram tables (memory-mapped) and two 64K cache slots fit in
   48 GB. Smaller machines are untested.
@@ -146,8 +150,9 @@ uv run python bench/bandwidth.py
 ## How it was built
 
 Most of this code was written with Claude Code. I set the direction and made the decisions.
-Nothing went in unless the tests passed. They compare each part of the model with mlx-lm, and
-most of the custom GPU kernels must give exactly the same numbers as MLX's own operations. The
+Each release runs the full test suite first, and tests that still fail are listed under Known
+issues. The tests compare each part of the model with mlx-lm, and most of the custom GPU kernels
+must give exactly the same numbers as MLX's own operations. The
 scripts in `bench/` let you measure the speed on your own Mac.
 
 ## Credits
