@@ -19,7 +19,6 @@ from tests.reference import DATA, load_pair, set_reference_kernels  # noqa: E402
 from tests.tolerance import errors  # noqa: E402
 
 
-
 def reference_layers(ref, ids):
     from mlx_lm.layers.attention import create_attention_mask
     from mlx_lm.layers.recurrent import create_ssm_mask

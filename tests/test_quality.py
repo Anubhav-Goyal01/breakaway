@@ -18,11 +18,11 @@ import pytest
 
 from .reference import (
     DATA,
-    floor_dir,
     LONG_STEPS,
     LONG_WINDOWS,
     chunked_feed,
     eval_ids,
+    floor_dir,
     frozen_reference,
     our_step,
     quality,
@@ -49,13 +49,12 @@ def _live(request, compute):
 def _live_long(request, ids):
     def compute(ref):
         ref_cache = ref.make_cache()
-        ref_call = lambda x: ref(x, cache=ref_cache)  # noqa: E731
-        base = teacher_forced_windows(chunked_feed(ref_call, 2048), ref_call, ids)
-        del ref_cache
-        mx.clear_cache()
-        return base
+        ref_call = lambda x: ref(x, cache=ref_cache)
+        return teacher_forced_windows(chunked_feed(ref_call, 2048), ref_call, ids)
 
-    return _live(request, compute)
+    base = _live(request, compute)
+    mx.clear_cache()
+    return base
 
 
 @pytest.mark.parametrize("chunk", [0, 512], ids=["prompt_in_one_call", "prompt_in_chunks_of_512"])

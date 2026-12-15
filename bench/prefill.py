@@ -52,8 +52,8 @@ def main():
     text = json.loads((DATA / "eval_ids.json").read_text())
     if args.engine == "ours":
         model = load(Path(args.model_dir))
-        make_cache = lambda n: model.make_cache(max(args.max_len, n))  # noqa: E731
-        run = lambda ids, cache, chunk: prefill(model, ids, cache, chunk)  # noqa: E731
+        make_cache = lambda n: model.make_cache(max(args.max_len, n))
+        run = lambda ids, cache, chunk: prefill(model, ids, cache, chunk)
     else:
         from mlx_lm import load as load_reference
 
@@ -61,7 +61,7 @@ def main():
 
         model = load_reference(args.model_dir)[0]
         set_reference_kernels(model, True)
-        make_cache = lambda n: model.make_cache()  # noqa: E731
+        make_cache = lambda n: model.make_cache()
 
         def run(ids, cache, chunk):
             for start in range(0, ids.shape[1], chunk):

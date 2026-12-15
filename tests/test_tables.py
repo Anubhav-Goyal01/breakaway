@@ -60,7 +60,7 @@ def test_mapped_equals_loaded(checkpoint, name):
     rows = mx.array([0, 1, 7, mapped.shape[0] - 1, 3, 3])
     gathered = take_rows(mapped, rows, table_dtype(entry))
     assert gathered.dtype == loaded.dtype
-    bits = lambda a: a.view(mx.uint16) if a.dtype == mx.bfloat16 else a  # noqa: E731
+    bits = lambda a: a.view(mx.uint16) if a.dtype == mx.bfloat16 else a
     assert mx.array_equal(bits(gathered), bits(mx.take(loaded, rows, axis=0))).item()
 
 

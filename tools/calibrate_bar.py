@@ -20,11 +20,13 @@ import time
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from breakaway.models.qwen4 import model as Q  # noqa: E402
+from breakaway.models.qwen4 import ngram  # noqa: E402
+from breakaway.nn import Norm  # noqa: E402
 from tests.reference import (  # noqa: E402
     DATA,
     load_pair,
@@ -34,10 +36,6 @@ from tests.reference import (  # noqa: E402
     set_reference_kernels,
     teacher_forced_logprobs,
 )
-
-from breakaway.models.qwen4 import model as Q  # noqa: E402
-from breakaway.models.qwen4 import ngram  # noqa: E402
-from breakaway.nn import Norm  # noqa: E402
 
 
 @contextlib.contextmanager

@@ -8,8 +8,7 @@ Port of mlx-lm's kernels/sparse_attention.py (commit 7b35ab5; MIT License, Copyr
 import platform
 import re
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Optional
+from functools import cache
 
 import mlx.core as mx
 
@@ -416,7 +415,7 @@ SIMDGROUP_MATRIX = Variant(
 VARIANTS = {v.name: v for v in (TENSOR_OPS, SIMDGROUP_MATRIX)}
 
 
-@lru_cache(maxsize=None)
+@cache
 def _kernel(variant: Variant, separate_values: bool):
     pragma = '_Pragma("clang loop unroll_count({})")'
     source = _SOURCE.replace("QK_UNROLL", pragma.format(variant.qk_unroll)).replace(
@@ -432,7 +431,7 @@ def _kernel(variant: Variant, separate_values: bool):
     )
 
 
-@lru_cache(maxsize=None)
+@cache
 def gpu_architecture() -> str:
     """The GPU's architecture name (e.g. applegpu_g17s); empty without Metal."""
     if not mx.metal.is_available():
@@ -445,7 +444,7 @@ def _gpu_generation() -> int:
     return int(gen.group(1)) if gen else 0
 
 
-@lru_cache(maxsize=None)
+@cache
 def _macos_version() -> tuple:
     version = platform.mac_ver()[0]
     return tuple(int(v) for v in version.split(".")) if version else (0,)
@@ -460,7 +459,7 @@ def is_available(variant: str) -> bool:
     return variant in VARIANTS and mx.metal.is_available()
 
 
-def default_variant() -> Optional[str]:
+def default_variant() -> str | None:
     """The variant ``indexed_attention`` uses on this device, or ``None``."""
     for variant in (TENSOR_OPS.name, SIMDGROUP_MATRIX.name):
         if is_available(variant):
@@ -468,7 +467,7 @@ def default_variant() -> Optional[str]:
     return None
 
 
-def _simdgroups(dim: int) -> Optional[int]:
+def _simdgroups(dim: int) -> int | None:
     # Each simdgroup accumulates dim / WN value columns, 32 at a time.
     for wn in (8, 4, 2):
         if dim % (32 * wn) == 0:
@@ -476,7 +475,7 @@ def _simdgroups(dim: int) -> Optional[int]:
     return None
 
 
-def _group(heads: int, kv_heads: Optional[int]) -> Optional[int]:
+def _group(heads: int, kv_heads: int | None) -> int | None:
     # Heads per threadgroup, all of one kv head: 16 for k [N, d], else up to 16 per kv head.
     if kv_heads is None:
         group, kv_heads = 16, 1
@@ -491,9 +490,9 @@ def supports(
     heads: int,
     dim: int,
     *dtypes: mx.Dtype,
-    kv_heads: Optional[int] = None,
+    kv_heads: int | None = None,
     rope: int = 0,
-    variant: Optional[str] = None,
+    variant: str | None = None,
 ) -> bool:
     """Whether ``indexed_attention`` runs for these sizes and dtypes on this device.
 
@@ -515,14 +514,14 @@ def supports(
 def indexed_attention(
     q: mx.array,
     k: mx.array,
-    v: Optional[mx.array],
+    v: mx.array | None,
     indices: mx.array,
     scale: float,
     *,
-    q_pe: Optional[mx.array] = None,
-    k_pe: Optional[mx.array] = None,
-    variant: Optional[str] = None,
-) -> Optional[mx.array]:
+    q_pe: mx.array | None = None,
+    k_pe: mx.array | None = None,
+    variant: str | None = None,
+) -> mx.array | None:
     """Attention of each query over its selected key rows, or ``None`` when unsupported.
 
     ``q`` [heads, L, d]; ``k`` [N, d] or [kv_heads, N, d]; ``v`` like ``k``, or ``None`` when

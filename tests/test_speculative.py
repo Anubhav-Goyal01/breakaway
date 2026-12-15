@@ -71,7 +71,7 @@ def test_accept_or_resample_on_candidates_is_distributed_as_p():
     p_ids, q_ids = np.array([7, 2, 9, 4, 11, 0]), np.array([4, 3, 7, 10, 2, 5, 8])  # overlap: 7, 2, 4
     p = rng.dirichlet(np.ones(len(p_ids))).astype(np.float32)
     q = rng.dirichlet(np.ones(len(q_ids)) * 0.5).astype(np.float32)
-    bc = lambda a: mx.broadcast_to(mx.array(a), (N, len(a)))  # noqa: E731
+    bc = lambda a: mx.broadcast_to(mx.array(a), (N, len(a)))
     P_ids, P, Q_ids, Q = bc(p_ids), bc(p), bc(q_ids), bc(q)
     d = mx.take_along_axis(Q_ids, mx.random.categorical(mx.log(Q), key=mx.random.key(1))[:, None], axis=-1)[:, 0]
     accepted, replacement = accept_or_resample_candidates(P_ids, P, Q_ids, Q, d, mx.random.key(2))

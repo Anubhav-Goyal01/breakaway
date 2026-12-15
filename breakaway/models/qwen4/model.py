@@ -14,31 +14,32 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
-
-from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
-from breakaway.kernels.norm_rope import norm_rope
 from breakaway.kernels import block_select, hc_read, moe_fused, router, sparse_attend, streams
-from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
+from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
+from breakaway.kernels.deltanet_prep import deltanet_prep, norm_gate
+from breakaway.kernels.deltanet_prep import fits as prep_fits
+from breakaway.kernels.deltanet_step import deltanet_step
+from breakaway.kernels.deltanet_step import fits as step_fits
 from breakaway.kernels.indexed_attention import indexed_attention
-from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits, norm_gate
-from breakaway.kernels.deltanet_step import deltanet_step, fits as step_fits
+from breakaway.kernels.moe_tail import fits as tail_fits
+from breakaway.kernels.moe_tail import moe_tail
+from breakaway.kernels.norm_rope import norm_rope
+from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 from breakaway.runtime import (
     Runtime,
     index_range,
     keeping_steps,
+    last_logits_only,
     one_row_at_a_time,
     record_steps,
-    rows_apart,
-    last_logits_only,
     returning_hidden,
+    rows_apart,
     window_steps,
 )
 
 from . import ngram
 from .cache import DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState
 from .config import Qwen4Config
-
 
 
 @dataclass(frozen=True)
@@ -293,7 +294,7 @@ class Indexer(nn.Module):
         """Sum over heads of relu(q . key), scaled: (B, S, n). Per row when the call must match
         one-token calls, since the rounding depends on the row count."""
         keys_t = block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
-        score = lambda qi: mx.maximum(qi @ keys_t, 0).sum(axis=1) / math.sqrt(self.dim)  # noqa: E731
+        score = lambda qi: mx.maximum(qi @ keys_t, 0).sum(axis=1) / math.sqrt(self.dim)
         S = q.shape[2]
         if S == 1 or not one_row_at_a_time():
             return score(q)
@@ -652,7 +653,7 @@ class MoE(nn.Module):
         if gu is None or si is None:
             return None
         m, s = self.switch_mlp, self.shared_expert
-        q = lambda l: (l.group_size, l.bits)  # noqa: E731
+        q = lambda l: (l.group_size, l.bits)
         return (
             (gu, *q(m.gate_proj)), (si, *q(s.gate_proj)),
             ((m.down_proj.weight, m.down_proj.scales, m.down_proj.biases), *q(m.down_proj)),

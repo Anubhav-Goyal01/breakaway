@@ -15,7 +15,6 @@ from pathlib import Path
 import mlx.core as mx
 from mlx_lm import load
 from mlx_lm.models.qwen4_exp import layers as L
-from mlx_lm.models.qwen4_exp import model as M
 
 REPO = Path(__file__).resolve().parent.parent
 # Layers whose parts are recorded: GDN, GDN + PLE, first QSA, a middle GDN, last QSA.

@@ -4,7 +4,8 @@ from breakaway.nn import set_quantization
 
 from . import ngram
 from .config import Qwen4Config as Config
-from .model import Qwen4, Qwen4Options as Options
+from .model import Qwen4
+from .model import Qwen4Options as Options
 
 # These layouts store norm weights as w for a (1 + w) scale; refused rather than misread.
 _UNSUPPORTED_PREFIXES = ("model.language_model.", "language_model.")
