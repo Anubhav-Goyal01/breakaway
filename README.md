@@ -149,11 +149,7 @@ uv run python bench/bandwidth.py
 
 ## How it was built
 
-Most of this code was written with Claude Code. I set the direction and made the decisions.
-Each release runs the full test suite first, and tests that still fail are listed under Known
-issues. The tests compare each part of the model with mlx-lm, and most of the custom GPU kernels
-must give exactly the same numbers as MLX's own operations. The
-scripts in `bench/` let you measure the speed on your own Mac.
+I built breakaway with Claude Code.
 
 ## Credits
 
