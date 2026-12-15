@@ -639,6 +639,9 @@ class MoE(nn.Module):
 # gc line: allocator.cpp make_buffer). (weight, scales, biases) uint8, each
 # (n_tables, B, S, bytes).
 _HOST_ROWS: ContextVar = ContextVar("host_rows", default=None)
+# Set while Qwen4.deferring builds: forward calls take placeholder rows and append
+# their gather jobs here instead of waiting for their tokens.
+_DEFER: ContextVar = ContextVar("defer_host_gather", default=None)
 
 
 class NGramEmbedding(nn.Module):
@@ -935,7 +938,8 @@ class Qwen4(Runtime, nn.Module):
     def forward(self, tokens, cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
                 last_logits: bool = False):
         if getattr(self, "_host_layers", None) and not inputs:
-            inputs = self._host_inputs(tokens, cache)
+            jobs = _DEFER.get()
+            inputs = self._host_inputs(tokens, cache) if jobs is None else self._placeholder_inputs(tokens, cache, jobs)
         return super().forward(tokens, cache, keep_steps=keep_steps, with_hidden=with_hidden, inputs=inputs,
                                last_logits=last_logits)
 
@@ -953,6 +957,49 @@ class Qwen4(Runtime, nn.Module):
             g = np.stack([e._maps[f][i][rows[..., i].reshape(-1)] for i in range(T)])
             out.append(mx.array(g.reshape(T, B, S, -1)))
         return tuple(out)
+
+    def deferring(self, build):
+        """build() with this model's host gathers deferred: each forward call it makes
+        takes placeholder rows (numpy buffers wrapped without a copy, mx.from_dlpack)
+        instead of waiting for its tokens. Returns (build's result, fill): fill() waits
+        for those tokens, gathers on the host and writes the rows into the placeholders.
+        It must run before anything that reads them is evaluated. A caller can then
+        build a call whose tokens are still being computed and pay for the wait and
+        the gather only if it dispatches the call (speculative._speculate: the round
+        after an accepted guess is built before the guess is judged). Without host
+        gather, fill does nothing."""
+        if not getattr(self, "_host_layers", None):
+            return build(), lambda: None
+        jobs = []
+        mark = _DEFER.set(jobs)
+        try:
+            out = build()
+        finally:
+            _DEFER.reset(mark)
+        return out, partial(self._fill_host_inputs, jobs)
+
+    def _placeholder_inputs(self, tokens, cache, jobs):
+        """Rows to be written by _fill_host_inputs: the tokens and the n-gram history
+        as they stand now (the history before this call advances it)."""
+        (li,) = self._host_layers
+        e = self.model.layers[li].ple.ple_embedding
+        B, S = tokens.shape
+        bufs = [np.empty((len(e.ngram_embedding), B, S, e._maps[f][0].shape[1]), dtype=np.uint8)
+                for f in ("weight", "scales", "biases")]
+        jobs.append((tokens, cache.states[li].ple.history, e, bufs))
+        return tuple(mx.from_dlpack(b) for b in bufs)
+
+    @staticmethod
+    def _fill_host_inputs(jobs):
+        """The deferred gathers: _host_inputs' rows, written in place. The jobs keep
+        their buffers referenced for as long as fill is (the round holding it)."""
+        for tokens, history, e, bufs in jobs:
+            ids = np.array(tokens.astype(mx.int32)).astype(np.int64)
+            past = np.array(history).astype(np.int64)
+            rows = e.host_rows(ids, past)  # (B, S, n_tables)
+            for f, buf in zip(("weight", "scales", "biases"), bufs):
+                for i in range(rows.shape[-1]):
+                    buf[i] = e._maps[f][i][rows[..., i]]
 
     # Engine machinery (forward, compiled one-token step, snapshots) is shared:
     # breakaway.runtime.Runtime. Qwen4 provides its states and its decode variants.

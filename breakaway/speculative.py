@@ -279,8 +279,22 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         if keep:
             model.keep(cache, 1)
 
+    defer = getattr(model, "deferring", None)
+    if defer is not None:
+        # A model that gathers rows on the host (Qwen4 host_gather) would wait for a
+        # round's tokens while building it, so the round after an acceptance, built
+        # before the guess is judged, ran its head and its gather even when the guess
+        # was then rejected. Deferred, both are paid only for a round that is
+        # dispatched (fill, below).
+        build = round_
+
+        def round_(*a):
+            r, r.fill = defer(lambda: build(*a))
+            return r
+
     mark = _mark(cache), _mark(head_cache)
     cur = round_(t, pending, t, next_keys())
+    cur.fill()
     mx.async_eval(cur.wait)
     try:
         yield t.item()
@@ -339,6 +353,7 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
             if n is not None and emitted == n:
                 return
             cur = round_(cur.rep, cur.hidden[:, :1], cur.rep, keys)
+        cur.fill()
         mx.async_eval(cur.wait)
 
 
@@ -350,6 +365,7 @@ class _Round:
     bonus: mx.array  # the token after the guess if it is accepted (1, 1)
     hidden: mx.array  # the main model's hidden states for [t, guess] (1, 2, D)
     read: object  # () -> (accepted, guess, rep, bonus) as Python values, once waited for
+    fill: object = lambda: None  # deferred host gathers (Qwen4.deferring), run before the round is dispatched
 
 
 def speculative_greedy_stream(
