@@ -22,7 +22,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, qmatmul, same_quantization, stack_in_place
+from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
 from breakaway.kernels.norm_rope import norm_rope
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
@@ -157,7 +157,7 @@ class GatedDeltaNet(nn.Module):
         stacked = self.__dict__.get("_in")
         if stacked is not None and x.size // x.shape[-1] <= _DN_STACKED_ROWS and not one_row_at_a_time():
             p = self.in_proj_qkv
-            src = qmatmul(x, *stacked, p.group_size, p.bits)
+            src = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
             at = [self.conv_dim, self.conv_dim + self.n_v * self.dv, self.conv_dim + self.n_v * self.dv + self.n_v]
             mixed, z, b, a = mx.split(src, at, axis=-1)
             z_src, z_offset = src, self.conv_dim  # z read in place by the gate kernel
@@ -465,7 +465,7 @@ class Attention(nn.Module):
         stacked = self.__dict__.get("_in")
         if stacked is not None and x.size // x.shape[-1] <= _ATT_STACKED_ROWS and not one_row_at_a_time():
             p = self.q_proj
-            out = qmatmul(x, *stacked, p.group_size, p.bits)
+            out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
             nq, nk = self.q_proj.weight.shape[0], self.k_proj.weight.shape[0]
             q, k, v, qk = mx.split(out, [nq, nq + nk, nq + 2 * nk], axis=-1)
             # Checking guesses, the indexer computes its product per row (_decode: rows_apart),
