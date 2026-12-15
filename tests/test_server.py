@@ -361,7 +361,7 @@ def test_feeding_writes_the_head_cache_the_whole_head_writes(qwen4, head):
     from breakaway import speculative as sp
 
     def whole(*a, **k):
-        out = head.forward(*a, **k)
+        out = head.forward(*a, **k, last_logits=True)
         mx.eval(out)
         return out
 
