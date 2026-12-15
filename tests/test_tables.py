@@ -1,4 +1,4 @@
-"""Host tables (breakaway.tables) on a small hand-written safetensors file: the mapped
+"""Host tables (breakaway.tables) on a small safetensors file the test builds: the mapped
 arrays must equal what mx.load reads, bit for bit. No checkpoint needed."""
 
 import gc
