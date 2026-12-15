@@ -1,0 +1,188 @@
+"""Prepare Unsloth's Qwen4-35B-A3B-MLX-4bit for breakaway.
+
+Downloads the checkpoint (or reads a local copy) and writes it in the layout breakaway loads:
+text model only, one n-gram table per head, so the tables can be memory-mapped from the file.
+The tensor rewrites follow mlx-lm's qwen4_exp/checkpoint.py (MIT License, Copyright Apple Inc.).
+"""
+
+import argparse
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+import mlx.core as mx
+
+from breakaway.models.qwen4 import ngram
+from breakaway.models.qwen4.config import Qwen4Config
+
+REPO = "unsloth/Qwen4-35B-A3B-MLX-4bit"
+REVISION = "ee9d210744422f9c29214c69ad16ac2f13e0b115"
+SHARD_BYTES = 5e9
+COPIED = ("model-mtp.safetensors", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+          "generation_config.json")
+
+# Norms the checkpoint stores as w for a 1 + w scale.
+FOLD_ONE = ("q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight", "hc_norm.weight",
+            "norm_key.weight", "norm_query.weight", "norm_conv.weight")
+NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+SHARD = re.compile(r"(.*\.ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases)")
+PLE_LAYER = re.compile(r"model\.layers\.(\d+)\.ple\.")
+
+
+def source_dir(source: str, local_only: bool = False) -> Path | None:
+    if Path(source).is_dir():
+        return Path(source)
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        return Path(snapshot_download(source, revision=REVISION if source == REPO else None,
+                                      local_files_only=local_only))
+    except LocalEntryNotFoundError:
+        return None
+
+
+def ple_index(config: Qwen4Config, name: str) -> int:
+    layer = int(PLE_LAYER.match(name).group(1))
+    return config.ple_layer_ids.index(layer + 1)
+
+
+def check_constant(config: Qwen4Config, name: str, value: mx.array) -> None:
+    i = ple_index(config, name)
+    n_tables = (config.ngram_size - 1) * config.heads_per_ngram
+    rows = ngram.table_rows(config.ngram_vocab_size_base, n_tables, i)
+    want = {
+        "layer_multipliers": ngram.multipliers(config.vocab_size, config.ngram_size,
+                                               ngram.layer_seed(config.ngram_seed, i)),
+        "ngram_heads_vocab_sizes": rows,
+        "ngram_heads_offsets": ngram.table_offsets(rows),
+    }[name.rsplit(".", 1)[1]]
+    if value.tolist() != want:
+        sys.exit(f"{name}: the n-gram constants in the checkpoint don't match the config")
+
+
+def split_rows(shards: list[mx.array], sizes: list[int]) -> list[mx.array]:
+    """A table stored as equal row shards, as tables of `sizes` rows."""
+    rows, start, tables = shards[0].shape[0], 0, []
+    for size in sizes:
+        end = start + size
+        first, last = start // rows, (end - 1) // rows
+        tables.append(mx.concatenate([s[max(start - i * rows, 0) : min(end - i * rows, rows)]
+                                      for i, s in enumerate(shards[first : last + 1], first)]))
+        start = end
+    return tables
+
+
+def rewrite(weights: dict[str, mx.array], config: Qwen4Config) -> dict[str, mx.array]:
+    out, shards = {}, {}
+    if not any(".ngram_embedding.shards." in name for name in weights):
+        sys.exit("not Unsloth's layout: expected language_model.* tensors with n-gram shards")
+    for name, v in weights.items():
+        if not name.startswith("language_model."):
+            continue
+        name = name[len("language_model."):]
+        if name.endswith(NGRAM_CONSTANTS):
+            check_constant(config, name, v)
+            continue
+        if m := SHARD.fullmatch(name):
+            shards.setdefault((m[1], m[3]), {})[int(m[2])] = v
+            continue
+        if name.endswith("conv1d.weight") and v.ndim == 3 and v.shape[1] == 1:
+            v = v.transpose(0, 2, 1)
+        if name.endswith(FOLD_ONE):
+            v = 1.0 + v
+        out[name] = v
+
+    for name in [n for n in out if n.endswith("block_inject_weight.weight")]:
+        prefix = name[: -len("block_inject_weight.weight")]
+        for part in ("weight", "scales", "biases"):
+            down, inject = f"{prefix}input_mix_weight_down.{part}", f"{prefix}block_inject_weight.{part}"
+            if inject in out:
+                out[down] = mx.concatenate([out[down], out.pop(inject)], axis=-2)
+
+    n_tables = (config.ngram_size - 1) * config.heads_per_ngram
+    for (prefix, part), by_index in shards.items():
+        rows = ngram.table_rows(config.ngram_vocab_size_base, n_tables, ple_index(config, prefix))
+        for h, table in enumerate(split_rows([by_index[i] for i in range(len(by_index))], rows)):
+            out[f"{prefix}{h}.{part}"] = table
+    return out
+
+
+def quantization(raw: dict) -> dict:
+    """The checkpoint's quantization under the rewritten names: the default, plus every module that differs."""
+    q = raw["quantization"]
+    default = {k: q[k] for k in ("group_size", "bits", "mode")}
+    out = dict(default)
+    for name, v in q.items():
+        if not isinstance(v, dict) or name.startswith(("vision_tower", "model.visual")):
+            continue
+        if name.startswith("mtp."):
+            out[name] = v
+        elif not name.endswith("block_inject_weight") and (v["bits"], v["group_size"]) != (default["bits"], default["group_size"]):
+            out[name.removeprefix("language_model.")] = v
+    return out
+
+
+def write(weights: dict[str, mx.array], dst: Path) -> None:
+    shards, current, size = [], {}, 0
+    for name in sorted(weights):
+        current[name] = weights[name]
+        size += weights[name].nbytes
+        if size >= SHARD_BYTES:
+            shards.append(current)
+            current, size = {}, 0
+    if current:
+        shards.append(current)
+    weight_map = {}
+    for i, shard in enumerate(shards, 1):
+        file = f"model-{i:05d}-of-{len(shards):05d}.safetensors"
+        mx.eval(list(shard.values()))
+        mx.save_safetensors(str(dst / file), shard, metadata={"format": "mlx"})
+        weight_map.update(dict.fromkeys(shard, file))
+        print(f"wrote {file}", flush=True)
+    index = {"metadata": {"total_size": sum(v.nbytes for v in weights.values())}, "weight_map": weight_map}
+    (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=1))
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("dst", type=Path, help="folder to write the prepared model to")
+    p.add_argument("--source", default=REPO, help=f"a Hugging Face repo or a local folder (default {REPO})")
+    p.add_argument("--delete-source", action="store_true", help="delete the downloaded checkpoint afterwards")
+    args = p.parse_args()
+
+    args.dst.mkdir(parents=True, exist_ok=True)
+    src = source_dir(args.source, local_only=True)
+    need = 34e9 if src else 68e9
+    free = shutil.disk_usage(args.dst).free
+    if free < need:
+        sys.exit(f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available")
+    src = src or source_dir(args.source)
+    raw = json.loads((src / "config.json").read_text())
+    config = Qwen4Config.from_file(src / "config.json")
+    mx.set_cache_limit(1 << 30)
+    weights = {}
+    for file in sorted(src.glob("model-0*.safetensors")):
+        weights.update(mx.load(str(file)))
+    write(rewrite(weights, config), args.dst)
+
+    quant = quantization(raw)
+    (args.dst / "config.json").write_text(json.dumps({**raw, "quantization": quant, "quantization_config": quant}, indent=2))
+    for name in COPIED:
+        shutil.copy(src / name, args.dst / name)
+
+    from breakaway.load import load
+
+    load(args.dst, lazy=True)
+    print(f"done: {args.dst}", flush=True)
+    if args.delete_source and not Path(args.source).is_dir():
+        from huggingface_hub import scan_cache_dir
+
+        scan_cache_dir().delete_revisions(src.name).execute()
+        print(f"deleted the downloaded {args.source}")
+
+
+if __name__ == "__main__":
+    main()
