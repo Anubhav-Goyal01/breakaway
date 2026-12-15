@@ -143,6 +143,13 @@ is [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pypro
 uv run python bench/bandwidth.py
 ```
 
+## How it was built
+
+Most of this code was written with Claude Code. I set the direction and made the decisions.
+Nothing went in unless the tests passed. They compare each part of the model with mlx-lm, and
+most of the custom GPU kernels must give exactly the same numbers as MLX's own operations. The
+scripts in `bench/` let you measure the speed on your own Mac.
+
 ## Credits
 
 breakaway stands on other people's work. What came from where, file by file, is in `NOTICE`.
