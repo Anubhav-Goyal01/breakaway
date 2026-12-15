@@ -23,8 +23,8 @@ import numpy as np
 
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
-from breakaway.kernels.norm_rope import norm_rope
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
+from breakaway.kernels.norm_rope import norm_rope
 from breakaway.kernels import block_select, hc_read, moe_fused, router, sparse_attend, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
@@ -86,8 +86,6 @@ _DN_STACKED_ROWS = 3
 # The same for attention's q, k, v and indexer projections (Attention.stack): up to this
 # many rows the stacked product equals the four (test_attention_stack_is_the_four_products).
 _ATT_STACKED_ROWS = 3
-
-
 
 
 class GatedDeltaNet(nn.Module):
