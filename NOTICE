@@ -8,6 +8,21 @@ MLX (https://github.com/ml-explore/mlx), v0.32.5
   breakaway/kernels/router.py: MLX's softmax_single_row and matmul thread layouts.
   breakaway/kernels/streams.py: MLX's rms_single_row kernel (rms_norm.metal).
   breakaway/kernels/moe_tail.py: MLX's Sigmoid (unary_ops.h) and reduction order.
+  breakaway/kernels/qmv.py: load_vector and qdot from quantized.h, unchanged but for the input
+    vector's pointer type.
+  breakaway/kernels/moe_fused.py: qmv_fast_impl's arithmetic and lane split (quantized.h).
+  breakaway/kernels/hc_read.py: qmv_fast_impl's and qmv_quad_impl's arithmetic (quantized.h, as
+    quantized.cpp dispatches them) and MLX's Sigmoid (unary_ops.h).
+  breakaway/kernels/norm_rope.py: rms_single_row (rms_norm.metal) and rope's partial rotation
+    (rope.cpp, rope.metal) in one kernel.
+  breakaway/kernels/deltanet_prep.py: depthwise_conv_1d's accumulation (conv.metal) and MLX's
+    Sigmoid (unary_ops.h).
+  breakaway/kernels/deltanet_step.py: MLX's float32 Exp, Negative, Multiply and log1p (unary_ops.h,
+    binary_ops.h, utils.h) for the decay and write strength.
+  breakaway/kernels/sparse_attend.py: sdpa_vector_2pass_1 and sdpa_vector_2pass_2 (sdpa_vector.h),
+    reading keys at selected cache rows.
+  breakaway/kernels/block_select.py: written to match argpartition's order (the stable merge sort
+    in sort.h).
 
 mlx-lm (https://github.com/ml-explore/mlx-lm), commit 7b35ab5
   Copyright (c) 2023 Apple Inc. MIT License.
@@ -21,6 +36,11 @@ Qwen4 (https://huggingface.co/Qwen/Qwen4-35B-A3B), revision c93e56b8
   breakaway/chat.py: the chat encoding follows Qwen's encoding_qwen4.py and chat template.
   tools/fetch_mtp.py downloads the model's mtp.* tensors from Qwen's repository; the downloaded
   weights remain under Qwen's Apache License 2.0.
+
+oMLX (https://github.com/jundot/omlx), 0.8.5
+  Apache License 2.0. Ideas only, no code copied:
+  breakaway/kernels/norm_rope.py: the same fusion as oMLX's attention prep (prep_qk).
+  breakaway/kernels/moe_fused.py: grouping a checking call's expert rows, as oMLX's verify gather does.
 
 MIT License (MLX, mlx-lm):
 
