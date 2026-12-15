@@ -531,3 +531,39 @@ def test_deltanet_norm_gate_is_the_separate_ops(S, compiled, stacked):
     a, b = runs
     assert a.shape == b.shape == (1, S, V) and a.dtype == b.dtype
     assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("nb", [600, 2048, 8192, 9000])
+@pytest.mark.parametrize("S", [2, 3, 5])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled):
+    """Indexer._select over S rows at once equals one call per row, concatenated,
+    bit for bit: positions and validity, with many tied scores (relu zeros,
+    bf16-rounded values), masked blocks, across MLX's one- and multi-block sorts,
+    in and out of mx.compile."""
+    import types
+
+    from breakaway.models.qwen4.model import Indexer
+
+    ix = types.SimpleNamespace(r=4, budget=2048)
+    for seed in range(3):
+        mx.random.seed(seed + nb + S)
+        raw = mx.maximum(mx.random.normal((1, S, nb)), 0).astype(mx.bfloat16).astype(mx.float32)
+        at = mx.array([nb * 4 - S + i for i in range(S)], dtype=mx.int32)
+        n_complete = mx.broadcast_to(((at + 1) // 4)[None], (1, S))
+        cols = mx.arange(nb)
+        scores = mx.where(cols < n_complete[..., None] - 50 * (seed % 2), raw, -mx.inf)
+        last = nb * 4 + 100
+
+        def batched(scores, n_complete, at):
+            return Indexer._select(ix, scores, cols, n_complete, at[:, None], last)
+
+        def per_row(scores, n_complete, at):
+            picks = [Indexer._select(ix, scores[:, i : i + 1], cols, n_complete[:, i : i + 1], at[i : i + 1, None], last)
+                     for i in range(S)]
+            return mx.concatenate([t for t, _ in picks], axis=1), mx.concatenate([v for _, v in picks], axis=1)
+
+        if compiled:
+            batched, per_row = mx.compile(batched), mx.compile(per_row)
+        (tb, vb), (tp, vp) = batched(scores, n_complete, at), per_row(scores, n_complete, at)
+        assert mx.array_equal(tb, tp).item() and mx.array_equal(vb, vp).item(), seed

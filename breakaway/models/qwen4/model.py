@@ -354,15 +354,12 @@ class Indexer(nn.Module):
         scores = self._block_scores(q, block_keys)  # (B, S, nb)
         cols = index_range(nb)
         scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
-        if S == 1 or not one_row_at_a_time():
-            return self._select(scores, cols, n_complete, at[:, None], st.max_len - 1)
-        # Top-k over several rows can list the same picks in another order, and
-        # attention then sums them in that order: select per row.
-        picks = [
-            self._select(scores[:, i : i + 1], cols, n_complete[:, i : i + 1], at[i : i + 1, None], st.max_len - 1)
-            for i in range(S)
-        ]
-        return mx.concatenate([t for t, _ in picks], axis=1), mx.concatenate([v for _, v in picks], axis=1)
+        # One selection for all rows. The scores above are per row where the call
+        # must match one-token calls (_block_scores); the selection then is too:
+        # MLX's argpartition is a merge sort whose blocks and merges depend only on
+        # the sorted axis, each row its own threadgroups (sort.cpp, MLX v0.32.5),
+        # and the rest is elementwise (test_indexer_select_rows_are_one_call_per_row).
+        return self._select(scores, cols, n_complete, at[:, None], st.max_len - 1)
 
 
 def _rowwise_matmul(a: mx.array, b: mx.array, axis: int) -> mx.array:
