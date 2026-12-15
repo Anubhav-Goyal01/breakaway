@@ -3,18 +3,23 @@
 ## Tests
 
 ```sh
-uv sync --extra server
-BREAKAWAY_QWEN4=models/qwen4 BREAKAWAY_QWEN4_MTP=models/mtp_bf16.safetensors uv run pytest
+uv sync --extra server --group dev
+BREAKAWAY_QWEN4=models/qwen4 BREAKAWAY_QWEN4_MTP=models/qwen4/model-mtp.safetensors uv run pytest
 ```
 
-Tests that need the model or the draft head are skipped when these variables are not set. Set
-`BREAKAWAY_DEVICE=cpu` to run the rest on a machine without a GPU. The tests compare breakaway
-against [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pyproject.toml`.
+Tests that need the model or the MTP head are skipped when these variables are not set. The tests
+compare breakaway against [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in
+`pyproject.toml`. The model tests load mlx-lm and breakaway on one copy of the weights, about 34 GB,
+and store about 4 GB of reference outputs in `~/.cache/breakaway/reference`. They were run on a
+48 GB Mac.
+
+CI runs five model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
+`.github/workflows/tests.yml`). The other files need a Mac GPU.
 
 - `test_quality.py` is the main correctness check. It runs a fixed text through both engines and
-  compares the chosen tokens, perplexity and KL divergence at every position. The allowed limits are
-  in `tests/data/noise_floor.json`. They come from how much mlx-lm differs from itself when its fast
-  kernels are switched off.
+  compares the chosen tokens, perplexity and KL divergence at every position. The limits come from
+  how much mlx-lm differs from itself when its fast kernels are switched off. Each file has its own,
+  under `tests/data/floors/`, and the uniform 4-bit file's are in `tests/data/noise_floor.json`.
 - `test_parity.py` runs each part of the model on inputs recorded from mlx-lm and compares the
   outputs. Record the inputs with `tools/capture_reference.py` and point `BREAKAWAY_CAPTURE` at the
   file.

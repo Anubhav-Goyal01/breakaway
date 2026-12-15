@@ -13,8 +13,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# breakaway.server: the chat template and tokenizer (jinja2 3.1.6 closes known sandbox escapes)
-server = ["tokenizers>=0.23", "jinja2>=3.1.6"]
+# breakaway.server: the chat template and tokenizer (jinja2 3.1.6 closes known sandbox escapes);
+# tools/prepare_qwen4.py: the model download
+server = ["tokenizers>=0.23", "jinja2>=3.1.6", "huggingface-hub>=1"]
 
 [dependency-groups]
 dev = [
@@ -24,6 +25,9 @@ dev = [
     # The official client, to check the server against it (test_server.py).
     "anthropic>=2.20.0",
 ]
+
+[tool.uv]
+default-groups = []
 
 [build-system]
 requires = ["hatchling"]
