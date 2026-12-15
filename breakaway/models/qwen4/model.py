@@ -13,7 +13,6 @@ with no renaming. Layer by layer:
 """
 
 import math
-import os
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -383,6 +382,7 @@ class Indexer(nn.Module):
             return None
 
         # Score the first nb blocks (a band that covers the positions); later ones are masked.
+        block_keys = st.block_keys[:, r - 1 : nb * r : r]
         if self.use_kernels and B == 1:
             n = self.q_layernorm
             q = norm_rope(qk, n.weight, n.eps, pos, self.rope_dims, self.theta, self.n_heads, self.dim, self.dim)
@@ -390,9 +390,8 @@ class Indexer(nn.Module):
         else:
             q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
         n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
-        cols = index_range(nb)
-        block_keys = st.block_keys[:, r - 1 : nb * r : r]
         scores = self._block_scores(q, block_keys)  # (B, S, nb)
+        cols = index_range(nb)
         scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
         # One selection for all rows. The scores above are per row where the call
         # must match one-token calls (_block_scores); the selection then is too:
