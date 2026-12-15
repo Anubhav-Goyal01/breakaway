@@ -1,22 +1,32 @@
 name: tests
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   model-free:
-    # Tests that need no checkpoint: the shared runtime on toy models, host tables on a
-    # small hand-written checkpoint, n-gram hashing against Qwen's original code,
-    # checkpoint layout checks. Model tests skip without BREAKAWAY_QWEN4. They run on
-    # MLX's CPU backend, so a Linux runner is enough.
+    # Tests that need no checkpoint run on MLX's CPU backend, so a Linux runner is enough.
+    # Model tests skip without BREAKAWAY_QWEN4.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
         with:
           python-version: "3.12"
-      - run: uv sync --no-dev --extra server
+      - run: uv sync --locked --extra server
       - name: model-free tests
         env:
           BREAKAWAY_DEVICE: cpu
-        run: uv run --no-dev --extra server --with pytest pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_load.py tests/test_server.py
+        run: uv run --locked --extra server --with pytest pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_load.py tests/test_server.py
