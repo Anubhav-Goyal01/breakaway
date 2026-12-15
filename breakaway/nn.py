@@ -89,7 +89,7 @@ def stack_in_place(modules: list) -> tuple[mx.array, ...]:
             setattr(m, name, buf[at : at + a.shape[0]])
             at += a.shape[0]
         out.append(buf)
-    mx.eval([getattr(m, n) for m in modules for n in names])
+    mx.eval([getattr(m, n) for m in modules for n in PACKED_DTYPES])
     return tuple(out)
 
 
