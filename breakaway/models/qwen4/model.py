@@ -24,7 +24,7 @@ import numpy as np
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
-from breakaway.kernels import moe_fused, router, streams
+from breakaway.kernels import hc_read, moe_fused, router, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits, norm_gate
@@ -853,6 +853,17 @@ class GatedResidual(nn.Module):
         h being the streams after the add; inject is None without `inject`. With
         kernels the add and the norm are one fused pass, and so is the mix
         (kernels.streams); both bit-identical to the separate ops."""
+        if self.use_kernels and (h.size == h.shape[-1] or one_row_at_a_time()):
+            dn, up = self.input_mix_weight_down, self.input_mix_weight_up
+            down = ((dn.weight, dn.scales, dn.biases), dn.group_size, dn.bits)
+            upq = ((up.weight, up.scales, up.biases), up.group_size, up.bits)
+            if hc_read.fits(h, self.d, down, upq, self.lowrank):
+                # Every product one row at a time (decode steps, checking calls built a
+                # row at a time): the whole read in two launches (kernels.hc_read), bit
+                # for bit the ops below.
+                h, _, mixed, inject = hc_read.read(h, self.hc_norm.weight, self.hc_norm.eps, self.d, down, upq,
+                                                   self.lowrank, *(residual or ()))
+                return h, mixed, inject if self.inject else None
         fused = self.use_kernels and streams.fits(h, self.d)
         if fused:
             h, normed = streams.add_and_norm_streams(h, self.hc_norm.weight, self.hc_norm.eps, self.d, *(residual or ()))

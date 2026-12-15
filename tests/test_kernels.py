@@ -647,3 +647,53 @@ def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
     mx.eval(m(mx.random.normal((1, 2, 2048)).astype(mx.bfloat16)))
     assert not calls
 
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("inject", [True, False])
+@pytest.mark.parametrize("residual", [True, False])
+@pytest.mark.parametrize("rows", [1, 3])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compiled, monkeypatch):
+    """A hyper-connection read (the pending add, the norm, down, the gates, up, the
+    mix) in two kernels (kernels.hc_read), bit for bit as GatedResidual.read's ops, at
+    Qwen4's shapes (4 streams of 2,048, low rank 64), both bit widths the files use."""
+    from types import SimpleNamespace
+
+    from breakaway.kernels import hc_read
+    from breakaway.models.qwen4.model import GatedResidual
+    from breakaway.runtime import rows_apart
+
+    c = SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=64, rms_norm_eps=1e-6, group_size=64, bits=bits)
+    g = GatedResidual(c, inject=inject)
+    mx.random.seed(100 + bits + rows)
+    for layer in (g.input_mix_weight_down, g.input_mix_weight_up):
+        shape = layer.weight.shape[:-1] + (layer.weight.shape[-1] * 32 // layer.bits,)
+        w = (mx.random.normal(shape) * shape[-1] ** -0.5).astype(mx.bfloat16)
+        layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=64, bits=bits)
+    g.hc_norm.weight = (1 + 0.1 * mx.random.normal((8192,))).astype(mx.bfloat16)
+    h = (mx.random.normal((1, rows, 8192)) * 3).astype(mx.bfloat16)
+    pend = (mx.random.normal((1, rows, 2048)).astype(mx.bfloat16), (2 * mx.sigmoid(mx.random.normal((1, rows, 4)))).astype(mx.bfloat16))
+    mx.eval(g.parameters(), h, pend)
+
+    def run():
+        def f(h, x, w):
+            return g.read(h, (x, w) if residual else None)
+        f2 = mx.compile(f) if compiled else f
+        with rows_apart(rows > 1):
+            out = f2(h, *pend)
+        out = [o for o in out if o is not None]
+        mx.eval(out)
+        return out
+
+    calls = []
+    real = hc_read.read
+    monkeypatch.setattr(hc_read, "read", lambda *a, **k: calls.append(1) or real(*a, **k))
+    fused = run()
+    assert calls
+    monkeypatch.setattr(hc_read, "fits", lambda *a: False)
+    separate = run()
+    assert len(fused) == len(separate)
+    for a, b in zip(fused, separate):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        assert mx.array_equal(a, b).item(), (a != b).sum()
+
