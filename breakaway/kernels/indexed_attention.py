@@ -2,7 +2,8 @@
 index from the cache, with no dense mask and no gathered copy.
 
 Port of mlx-lm's kernels/sparse_attention.py (commit 7b35ab5; MIT License, Copyright
-(c) 2026 Apple Inc.), kept bit-identical to it (tests/test_kernels.py).
+(c) 2026 Apple Inc.), trimmed to the grouped-query path with separate values and kept
+bit-identical to it (tests/test_kernels.py).
 """
 
 import platform
@@ -11,17 +12,6 @@ from dataclasses import dataclass
 from functools import cache
 
 import mlx.core as mx
-
-__all__ = [
-    "SIMDGROUP_MATRIX",
-    "TENSOR_OPS",
-    "VARIANTS",
-    "Variant",
-    "default_variant",
-    "indexed_attention",
-    "is_available",
-    "supports",
-]
 
 # Shared by both variants; each variant defines SmlaFrag, its fragment layout and products.
 _HEADER = r"""
@@ -250,7 +240,7 @@ struct SmlaFrag {
 };
 """
 
-# Inputs: q [H, L, R], q_pe [H, L, RP], kv, k_pe, v [KVH * N, .], idx [L, TOPK] (entries outside
+# Inputs: q [H, L, R], kv and v [KVH * N, R], idx [L, TOPK] (entries outside
 # [0, N) skipped). QK_UNROLL stays partial: full unrolling hoists all its loads and spills.
 _SOURCE = r"""
   using F = SmlaFrag;
@@ -274,14 +264,13 @@ _SOURCE = r"""
   const short fn = sc.x, fm = sc.y;
   // The first row of the group's kv head.
   const long kvh = long((tgid % nhg) * KVH / nhg) * N;
-  const device T* vh = (SEPV ? v : kv) + kvh * R;
+  const device T* vh = v + kvh * R;
 
-  metal::array<const device T*, 2> qrow, prow;
+  metal::array<const device T*, 2> qrow;
   SMLA_UNROLL for (short i = 0; i < 2; i++) {
     const short hr = fm + 8 * i;
     const long row = (long)(h0 + (hr < G ? hr : 0)) * L + qi;
     qrow[i] = q + row * R + F::q_offset(fn);
-    prow[i] = q_pe + row * RP + F::q_offset(fn);
   }
   // Online softmax state of the lane's 2 heads over all blocks: output o, row max m (log2 units), row sum l.
   OutTile o;
@@ -299,12 +288,11 @@ _SOURCE = r"""
 
   for (int kb = 0; kb < TOPK; kb += BLK) {
     const int k0 = kb + 32 * g;
-    metal::array<const device T*, F::kKeys> kr, kpr;
+    metal::array<const device T*, F::kKeys> kr;
     SMLA_UNROLL for (short n = 0; n < F::kKeys; n++) {
       const int r = ip[k0 + F::key(n, fn, fm)];
       const long row = kvh + (uint(r) < N ? r : 0);
       kr[n] = kv + row * R + F::k_offset(fn, fm);
-      kpr[n] = k_pe + row * RP + F::k_offset(fn, fm);
     }
     // s holds only this block's scores.
     ScoreTile s;
@@ -313,9 +301,6 @@ _SOURCE = r"""
     }
     QK_UNROLL for (int c = 0; c < R; c += F::kStep) {
       smla_score_step<F, T>(s, qrow, kr, c);
-    }
-    SMLA_UNROLL for (int c = 0; c < RP; c += F::kStep) {
-      smla_score_step<F, T>(s, prow, kpr, c);
     }
 
     bool valid[ScoreTile::kCols];
@@ -402,29 +387,25 @@ _SOURCE = r"""
 class Variant:
     name: str
     header: str
-    step: int  # Q.K^T dims per step; the rope width must be a multiple
     qk_unroll: int
     pv_unroll: int
 
 
 # Unroll counts as tuned upstream.
-TENSOR_OPS = Variant("tensor_ops", _TENSOR_OPS, 16, qk_unroll=4, pv_unroll=2)
-SIMDGROUP_MATRIX = Variant(
-    "simdgroup_matrix", _SIMDGROUP_MATRIX, 8, qk_unroll=2, pv_unroll=1
-)
+TENSOR_OPS = Variant("tensor_ops", _TENSOR_OPS, qk_unroll=4, pv_unroll=2)
+SIMDGROUP_MATRIX = Variant("simdgroup_matrix", _SIMDGROUP_MATRIX, qk_unroll=2, pv_unroll=1)
 VARIANTS = {v.name: v for v in (TENSOR_OPS, SIMDGROUP_MATRIX)}
 
 
 @cache
-def _kernel(variant: Variant, separate_values: bool):
+def _kernel(variant: Variant):
     pragma = '_Pragma("clang loop unroll_count({})")'
     source = _SOURCE.replace("QK_UNROLL", pragma.format(variant.qk_unroll)).replace(
         "PV_UNROLL", pragma.format(variant.pv_unroll)
     )
     return mx.fast.metal_kernel(
-        name=f"{'sparse_gqa' if separate_values else 'dsa_sparse_mla'}_{variant.name}"
-        f"_u{variant.qk_unroll}_{variant.pv_unroll}",
-        input_names=["q", "q_pe", "kv", "k_pe", "v", "idx", "scale"],
+        name=f"sparse_gqa_{variant.name}_u{variant.qk_unroll}_{variant.pv_unroll}",
+        input_names=["q", "kv", "v", "idx", "scale"],
         output_names=["out"],
         header=_HEADER + variant.header,
         source=source,
@@ -486,65 +467,38 @@ def _group(heads: int, kv_heads: int | None) -> int | None:
     return group if heads > 0 and heads % (kv_heads * group) == 0 else None
 
 
-def supports(
-    heads: int,
-    dim: int,
-    *dtypes: mx.Dtype,
-    kv_heads: int | None = None,
-    rope: int = 0,
-    variant: str | None = None,
-) -> bool:
-    """Whether ``indexed_attention`` runs for these sizes and dtypes on this device.
-
-    ``dtypes``: all bfloat16 or all float16. ``kv_heads``: ``None`` for ``k`` [N, d], else
-    ``k.shape[0]``. ``rope``: the width of ``q_pe`` (0 without a rope part).
-    """
+def supports(heads: int, dim: int, *dtypes: mx.Dtype, kv_heads: int | None = None, variant: str | None = None) -> bool:
+    """Whether ``indexed_attention`` runs for these sizes and dtypes (all bfloat16 or all float16) here."""
     variant = variant or default_variant()
     return (
         variant in VARIANTS
         and is_available(variant)
         and set(dtypes) in ({mx.bfloat16}, {mx.float16})
         and _group(heads, kv_heads) is not None
-        and rope % VARIANTS[variant].step == 0
         and _simdgroups(dim) is not None
         and mx.default_device() == mx.gpu
     )
 
 
 def indexed_attention(
-    q: mx.array,
-    k: mx.array,
-    v: mx.array | None,
-    indices: mx.array,
-    scale: float,
-    *,
-    q_pe: mx.array | None = None,
-    k_pe: mx.array | None = None,
-    variant: str | None = None,
+    q: mx.array, k: mx.array, v: mx.array, indices: mx.array, scale: float, *, variant: str | None = None
 ) -> mx.array | None:
     """Attention of each query over its selected key rows, or ``None`` when unsupported.
 
-    ``q`` [heads, L, d]; ``k`` [N, d] or [kv_heads, N, d]; ``v`` like ``k``, or ``None`` when
-    the values are the key rows (MLA); ``q_pe`` [heads, L, rope] and ``k_pe`` like ``k`` with
-    width rope, or ``None``; ``indices`` [L, topk], entries outside ``[0, N)`` skipped.
-    Returns [heads, L, d] in the input dtype.
+    ``q`` [heads, L, d]; ``k`` and ``v`` [N, d] or [kv_heads, N, d]; ``indices`` [L, topk],
+    entries outside ``[0, N)`` skipped. Returns [heads, L, d] in the input dtype.
     """
     variant = variant or default_variant()
-    if q.ndim != 3 or k.ndim not in (2, 3) or (q_pe is None) != (k_pe is None):
+    if q.ndim != 3 or k.ndim not in (2, 3):
         return None
     heads, L, dim = q.shape
     kv_heads = k.shape[0] if k.ndim == 3 else None
-    rope = 0 if q_pe is None else q_pe.shape[-1]
-    arrays = [q, k] + [x for x in (v, q_pe, k_pe) if x is not None]
-    dtypes = [x.dtype for x in arrays]
-    if not supports(heads, dim, *dtypes, kv_heads=kv_heads, rope=rope, variant=variant):
+    if not supports(heads, dim, q.dtype, k.dtype, v.dtype, kv_heads=kv_heads, variant=variant):
         return None
     if (
-        any(x.size == 0 for x in arrays)
+        any(x.size == 0 for x in (q, k, v))
         or k.shape[-1] != dim
-        or (v is not None and v.shape != k.shape)
-        or (q_pe is not None and q_pe.shape != (heads, L, rope))
-        or (k_pe is not None and k_pe.shape != k.shape[:-1] + (rope,))
+        or v.shape != k.shape
         or indices.ndim != 2
         or indices.shape[0] != L
         or indices.shape[-1] == 0
@@ -552,37 +506,14 @@ def indexed_attention(
         return None
     group = _group(heads, kv_heads)
     wn = _simdgroups(dim)
-    # Placeholder for unread inputs; 64 elements because a one-element input becomes a scalar.
-    unused = mx.zeros((64,), q.dtype)
-    if q_pe is not None:
-        k_pe = k_pe.reshape(-1, rope)
-    else:
-        q_pe = k_pe = unused
-    k = k.reshape(-1, dim)
     indices = indices.astype(mx.int32)
     block = 32 * wn
     if indices.shape[-1] % block:
         pad = block - indices.shape[-1] % block
         indices = mx.concatenate([indices, mx.full((L, pad), -1, mx.int32)], axis=-1)
-    return _kernel(VARIANTS[variant], v is not None)(
-        inputs=[
-            q,
-            q_pe,
-            k,
-            k_pe,
-            unused if v is None else v.reshape(-1, dim),
-            indices,
-            mx.array([scale], mx.float32),
-        ],
-        template=[
-            ("T", q.dtype),
-            ("R", dim),
-            ("RP", rope),
-            ("WN", wn),
-            ("G", group),
-            ("KVH", kv_heads or 1),
-            ("SEPV", v is not None),
-        ],
+    return _kernel(VARIANTS[variant])(
+        inputs=[q, k.reshape(-1, dim), v.reshape(-1, dim), indices, mx.array([scale], mx.float32)],
+        template=[("T", q.dtype), ("R", dim), ("WN", wn), ("G", group), ("KVH", kv_heads or 1)],
         grid=(32 * wn, L * (heads // group), 1),
         threadgroup=(32 * wn, 1, 1),
         output_shapes=[(heads, L, dim)],
