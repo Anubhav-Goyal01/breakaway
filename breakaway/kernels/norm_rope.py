@@ -1,21 +1,8 @@
-"""Per-head RMS norm, then rotary embedding, in one launch.
-
-Attention runs, for q and for k (and the indexer for its q and its block keys):
-rms_norm, then fast.rope, which with partial rotary dims first copies the input to
-the output (mlx/backend/metal/rope.cpp: dims < D) and then rotates the first dims:
-three launches per tensor. Here one threadgroup per (row, head) does all three and
-writes the result already transposed to (B, heads, S, D).
-
-Bit-identical to rms_norm + rope (MLX v0.32.5, MIT, Copyright Apple Inc.):
-- the norm is rms_single_row (rms_norm.metal): RMS_N_READS = 4 values per thread,
-  32 * ceil(D / 128) threads, a simd_sum, the per-simdgroup sums summed by simd_sum,
-  precise rsqrt, then w * T(x * inv_mean) in T;
-- the rotation is rope_single / rope_impl (rope.metal), non-traditional, forward:
-  inv_freq = exp2(-(i / (dims / 2)) * log2(base)), theta = scale * position * inv_freq,
-  fast::cos / fast::sin, x1 c - x2 s and x1 s + x2 c in float, rounded to T; the
-  values past dims are the normed values unchanged (rope's copy).
-The same fusion as oMLX's attention prep (mlx_vlm qwen4_exp attn_fused.py prep_qk,
-Apache-2.0).
+"""Per-head RMS norm, then rotary embedding of the first dims, in one launch, written as
+(B, heads, S, D). Bit-identical to rms_norm + rope (MLX v0.32.5, MIT, Copyright Apple Inc.):
+rms_single_row (rms_norm.metal), then rope_single (rope.metal; non-traditional, forward) with
+rope.cpp's copy of the values past dims. The same fusion as oMLX's attention prep (mlx_vlm
+qwen4_exp attn_fused.py prep_qk, Apache-2.0).
 """
 
 
@@ -75,7 +62,7 @@ _SOURCE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint S = threadgroups_per_grid.y;  // rows: a runtime value, so each call length reuses one kernel (MLX hashes template args into the source)
+    const uint S = threadgroups_per_grid.y;  // at run time, so each call length reuses one kernel
     device T* o = out + (size_t(head) * S + row) * D;
     float L = scale[0] * static_cast<float>(offset[0] + int(row));
     for (int c = lid; c < D; c += TPB) {
@@ -110,9 +97,8 @@ def fits(x: mx.array, D: int, rot: int) -> bool:
 
 def norm_rope(x: mx.array, w: mx.array, eps: float, offset: mx.array, rot: int, base: float,
               heads: int, D: int, head_stride: int, first: int = 0) -> mx.array:
-    """rope(rms_norm(h, w, eps).transpose(0, 2, 1, 3), rot, base, offset) for the heads
-    h of x (B=1, S, C), unit stride along its last axis (a column slice of a wider
-    product is read in place): head j of row s is x[0, s, first + j * head_stride : ... + D].
+    """rope(rms_norm(h, w, eps).transpose(0, 2, 1, 3), rot, base, offset) for the heads h of
+    x (1, S, C), read in place: head j of row s is x[0, s, first + j * head_stride : ... + D].
     offset: int32 (1,), the position of row 0. Returns (1, heads, S, D)."""
     S = x.shape[-2]
     tpb = 32 * -(-D // 128)

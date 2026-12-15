@@ -1,20 +1,14 @@
-"""Attention of one query per head over selected cache rows, read in place.
-
-Qwen4's indexer selects ~2,052 of the cached positions for each decode step.
-Gathering their keys and values into new arrays and running
-mx.fast.scaled_dot_product_attention on them copies ~4 MB a layer and adds two
-launches. Here MLX's own two-pass vector attention (sdpa_vector_2pass_1 and
-sdpa_vector_2pass_2, kernels/sdpa_vector.h, MLX v0.32.5) runs with one change:
-the k-th key and value are read at the cache row tok[k] instead of at row k of
-a gathered array. The order of every sum, the block count and the reduction are
-MLX's, so the result is bit for bit the gather-then-attend one (test_kernels).
-
-Only the case MLX itself runs as two passes with a boolean mask: a device whose
-architecture ends in 'd' or 's' and 1,024 selected keys or more (sdpa.cpp,
-ScaledDotProductAttention::eval_gpu); the block count as sdpa_vector_2pass picks it.
+"""Attention of one query per head over selected cache rows, read in place instead of gathered.
+MLX's sdpa_vector_2pass_1 and sdpa_vector_2pass_2 (kernels/sdpa_vector.h, MLX v0.32.5) with
+key and value k read at cache row tok[k]: bit for bit the gather-then-attend result, only in
+the case MLX runs as two passes with a boolean mask (architecture ending in 'd' or 's',
+1,024 selected keys or more; sdpa.cpp, ScaledDotProductAttention::eval_gpu).
 """
 
 import mlx.core as mx
+
+from .indexed_attention import gpu_architecture
+
 
 _PASS1 = """
     constexpr int BD = 32;
@@ -34,8 +28,7 @@ _PASS1 = """
     const int q_batch_head_idx = batch_idx * num_q_heads + q_head_idx;
     const int o_offset = q_batch_head_idx;  // one query a head
     const uint simd_lid = thread_index_in_simdgroup;
-    // Cache rows and selection length at run time: as template values each new cache size or
-    // selection length (it grows with the context up to the budget) compiled a new kernel.
+    // At run time, so every cache size and selection length shares one kernel.
     const int ROWS = int(keys_shape[2]);
     const int N = int(tok_shape[2]);
 
@@ -177,13 +170,9 @@ _pass2 = mx.fast.metal_kernel(
 )
 
 
-def _arch() -> str:
-    return mx.metal.device_info().get("architecture", "")
-
-
 def blocks(n_keys: int, n_simds: int, arch: str | None = None) -> int:
     """sdpa_vector_2pass's block count (sdpa.cpp, MLX v0.32.5)."""
-    devc = (arch if arch is not None else _arch())[-1:]
+    devc = (arch if arch is not None else gpu_architecture())[-1:]
     if devc == "s":
         b = 64
         if n_keys > 1024 and n_simds > 4:
@@ -207,7 +196,7 @@ def fits(q: mx.array, keys: mx.array, tok: mx.array) -> bool:
     would attend the gathered rows with its two-pass kernel and four keys a step (TK = 4)."""
     B, Hq, S, D = q.shape
     Hkv = keys.shape[1]
-    arch = _arch()
+    arch = gpu_architecture()
     return (
         S == 1 and Hq % Hkv == 0 and 32 * (Hq // Hkv) <= 1024 and D % 32 == 0
         and q.dtype in (mx.bfloat16, mx.float16) and keys.dtype == q.dtype
@@ -242,10 +231,8 @@ def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: 
 
 
 def attend_rows(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float) -> mx.array:
-    """Each of S queries (batch 1) over its own selection: what Attention._attend_selected_rows
-    gives (the S queries as S batch entries of MLX's attention over their gathered rows),
-    without gathering. q (1, Hq, S, D); keys, values (1, Hkv, rows, D); tok, valid (1, S, N).
-    Returns (1, Hq, S, V)."""
+    """attend for S queries (batch 1), each over its own selection: Attention._attend_selected_rows.
+    q (1, Hq, S, D); keys, values (1, Hkv, rows, D); tok, valid (1, S, N). Returns (1, Hq, S, V)."""
     out = attend(q.transpose(2, 1, 0, 3), keys, values, tok[0][:, None], valid[0][:, None], scale, shared=True)
     return out.transpose(2, 1, 0, 3)
 

@@ -1,10 +1,4 @@
-"""Supported models, by the `model_type` in a checkpoint's config.json.
-
-Each entry names a package that provides Config (with from_file), build(config,
-options) and optionally check_layout(tensor names). Adding a model means adding a
-package and one line here; the loader and everything above the engine interface
-stay unchanged.
-"""
+"""Supported models by config.json's model_type: a package with Config, build and optionally check_layout."""
 
 import importlib
 import json

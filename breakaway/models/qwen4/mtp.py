@@ -1,27 +1,10 @@
-"""Qwen4's multi-token prediction (MTP) head: one extra decoder layer that guesses
-the token after next from the main model's state, for speculative decoding.
+"""Qwen4's multi-token prediction (MTP) head: one decoder layer that guesses the token after next.
 
-Forward, as in Qwen's own implementations (SGLang models/qwen4_exp_mtp.py, vLLM
-Qwen4ExpMTP; transformers and mlx-lm drop the mtp.* tensors):
-
-    e = fc_embedding(pre_fc_norm_embedding(embed(t_{p+1})))
-    x = fc_hidden(pre_fc_norm_hidden(h_p) per stream) + e        (4 streams)
-    x = one full-attention decoder layer (its own KV cache, no PLE)
-    logits = lm_head(hyper_connection_mixer(x))
-
-h_p is the main model's 4-stream state at position p before its final mixer
-(Runtime.forward(..., with_hidden=True)); pre_fc_norm_hidden is one RMS norm over
-all 4 streams. Row p of the head's cache pairs h_p with t_{p+1}, and its logits
-guess t_{p+2}. Embedding and lm_head are the main model's.
-
-The head is a Runtime of its own: its cache grows per band and its one- and
-two-row calls are compiled like the main model's.
-
-Weights: the mtp.* tensors of Qwen's bf16 checkpoint (Qwen/Qwen4-35B-A3B), quantized
-here at load (group 64, 4 or 8 bits), or the already quantized mtp.* tensors a
-mixed-precision MLX file ships beside its model (model-mtp.safetensors).
+Row p pairs the main model's state h_p (before its final mixer) with t_{p+1} and guesses t_{p+2},
+as in SGLang's qwen4_exp_mtp.py and vLLM's Qwen4ExpMTP.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 import mlx.core as mx
@@ -34,8 +17,7 @@ from breakaway.runtime import Runtime, last_logits_only, returning_hidden
 from .cache import AttentionState, LayerState
 from .model import DecoderLayer, GatedResidual, Qwen4
 
-# Norms stored as w for a (1 + w) scale in Qwen's checkpoint (the MLX conversion of
-# the main model holds 1 + w; this package expects that).
+# Stored as w for a (1 + w) scale in Qwen's checkpoint; converted to 1 + w at load.
 _OFFSET_NORMS = ("q_norm", "k_norm", "q_layernorm", "k_layernorm", "hc_norm", "pre_fc_norm_")
 
 
@@ -50,8 +32,7 @@ class Qwen4MTP(Runtime, nn.Module):
         self.pre_fc_norm_hidden = Norm(hc * d, c.rms_norm_eps)
         self.fc_embedding = QLinear(d, d, *q)
         self.fc_hidden = QLinear(d, d, *q)
-        layer_config = _with_bits(c, bits)
-        self.layers = [DecoderLayer(layer_config, c.layer_types.index("full_attention"), None, main.options)]
+        self.layers = [DecoderLayer(replace(c, bits=bits), c.layer_types.index("full_attention"), None, main.options)]
         self.hyper_connection_mixer = GatedResidual(c, inject=False)
         self.hc, self.d, self.bits = hc, d, bits
         object.__setattr__(self, "_main", main)  # shared embedding and lm_head, not our parameters
@@ -75,17 +56,11 @@ class Qwen4MTP(Runtime, nn.Module):
         n = self.pre_fc_norm_hidden(hidden)
         x = self.fc_hidden(n.reshape(*n.shape[:-1], self.hc, self.d)) + e[..., None, :]
         x = self.layers[0](x.reshape(*n.shape), ids, states[0], pos, n_blocks or 0)
-        hidden = x  # the head's own state before its mixer: what a chained guess reads as h_p
-        if last_logits_only():  # rows fed only to fill the head's cache: their scores are never read
+        hidden = x  # what a chained guess reads as h_p
+        if last_logits_only():
             x = x[:, -1:]
         logits = self.__dict__.get("_draft_lm_head", main.lm_head)(self.hyper_connection_mixer(x))
         return (logits, hidden) if returning_hidden() else logits
-
-
-def _with_bits(c, bits):
-    from dataclasses import replace
-
-    return replace(c, bits=bits)
 
 
 def _module(root, path: str):
@@ -108,24 +83,14 @@ def read_mtp_tensors(path: str | Path) -> dict[str, mx.array]:
 
 
 def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: int | None = 4) -> Qwen4MTP:
-    """The MTP head for `main`, from mtp.* tensors at `path`: Qwen's bf16 ones,
-    quantized here to `bits` (4 or 8, group 64), or ones stored quantized (a
-    mixed-precision file's model-mtp.safetensors), kept as they are with the bits
-    the main config.json gives its "mtp." layers. Strict: every head parameter
-    must be found.
+    """The MTP head for `main` from the mtp.* tensors at `path`; bf16 ones are quantized to `bits`.
 
-    draft_lm_head_bits: when the main lm_head is stored with more bits than this,
-    the head scores its guesses with a copy requantized to these bits (group 64),
-    kept outside its parameters; the main model keeps its own for every token it
-    emits, so speculation still emits exactly what the main model would. Only how
-    often a guess is accepted moves. Measured on the unsloth file (8-bit lm_head):
-    a round 0.9 ms shorter after an accepted guess and 1.6 ms after a rejected one
-    at 32K; expected acceptance, teacher-forced over 1,023 positions, sampled 0.837
-    -> 0.834 at 32K and 0.848 -> 0.842 at 3K, greedy 0.854 -> 0.846 and 0.838 ->
-    0.833 (runs/2026-12-15 expected-accept.log). None: always the main lm_head."""
+    draft_lm_head_bits: guesses are scored with a wider lm_head requantized to these bits (None: the main one).
+    Emitted tokens still come from the main lm_head, so output is unchanged.
+    """
     head = Qwen4MTP(main, bits)
     quant = {p: q for p, q in main.config.quantization if p.startswith("mtp.")}
-    # block_inject is merged into input_mix_weight_down below: it must share its bits.
+    # block_inject is merged into input_mix_weight_down below, so it must share its bits.
     for p in [p for p in quant if p.endswith(".block_inject_weight")]:
         down = p[: -len("block_inject_weight")] + "input_mix_weight_down"
         if quant.get(down, quant[p]) != quant[p]:
@@ -134,7 +99,7 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: i
     set_quantization(head, quant, prefix="mtp.")
     w = {}
     for k, v in read_mtp_tensors(path).items():
-        # Experts come stacked: gate_up_proj holds gate, then up.
+        # gate_up_proj holds gate, then up.
         if k.endswith("mlp.experts.gate_up_proj"):
             base, mid = k[: -len("experts.gate_up_proj")], v.shape[-2] // 2
             w[base + "switch_mlp.gate_proj.weight"] = v[..., :mid, :]
@@ -146,9 +111,7 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: i
         if any(n in k for n in _OFFSET_NORMS):
             v = (1.0 + v.astype(mx.float32)).astype(mx.bfloat16)
         w[k] = v
-    # The block-inject projection is merged into the mix-down, after its rows (as
-    # the main model's conversion does).
-    # Stored quantized: scales and biases go along, rows for rows (same bits, same groups).
+    # Merge block_inject after the mix-down's rows, as the main model's conversion does.
     for k in [k for k in w if k.endswith("block_inject_weight.weight")]:
         p = k[: -len("block_inject_weight.weight")]
         for name in ("weight", "scales", "biases"):

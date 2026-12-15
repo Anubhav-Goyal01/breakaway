@@ -57,6 +57,10 @@ In Claude Code sessions (prompts of 20K to 90K tokens, sampled), decode ran at a
 - At 32K tokens of context, speculative greedy output can differ from plain greedy output
   after some tokens (each step is checked against the model, so this is a numerics question, not
   lost quality); under investigation.
+- Three of the quality tests in `tests/test_quality.py` fail on this release, by small margins:
+  a long text read in 512-token pieces, a short text, and checking drafted tokens at 8K tokens of
+  context. In all three, agreement with mlx-lm on the chosen tokens is within the limit. Only
+  perplexity is over it. The cause is being tracked down.
 - Memory: the model, its draft head, the n-gram tables (memory-mapped) and two 64K cache slots fit in
   48 GB. Smaller machines are untested.
 
@@ -141,6 +145,28 @@ is [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in `pypro
 ```sh
 uv run python bench/bandwidth.py
 ```
+
+## How it was built
+
+I built breakaway with Claude Code.
+
+## Credits
+
+breakaway stands on other people's work. What came from where, file by file, is in `NOTICE`.
+
+- [MLX](https://github.com/ml-explore/mlx) (MIT): the framework. Several kernels reproduce MLX's own Metal
+  kernels so their results are bit for bit the same (`NOTICE` lists each one).
+- [mlx-lm](https://github.com/ml-explore/mlx-lm) (MIT): the sparse-attention and gated delta rule kernels are
+  ported from it, and it is the reference the tests check against.
+- [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0): the model, its n-gram hash
+  constants, its chat template and its MTP head.
+- [oMLX](https://github.com/jundot/omlx) (Apache-2.0): ideas, credited where used (the q/k norm and rope fusion,
+  grouping a checking call's expert rows). No oMLX code is included.
+- Papers: speculative sampling (Leviathan et al., [arXiv:2211.17192](https://arxiv.org/abs/2211.17192);
+  Chen et al., [arXiv:2302.01318](https://arxiv.org/abs/2302.01318)); multi-token prediction (Gloeckle et al.,
+  [arXiv:2404.19737](https://arxiv.org/abs/2404.19737)); gated delta networks (Yang et al.,
+  [arXiv:2412.06464](https://arxiv.org/abs/2412.06464)); hyper-connections (Zhu et al.,
+  [arXiv:2409.19606](https://arxiv.org/abs/2409.19606)).
 
 ## License
 

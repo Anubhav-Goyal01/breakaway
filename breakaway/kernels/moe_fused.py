@@ -1,35 +1,15 @@
-"""A mixture-of-experts block for one-row calls in two kernels after the router's
-scores: the experts' input side with the routing, then their output side with the
-weighted sum.
-
-    moe_in:  per token, the top k and their softmax weights (kernels/router.py's
-             functions); each picked expert's gate and up rows, silu(gate) * up; the
-             shared expert's gate and up rows, silu(gate) * up; its gate logit
-    moe_out: per output value, each picked expert's down row and the shared expert's
-             down row, then the tail of kernels/moe_tail.py
-
-As separate ops that is the route, a stacked gather_qmm, a silu-multiply, a stacked
-quantized_matmul, a silu-multiply, a gather_qmm, a quantized_matmul and the tail:
-eight launches per layer after the scores. Here: two (three with the scores).
-
-Bit-identical to those ops for calls whose every product MLX runs as its one-row
-matrix-vector kernel (decode steps, and checking calls built one row at a time):
-- every product is MLX's qmv_fast_impl arithmetic for its row (mlx/backend/metal/
-  kernels/quantized.h, MLX v0.32.5, MIT, Copyright Apple Inc.): the same lane split
-  of the input, the same per-block load_vector and qdot (copied below), the same
-  simd_sum, rounded to T as MLX writes it. MLX groups 4 rows per simdgroup; rows
-  never share partial sums, so grouping 8 (gate and up) changes no bits.
-- silu(g) * u: MLX's Sigmoid (unary_ops.h) on T, then two T multiplies, each
-  rounded, as the separate ops round them.
-- the tail: kernels/moe_tail.py's, on the same T values.
+"""A mixture-of-experts block after the router's scores in two kernels: moe_in (routing, gate and
+up rows, silu) and moe_out (down rows, kernels/moe_tail.py's tail). Bit-identical to the separate
+ops for calls whose every product MLX runs as its one-row matrix-vector kernel: qmv_fast_impl's
+arithmetic (mlx/backend/metal/kernels/quantized.h, MLX v0.32.5, MIT, Copyright Apple Inc.), MLX's
+Sigmoid (unary_ops.h). Jobs run block-major, the grouping oMLX's verify gather gets by sorting the pairs.
 """
 
 import mlx.core as mx
 
 from . import qmv, router
 
-# Rows (tokens) in the call: x's size over D, read at run time so a new row count
-# does not build a new kernel.
+# The row count at run time, so a new row count does not build a new kernel.
 _ROWS = """
     int R = 1;
     for (int i = 0; i < int(x_ndim) - 1; i++) {
@@ -37,12 +17,8 @@ _ROWS = """
     }
 """
 
-# One simdgroup per job; 2 per threadgroup (as MLX's qmv). Every job routes its token
-# first (kernels/router.py's route_pick on the router's scores); per token r:
-#   routed j, block b: rows 4b..4b+3 of picked expert j's gate and up -> act[r, j, 4b..]
-#   shared block b: rows 4b.. of the shared gate and up -> shared_act[r, 4b..]
-#   the last: the shared gate logit (row 2 * IS of the shared stack) -> gate[r], and
-#   the route itself (route_softmax's weights, the picks) -> weights[r], idx[r]
+# One simdgroup per job, 2 per threadgroup as in MLX's qmv. Jobs per token: 4 gate and up rows of
+# one picked expert, 4 of the shared expert, and one for the shared gate logit and the route.
 _IN_SOURCE = _ROWS + """
     uint job = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
@@ -51,11 +27,7 @@ _IN_SOURCE = _ROWS + """
     if (job >= uint(R * PER_ROW)) {
         return;
     }
-    // Block-major order: the jobs of one block b (every row's every pick, then the
-    // shared expert's) run next to each other, so an expert block two rows both
-    // picked is read by both at about the same time and the second read comes
-    // from cache (the grouping oMLX's verify gather gets by sorting the pairs).
-    // One row keeps routing order (pick-major: an expert's blocks back to back).
+    // Block-major for several rows, so the second read of an expert block two rows picked hits cache.
     uint r;
     int j;
     if (R == 1) {
@@ -123,8 +95,7 @@ _IN_SOURCE = _ROWS + """
     }
 """
 
-# One simdgroup per 4 output values of one token: each picked expert's down rows and
-# the shared expert's, then moe_tail's arithmetic.
+# One simdgroup per 4 output values of one token, then moe_tail's arithmetic.
 _OUT_SOURCE = """
     uint job = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
@@ -186,15 +157,9 @@ _out = mx.fast.metal_kernel(
 _BITS = (4, 5, 8)
 
 
-def _block(bits: int) -> int:
-    pack = 8 if bits == 5 else 32 // bits
-    return pack * 2 * 32
-
-
 def fits(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared_down) -> bool:
-    """Shapes and widths these kernels take: each product's input a multiple of its
-    qmv_fast block, row counts in groups of 4, bit widths 4, 5 or 8, scales and biases
-    in x's dtype (bf16 or fp16; MLX casts them to it), the router's float32 scores."""
+    """Whether these kernels take the shapes: inputs multiples of the qmv_fast block, rows in
+    groups of 4, bits 4, 5 or 8, scales and biases in x's dtype, float32 scores."""
     mats = [gate_up, shared_in, down, shared_down]
     if x.dtype not in (mx.bfloat16, mx.float16) or scores.dtype != mx.float32 or not router.fits(scores, k) or k > 16:
         return False
@@ -208,8 +173,8 @@ def fits(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared
     I = wd.shape[-1] * 32 // bits_d
     IS = wsd.shape[-1] * 32 // bits_sd
     return (
-        D % _block(bits_r) == 0 and D % _block(bits_s) == 0
-        and I % _block(bits_d) == 0 and IS % _block(bits_sd) == 0
+        D % qmv.block(bits_r) == 0 and D % qmv.block(bits_s) == 0
+        and I % qmv.block(bits_d) == 0 and IS % qmv.block(bits_sd) == 0
         and I % 4 == 0 and IS % 4 == 0 and D % 4 == 0
         and wr.shape[-2] == I and wr.shape[0] == 2 * scores.shape[-1]
         and ws.shape[-2] == 2 * IS + 1 and wd.shape[-2] == D and wsd.shape[-2] == D
@@ -218,11 +183,10 @@ def fits(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared
 
 
 def moe(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared_down) -> mx.array:
-    """x (..., D); scores (..., E) float32, the router's. gate_up: ((w, scales, biases)
-    of the stacked gate then up experts, (2E, I, .)), group_size, bits); shared_in: the
-    stacked shared gate, up and gate row ((2 IS + 1, .)); down: the experts' down
-    ((E, D, .)); shared_down ((D, .)). Returns (..., D): what MoE.__call__'s routing,
-    experts, shared expert and tail give, each row as a one-row call gives it."""
+    """MoE.__call__ for x (..., D) from the router's scores (..., E) float32, each row as a
+    one-row call gives it. gate_up, shared_in, down, shared_down: ((w, scales, biases),
+    group_size, bits) of the stacked gate then up experts (2E, I, .), the stacked shared gate,
+    up and gate row (2 IS + 1, .), the experts' down (E, D, .) and the shared down (D, .)."""
     *lead, D = x.shape
     E = scores.shape[-1]
     R = x.size // D

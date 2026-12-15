@@ -1,15 +1,8 @@
 """Qwen4 (qwen4_moe, text) module tree.
 
-Attribute names match the checkpoint's tensor names, so weights load by name
-with no renaming. Layer by layer:
-
-    h (4 streams of hidden_size)
-      -> [layer 2 only] PLE: add a gated n-gram embedding
-      -> attn_hyper_connection: mix the 4 streams into one input x
-      -> linear_attn (Gated DeltaNet) or self_attn (QSA), on x
-      -> add the result back to each stream with its own weight
-      -> mlp_hyper_connection, mlp (mixture of experts), add back
-    after the last layer: hyper_connection_mixer merges the 4 streams, lm_head scores the vocab.
+Attribute names match the checkpoint's tensor names, so weights load by name.
+Each layer keeps 4 hidden streams. Attention and the MoE each read their own mix of the
+streams, and their output is added back to every stream with its own weight.
 """
 
 import math
@@ -52,39 +45,24 @@ from .config import Qwen4Config
 class Qwen4Options:
     """How one model instance runs. Fixed at construction."""
 
-    # Our Metal kernels where we have them. Off: plain MLX ops only, the same ops as
-    # the reference's plain path (tests/test_twin.py).
+    # Off: plain MLX ops only, the same ops as the reference's plain path.
     use_kernels: bool = True
-    # One-token calls through a compiled step with the position as data. Off: the
-    # uncompiled path, the same ops as the prompt path.
+    # One-token calls through a compiled step that takes the position as data.
     compile_decode: bool = True
     # Positions per compiled variant of the decode step above the indexer budget.
     decode_band: int = 8192
-    # Calls of 2 to 4 tokens (checking guesses) give each token exactly what a
-    # one-token call gives (breakaway.runtime.one_row_at_a_time): guesses checked
-    # with them accept exactly the plain greedy output. Slower: several weights are
-    # read once per row. Measured (test_short_calls_are_row_by_row): longer calls
-    # are not exact at every position (5-7 and 9-15 differ; 8 and 16 only past the
-    # indexer budget).
+    # Calls of 2 to 4 tokens give each token exactly what a one-token call gives, so
+    # checked guesses match plain greedy output. Slower: some weights are read once per row.
     exact_short_calls: bool = False
-    # With use_kernels, projections that read the same input are stacked after
-    # loading (MoE.stack): one launch instead of two or three, the same bits.
     stack_projections: bool = True
-    # The n-gram tables' rows gathered on the host (Qwen4.detach_host_tables) instead
-    # of by MLX from wrapped file maps: the 11.5 GB tables leave MLX's active memory
-    # and its gc line. Measured (64x2 slots at 60K, 16 snapshots, 3 interleaved pairs):
-    # 21.8 vs 22.9 ms a round, the same tokens. Needs a loaded file (load()).
+    # Gather n-gram rows on the host so the tables stay out of MLX's active memory. Needs load().
     host_gather: bool = True
 
 
-# Calls of up to this many rows use the stacked DeltaNet in-projections (GatedDeltaNet.stack).
-# Measured on the real weights of all 30 layers (2,048 in; 8,192, 4,096, 32 and 32 out): one
-# product over the stacked buffer equals the four separate ones bit for bit at 1 to 3 rows on
-# the uniform 4-bit file and 1 to 5 on the unsloth file (8-bit); past that MLX picks another
-# kernel for the wider product and the last bits move.
+# Up to this many rows the stacked DeltaNet in-projection equals the separate products bit
+# for bit. Past it MLX picks another kernel for the wider product.
 _DN_STACKED_ROWS = 3
-# The same for attention's q, k, v and indexer projections (Attention.stack): up to this
-# many rows the stacked product equals the four (test_attention_stack_is_the_four_products).
+# The same for attention's q, k, v and indexer projections.
 _ATT_STACKED_ROWS = 3
 
 
@@ -115,18 +93,14 @@ class GatedDeltaNet(nn.Module):
         self.gate_act = mx.sigmoid if c.output_gate_type == "sigmoid" else nn.silu
 
     def stack_groups(self):
-        """qkv, z, b and a read the same input: one buffer, one product for short
-        calls (_DN_STACKED_ROWS), same bits (_stack)."""
+        """qkv, z, b and a read the same input, so they share one stacked buffer."""
         return [(self, "_in", [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a])]
 
     def stack(self) -> None:
         _stack(self.stack_groups())
 
     def prep(self, src: mx.array, mixed: mx.array, past: mx.array):
-        """From the in-projection's qkv part `mixed` (B, S, conv_dim) (src: the array
-        it is the first columns of) and the window `past` (B, kernel - 1, conv_dim):
-        the joined window, the next call's window, and q, k, v. With kernels, one
-        launch (kernels.deltanet_prep), bit-identical to the ops below."""
+        """Causal conv over `past` then `mixed`: (conv input, next call's window, q, k, v)."""
         B, S, _ = mixed.shape
         # L2-normalize q and k; fold the 1/sqrt(dk) read-out scale into q.
         inv = self.dk**-0.5
@@ -134,8 +108,6 @@ class GatedDeltaNet(nn.Module):
         if self.use_kernels and self.dk == self.dv and prep_fits(self.conv_dim, self.key_dim, self.dk, self.kernel):
             return deltanet_prep(src, past, self.conv1d.weight, self.key_dim, self.dk, eps, inv**2, inv)
 
-        # Short causal convolution over time, one filter per channel. It needs the
-        # last (kernel - 1) inputs of the previous call.
         conv_in = mx.concatenate([past, mixed], axis=1)
         window = mx.contiguous(conv_in[:, -(self.kernel - 1):])
         conv_out = nn.silu(mx.conv1d(conv_in, self.conv1d.weight, groups=self.conv_dim))
@@ -156,7 +128,7 @@ class GatedDeltaNet(nn.Module):
             src = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
             at = [self.conv_dim, self.conv_dim + self.n_v * self.dv, self.conv_dim + self.n_v * self.dv + self.n_v]
             mixed, z, b, a = mx.split(src, at, axis=-1)
-            z_src, z_offset = src, self.conv_dim  # z read in place by the gate kernel
+            z_src, z_offset = src, self.conv_dim
         else:
             mixed = self.in_proj_qkv(x)
             z = self.in_proj_z(x)
@@ -171,8 +143,7 @@ class GatedDeltaNet(nn.Module):
         keep = keeping_steps()
         if (self.use_kernels and self.gate_act is mx.sigmoid and not (keep and S == 1)
                 and step_fits(S, self.key_dim, self.n_k, self.n_v, self.dk, self.dv, self.kernel, x.dtype, state.state)):
-            # A few tokens: everything between the two projections in one launch
-            # (kernels.deltanet_step), bit for bit the ops below.
+            # Everything between the two projections in one launch, bit for bit the ops below.
             if src is mixed:
                 zba = ((z, 0), (b, 0), (a, 0))
             else:
@@ -187,14 +158,14 @@ class GatedDeltaNet(nn.Module):
                 record_steps(state, "state", steps[0])
             return self.out_proj(out)
         conv_in, state.conv, q, k, v = self.prep(src, mixed, past)
-        if keeping_steps():
+        if keep:
             record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
 
-        beta = mx.sigmoid(b)  # how much of each new value to write, per head
+        beta = mx.sigmoid(b)
         decay = mx.exp(-mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(a + self.dt_bias))
 
-        if keeping_steps():
-            # Per row, the same arithmetic as one-token steps; also the state after each token.
+        if keep:
+            # Per row, the same arithmetic as one-token steps.
             rule = delta_rule_steps_kernel if self.use_kernels else partial(delta_rule, steps=True)
             out, state.state, steps = rule(q, k, v, decay, beta, state.state)
             record_steps(state, "state", steps)
@@ -204,9 +175,7 @@ class GatedDeltaNet(nn.Module):
         return self.out_proj(self.norm_gate(out, z, z_src, z_offset))
 
     def norm_gate(self, y: mx.array, z: mx.array, z_src: mx.array, z_offset: int) -> mx.array:
-        """The output: each head of y (B, S, n_v, dv) normalized, gated by z (B, S, n_v * dv),
-        which is z_src's columns from z_offset. With kernels, one launch reading z in
-        place (kernels.deltanet_prep.norm_gate), bit-identical to the ops below."""
+        """Each head of y normalized, then gated by z (z_src's columns from z_offset)."""
         B, S = y.shape[:2]
         if self.use_kernels and self.gate_act is mx.sigmoid and prep_fits(self.conv_dim, self.key_dim, self.dv, self.kernel):
             return norm_gate(y, self.norm.weight, self.norm.eps, z_src, z_offset)
@@ -216,15 +185,7 @@ class GatedDeltaNet(nn.Module):
 
 
 def delta_rule(q, k, v, decay, beta, state, steps: bool = False):
-    """Gated delta rule, one token at a time. steps: also return the state after
-    each token but the last, (T - 1, B, n_v, dv, dk).
-
-    Per value head, the state S is a (dv, dk) matrix. For each token:
-        S = decay * S                       forget a little
-        S = S + beta * (v - S k) k^T        move S's answer for key k toward v
-        y = S q                             read with the query
-    Key heads are shared: value head h uses key head h // (n_v / n_k).
-    """
+    """Gated delta rule, one token at a time. steps: also return the state after each token but the last."""
     B, T, n_k, dk = q.shape
     n_v, dv = v.shape[-2:]
     if state is None:
@@ -240,9 +201,8 @@ def delta_rule(q, k, v, decay, beta, state, steps: bool = False):
         state = state + kt * delta[..., None]
         ys.append((state * q[:, t, :, None, :]).sum(axis=-1).astype(q.dtype))
         if (t + 1) % 256 == 0 and t + 1 < T:
-            # Left as one graph, a long prompt keeps every step's state alive
-            # (2,304 tokens: 5.2 GB). Evaluating in pieces changes no value. Never
-            # reached inside a compiled step (at most 16 tokens).
+            # One graph would keep every step's state alive; evaluating in pieces changes no value.
+            # Never reached inside a compiled step.
             mx.eval(state, ys)
         if steps and t + 1 < T:
             kept.append(state)
@@ -251,14 +211,12 @@ def delta_rule(q, k, v, decay, beta, state, steps: bool = False):
     return mx.stack(ys, axis=1), state
 
 
-class Indexer(nn.Module):
-    """Scores blocks of past tokens so QSA attends to the best ones only.
+def _rope(self, x: mx.array, offset: int) -> mx.array:
+    return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
 
-    Past tokens are grouped in blocks of r (compress ratio). Each block gets one
-    key: the mean of its r indexer keys. A query scores every complete block
-    (sum over indexer heads of relu(q . block_key)), keeps the top budget / r
-    blocks, and attends to their tokens plus the tokens of its own unfinished block.
-    """
+
+class Indexer(nn.Module):
+    """Scores blocks of past tokens so QSA attends to the best ones only."""
 
     def __init__(self, c: Qwen4Config, use_kernels: bool = True):
         super().__init__()
@@ -271,19 +229,15 @@ class Indexer(nn.Module):
         self.budget, self.r = c.indexer_budget, c.indexer_compress_ratio
         self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
 
-    def rope(self, x: mx.array, offset: int) -> mx.array:
-        return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
+    rope = _rope
 
     def _add_keys(self, raw_k: mx.array, st: AttentionState, L: int) -> mx.array:
-        """Write this call's indexer keys at position L; store, at every new row t, the
-        pooled key of the block of r rows ending at t. Only rows that end a complete
-        block are read. Returns all keys so far."""
         S, r = raw_k.shape[1], self.r
         st.index_keys = _write(st.index_keys, raw_k, L, axis=1)
         keys = st.index_keys[:, : L + S]
         start = L - (r - 1)
         rows = keys[:, max(start, 0):]
-        if start < 0:  # before the first token: zeros
+        if start < 0:
             rows = mx.pad(rows, [(0, 0), (-start, 0), (0, 0)])
         rows = mx.contiguous(rows)
         B, m, d = rows.shape
@@ -295,12 +249,10 @@ class Indexer(nn.Module):
         return keys
 
     def __call__(self, x: mx.array, st: AttentionState, offset: int, qk: mx.array | None = None):
-        """New tokens at positions offset.. . Returns (positions, valid) of shape
-        (B, S, (k + 1) * r), or None when every past token fits in the budget (plain
-        causal attention)."""
+        """Returns (positions, valid), each (B, S, (k + 1) * r), or None when every past token fits the budget."""
         B, S, _ = x.shape
         r = self.r
-        qk = self.index_qk_proj(x) if qk is None else qk  # qk: from Attention's stacked product
+        qk = self.index_qk_proj(x) if qk is None else qk
         split = self.n_heads * self.dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
         keys = self._add_keys(qk[..., split:].reshape(B, S, self.dim), st, offset)
@@ -312,10 +264,9 @@ class Indexer(nn.Module):
         block_keys = st.block_keys[:, r - 1 : n_blocks * r : r]
         q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), offset).astype(mx.float32)
 
-        # A query at position p sees only blocks that are complete at p.
         n_complete = mx.broadcast_to((offset + 1 + mx.arange(S)) // r, (B, S))
         all_visible = offset + 1 >= n_blocks * r
-        scores = self._block_scores(q, block_keys)  # (B, S, n_blocks)
+        scores = self._block_scores(q, block_keys)
         cols = mx.arange(n_blocks)
         if not all_visible:
             scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
@@ -327,7 +278,7 @@ class Indexer(nn.Module):
         r = self.r
         k = min(self.budget // r, n_blocks)
         if self.use_kernels and block_select.fits(n_blocks, k) and cols.size == n_blocks:
-            # cols is 0..n_blocks-1 at both callers: the kernel's block ids are the columns.
+            # cols is 0..n_blocks-1 at both callers, so the kernel's block ids are the columns.
             return block_select.select(scores, n_complete, last_visible, last_row, r, k)
         top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
         best = mx.take_along_axis(scores, top, axis=-1)
@@ -339,34 +290,28 @@ class Indexer(nn.Module):
         return mx.minimum(tok, last_row), valid
 
     def _block_scores(self, q: mx.array, block_keys: mx.array) -> mx.array:
-        """q (B, heads, S, dim) float32 against block keys (B, n, dim): the sum over
-        heads of relu(q . key), scaled. (B, S, n). In a short call that must match
-        one-token calls, per row: the matmul's and the head sum's rounding both
-        depend on the row count (measured: same blocks picked, in another order)."""
+        """Sum over heads of relu(q . key), scaled: (B, S, n). Per row when the call must match
+        one-token calls, since the rounding depends on the row count."""
         keys_t = block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
         score = lambda qi: mx.maximum(qi @ keys_t, 0).sum(axis=1) / math.sqrt(self.dim)  # noqa: E731
         S = q.shape[2]
         if S == 1 or not one_row_at_a_time():
             return score(q)
-        # Each row contiguous, as a one-token call's q is: a strided row takes
-        # another matmul path, rounded differently (measured).
+        # Each row contiguous, like a one-token call's q: a strided row takes another matmul path.
         return mx.concatenate([score(mx.contiguous(q[:, :, i : i + 1])) for i in range(S)], axis=1)
 
     def decode(self, x: mx.array, st: AttentionState, pos: mx.array, nb: int, qk: mx.array | None = None):
-        """S new tokens at positions pos.. (pos an array), fixed shapes for the compiled
-        step. Scores the first nb key blocks. Returns the selection, or None when
-        nb == 0 (the step covers only positions within the budget: plain attention)."""
+        """As __call__ with pos an array and fixed shapes for the compiled step; scores the first nb blocks."""
         B, S, _ = x.shape
         r = self.r
-        qk = self.index_qk_proj(x) if qk is None else qk  # qk: from Attention's stacked product
+        qk = self.index_qk_proj(x) if qk is None else qk
         split = self.n_heads * self.dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
         raw_k = qk[..., split:].reshape(B, S, self.dim)
         st.index_keys = mx.slice_update(st.index_keys, raw_k, pos, axes=(1,))
 
-        # Pooled key of the block of r rows ending at each new row (rows before 0 are zeros).
-        at = pos + index_range(S)  # positions of the new tokens
-        rows = at[:, None] + index_range(1 - r, 1)  # (S, r)
+        at = pos + index_range(S)
+        rows = at[:, None] + index_range(1 - r, 1)
         window = mx.take(st.index_keys, mx.maximum(rows, 0).flatten(), axis=1).reshape(B, S, r, -1)
         window = mx.where((rows >= 0)[None, :, :, None], window, mx.zeros_like(window))
         pooled = window.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
@@ -380,7 +325,6 @@ class Indexer(nn.Module):
         if nb == 0:
             return None
 
-        # Score the first nb blocks (a band that covers the positions); later ones are masked.
         block_keys = st.block_keys[:, r - 1 : nb * r : r]
         if self.use_kernels and B == 1:
             n = self.q_layernorm
@@ -389,20 +333,16 @@ class Indexer(nn.Module):
         else:
             q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), pos).astype(mx.float32)
         n_complete = mx.broadcast_to(((at + 1) // r)[None], (B, S))
-        scores = self._block_scores(q, block_keys)  # (B, S, nb)
+        scores = self._block_scores(q, block_keys)
         cols = index_range(nb)
         scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
-        # One selection for all rows. The scores above are per row where the call
-        # must match one-token calls (_block_scores); the selection then is too:
-        # MLX's argpartition is a merge sort whose blocks and merges depend only on
-        # the sorted axis, each row its own threadgroups (sort.cpp, MLX v0.32.5),
-        # and the rest is elementwise (test_indexer_select_rows_are_one_call_per_row).
+        # One selection for all rows still matches per-row calls: MLX's argpartition sorts
+        # each row on its own and the rest is elementwise.
         return self._select(scores, cols, n_complete, at[:, None], st.max_len - 1)
 
 
 def _rowwise_matmul(a: mx.array, b: mx.array, axis: int) -> mx.array:
-    """a @ b; per row of `axis` in a short call that must match one-token calls
-    (a float32 product's rounding depends on the row count)."""
+    """a @ b, per row of `axis` when the call must match one-token calls (rounding depends on row count)."""
     if not one_row_at_a_time() or a.shape[axis] == 1:
         return a @ b
     idx = [slice(None)] * a.ndim
@@ -437,8 +377,7 @@ class Attention(nn.Module):
         self.scale = c.head_dim**-0.5
         self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
 
-    def rope(self, x: mx.array, offset: int) -> mx.array:
-        return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.theta, scale=1.0, offset=offset)
+    rope = _rope
 
     def allocate(self, st: AttentionState, capacity: int, batch: int, dtype) -> None:
         """Every buffer for `capacity` positions (the runtime grows them later)."""
@@ -449,24 +388,20 @@ class Attention(nn.Module):
         st.block_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
 
     def stack_groups(self):
-        """q, k, v and the indexer's projection read the same input: one buffer, one
-        product for short calls (_ATT_STACKED_ROWS), same bits (_stack)."""
+        """q, k, v and the indexer's projection read the same input, so they share one stacked buffer."""
         return [(self, "_in", [self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj])]
 
     def stack(self) -> None:
         _stack(self.stack_groups())
 
     def _projections(self, x):
-        """(q with its gate, k, v, the indexer's qk or None): one stacked product where
-        it is bit for bit the four (stack), else three (the indexer makes its own)."""
         stacked = self.__dict__.get("_in")
         if stacked is not None and x.size // x.shape[-1] <= _ATT_STACKED_ROWS and not one_row_at_a_time():
             p = self.q_proj
             out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
             nq, nk = self.q_proj.weight.shape[0], self.k_proj.weight.shape[0]
             q, k, v, qk = mx.split(out, [nq, nq + nk, nq + 2 * nk], axis=-1)
-            # Checking guesses, the indexer computes its product per row (_decode: rows_apart),
-            # which a several-row product does not give bit for bit (measured: other tokens).
+            # Checking guesses, the indexer computes its product per row, which this one would not match.
             return q, k, v, (None if keeping_steps() and x.size > x.shape[-1] else qk)
         return self.q_proj(x), self.k_proj(x), self.v_proj(x), None
 
@@ -477,7 +412,6 @@ class Attention(nn.Module):
         q, gate = mx.split(qf.reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
         if self.use_kernels and B == 1:
-            # norm + rope + transpose in one launch per tensor, q and k read in place.
             off = offset if isinstance(offset, mx.array) else mx.array([offset], mx.int32)
             D = self.head_dim
             q = norm_rope(qf, self.q_norm.weight, self.q_norm.eps, off, self.rope_dims, self.theta, self.n_heads, D, 2 * D)
@@ -490,8 +424,7 @@ class Attention(nn.Module):
         return self.rope(q, offset), self.rope(k, offset), v, gate
 
     def __call__(self, x: mx.array, st: AttentionState, pos, n_blocks: int = 0) -> mx.array:
-        """New tokens x at position `pos`: a Python int on the prompt path, a (1,)
-        array inside a compiled short step (which scores n_blocks key blocks)."""
+        """New tokens x at `pos`: an int on the prompt path, a (1,) array in a compiled step."""
         if isinstance(pos, mx.array):
             return self._decode(x, st, pos, n_blocks)
         B, S, _ = x.shape
@@ -519,10 +452,6 @@ class Attention(nn.Module):
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _attend_selections(self, q, st, k, v, tok, valid):
-        """Several queries, each over its own selection. With kernels: one kernel that
-        reads only the selected rows of the cache buffers (indexed_attention), so cost
-        follows the selection, not the context. Otherwise (or where the kernel does
-        not apply): attention over every row with the selection as a dense mask."""
         if self.use_kernels and q.shape[0] == 1:
             idx = mx.where(valid, tok, -1)[0]  # the kernel skips -1
             out = indexed_attention(q[0], st.keys[0], st.values[0], idx, self.scale)
@@ -533,22 +462,16 @@ class Attention(nn.Module):
         )
 
     def _decode(self, x: mx.array, st: AttentionState, pos: mx.array, n_blocks: int) -> mx.array:
-        """S tokens at positions pos.. (pos an array; S is small: one token, or a few
-        guesses to check): write k, v in place, attend to the indexer's selection."""
         B, S, _ = x.shape
         proj = self._projections(x)
         q, k, v, gate = self._qkv(x, pos, proj)
         st.keys = mx.slice_update(st.keys, k, pos, axes=(2,))
         st.values = mx.slice_update(st.values, v, pos, axes=(2,))
-        # Checking guesses (keeping steps), the indexer scores and picks per row, as
-        # one-token calls do: picking blocks is a discrete choice, and near-tied
-        # block scores rounded for a two-row call can pick other blocks (measured:
-        # the largest flipped margin in checking calls, 1.625 at 33,448).
+        # Checking guesses, the indexer scores and picks per row as one-token calls do: near-tied
+        # block scores rounded for a several-row call can pick other blocks.
         with rows_apart(keeping_steps() and S > 1):
             selection = self.indexer.decode(x, st, pos, n_blocks, proj[3])
         if selection is None:
-            # Within the budget: every past token, as plain attention over the first
-            # `budget` rows with the rest masked (causally for several tokens).
             n = min(self.indexer.budget, st.max_len)
             mask = (index_range(n)[None] <= (pos + index_range(S))[:, None])[None, None]
             out = mx.fast.scaled_dot_product_attention(
@@ -556,7 +479,7 @@ class Attention(nn.Module):
             )
         elif S == 1:
             out = self._attend_selected(q, st.keys, st.values, *selection)
-        elif B == 1:  # each token gathers its own selection: the tokens as batch entries, one gather and one attention
+        elif B == 1:
             out = self._attend_selected_rows(q, st.keys, st.values, *selection)
         else:
             tok, valid = selection
@@ -569,27 +492,21 @@ class Attention(nn.Module):
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _attend_selected_rows(self, q, keys, values, tok, valid):
-        """_attend_selected for each of S queries (batch 1), each over its own
-        selection, in one gather and one attention call: the S queries become S
-        batch entries. MLX's attention kernels work per (batch entry, kv head), and
-        which kernel and block count it picks depends on the key count, head counts
-        and head size, not the batch (scaled_dot_product_attention.cpp, MLX
-        v0.32.5), so each row is what its own call gives, bit for bit."""
+        """_attend_selected for S queries as S batch entries in one call. MLX picks its attention
+        kernel by key count and head shape, not batch, so each row matches its own call bit for bit."""
         if self.use_kernels and sparse_attend.rows_fit(q, keys, tok):
             return sparse_attend.attend_rows(q, keys, values, tok, valid, self.scale)
         _, _, T, D = keys.shape
         first = index_range(0, self.n_kv * T, T).reshape(1, -1, 1)
-        rows = first + tok[0][:, None, :]  # (S, n_kv, n_sel)
+        rows = first + tok[0][:, None, :]
         k = mx.take(keys.reshape(-1, D), rows, axis=0)
         v = mx.take(values.reshape(-1, D), rows, axis=0)
         out = mx.fast.scaled_dot_product_attention(
             q.transpose(2, 1, 0, 3), k, v, scale=self.scale, mask=valid[0][:, None, None, :]
         )
-        return out.transpose(2, 1, 0, 3)  # (1, heads, S, head_dim)
+        return out.transpose(2, 1, 0, 3)
 
     def _attend_selected(self, q, keys, values, tok, valid):
-        """One query: gather only the selected positions' keys and values. With kernels,
-        MLX's attention reading them in place (kernels.sparse_attend), bit for bit."""
         if self.use_kernels and sparse_attend.fits(q, keys, tok[:, :1]):
             return sparse_attend.attend(q, keys, values, tok[:, :1], valid[:, :1], self.scale)
         B, _, T, D = keys.shape
@@ -601,7 +518,6 @@ class Attention(nn.Module):
 
 
 def _selection_mask(tok: mx.array, valid: mx.array, kv_len: int) -> mx.array:
-    """The selection as a dense boolean mask (B, 1, S, kv_len)."""
     B, S, _ = tok.shape
     tok = mx.where(valid, tok, kv_len)  # unselected slots go to a dropped column
     keep = mx.zeros((B, S, kv_len + 1), dtype=mx.bool_)
@@ -618,15 +534,11 @@ class SharedExpert(nn.Module):
         self.down_proj = QLinear(width, c.hidden_size, *q)
 
 
-# Calls of up to this many rows (tokens, over the whole batch) use the stacked shared-expert product
-# (MoE.stack). Measured at Qwen4's shapes (2,048 in; 512, 512 and 1 out): stacked
-# equals separate bit for bit at 1 to 3 rows; from 4 to 16 (and 32 on) MLX's
-# kernel choice for the 1,025-wide product gives other last bits.
+# As _DN_STACKED_ROWS, for the shared expert's gate, up and gate row.
 _STACKED_ROWS = 3
 
 
 class Experts(nn.Module):
-    # From this many (token, expert) pairs on, rows are sorted by expert first.
     SORT_FROM = 64
 
     def __init__(self, c: Qwen4Config):
@@ -638,16 +550,14 @@ class Experts(nn.Module):
         self.down_proj = QExperts(n, w, d, *q)
 
     def stack_groups(self):
-        """Gate and up in one buffer, so decoding reads both in one launch. Bit for
-        bit the same products (_stack)."""
+        """Gate and up in one buffer, so decoding reads both in one launch."""
         return [(self, "_gate_up", [self.gate_proj, self.up_proj])]
 
     def stack(self) -> None:
         _stack(self.stack_groups())
 
     def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
-        """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d). both: (B, S, 2k),
-        idx then idx + num_experts, if the router made it (stacked gate and up)."""
+        """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d). both: idx then idx + num_experts."""
         sort = idx.size >= self.SORT_FROM
         ids = idx
         if sort:
@@ -658,8 +568,7 @@ class Experts(nn.Module):
             x, ids = x.flatten(0, -3)[order // k], flat[order]
         stacked = self.__dict__.get("_gate_up")
         if stacked is not None and not sort:
-            # One launch for both: gate experts then up experts, end to end in one
-            # buffer (stack), so up's expert e is row num_experts + e.
+            # Up's expert e is row num_experts + e of the stacked buffer.
             k = ids.shape[-1]
             both = mx.gather_qmm(
                 x, *stacked, lhs_indices=_row_ids(tuple(x.shape[:-2])),
@@ -689,8 +598,7 @@ class MoE(nn.Module):
         self.top_k = c.num_experts_per_tok
 
     def _router_weight(self) -> mx.array:
-        """The router weight in float32, transposed, converted once (not per token).
-        Kept outside the parameter tree; weights never change after loading."""
+        """The router weight in float32, transposed, converted once and kept outside the parameter tree."""
         w = self.__dict__.get("_router32")
         if w is None:
             w = self.gate.weight.astype(mx.float32).T
@@ -699,12 +607,9 @@ class MoE(nn.Module):
         return w
 
     def __call__(self, x: mx.array) -> mx.array:
-        # Router in float32: score all experts, keep the top k, softmax over those k only.
         if self.use_kernels and router.logits_fit(x, self.gate.weight) and (x.size == x.shape[-1] or keeping_steps()):
-            # One token, or a checking call (keep_steps) of up to router.LOGITS_ROWS:
-            # one launch from the stored weight, each token's scores as its
-            # one-token call computes them. Other short calls (a prompt's last
-            # chunk) keep MLX's matmul, as the reference computes them.
+            # Each token's scores as its one-token call computes them. Other short calls keep
+            # MLX's matmul, as the reference does.
             logits = router.logits(x, self.gate.weight)
         else:
             logits = _rowwise_matmul(x.astype(mx.float32), self._router_weight(), axis=1)
@@ -712,14 +617,10 @@ class MoE(nn.Module):
         rows = x.size // x.shape[-1]
         if fused is not None and (rows == 1 or (one_row_at_a_time() and rows * self.top_k < Experts.SORT_FROM)) \
                 and moe_fused.fits(x, logits, self.top_k, *fused):
-            # Calls whose every product is a one-row product (decode steps, checking
-            # calls built a row at a time): routing, both experts and the tail in two
-            # launches (kernels.moe_fused), bit for bit the ops below.
+            # Every product here is a one-row product, so two launches give the ops below bit for bit.
             return moe_fused.moe(x, logits, self.top_k, *fused)
         both = None
         if self.use_kernels and router.fits(logits, self.top_k):
-            # The same, one launch (kernels.router); stacked experts also take
-            # the picks into the up half.
             stacked = "_gate_up" in self.switch_mlp.__dict__ and logits.size // logits.shape[-1] * self.top_k < Experts.SORT_FROM
             idx, weights, *rest = router.route(logits, self.top_k, stacked=stacked)
             both = rest[0] if rest else None
@@ -727,15 +628,12 @@ class MoE(nn.Module):
             idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
             weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
 
-        # Each token visits its k experts: (B, S, 1, 1, d) against k expert matrices.
         xe = mx.expand_dims(x, (-2, -3))
-        routed = self.switch_mlp(xe, idx, both).squeeze(-2)  # (B, S, k, d)
+        routed = self.switch_mlp(xe, idx, both).squeeze(-2)
 
         s = self.shared_expert
         stacked = self.__dict__.get("_shared_in")
         if stacked is not None and x.size // x.shape[-1] <= _STACKED_ROWS and not one_row_at_a_time():
-            # gate, up and the shared expert's gate row in one product (stack).
-            # Up to _STACKED_ROWS rows, where it is bit for bit the separate products.
             w = s.gate_proj.weight.shape[0]
             sin = mx.quantized_matmul(x, *stacked, transpose=True, group_size=s.gate_proj.group_size, bits=s.gate_proj.bits)
             g, u, gate, gate_src, gate_at = sin[..., :w], sin[..., w : 2 * w], sin[..., 2 * w :], sin, 2 * w
@@ -744,14 +642,12 @@ class MoE(nn.Module):
             gate_src, gate_at = gate, 0
         shared = s.down_proj(nn.silu(g) * u)
         if self.use_kernels and tail_fits(routed, weights, shared):
-            # The same, one launch (kernels.moe_tail); the gate logit read in place.
             return moe_tail(routed, weights, gate_src, shared, gate_at)
         routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
         return routed + mx.sigmoid(gate) * shared
 
     def _fused(self):
-        """The four quantized matrices kernels.moe_fused reads, each ((w, scales, biases),
-        group_size, bits), once both stacks are built (stack); else None."""
+        """The four quantized matrices kernels.moe_fused reads, or None until both stacks are built."""
         gu, si = self.switch_mlp.__dict__.get("_gate_up"), self.__dict__.get("_shared_in")
         if gu is None or si is None:
             return None
@@ -764,8 +660,6 @@ class MoE(nn.Module):
         )
 
     def stack_groups(self):
-        """The projections that read the same input (Experts' gate and up; the shared
-        expert's gate, up and gate row): fewer launches per token, same bits (_stack)."""
         s = self.shared_expert
         return self.switch_mlp.stack_groups() + [(self, "_shared_in", [s.gate_proj, s.up_proj, self.shared_expert_gate])]
 
@@ -773,37 +667,28 @@ class MoE(nn.Module):
         _stack(self.stack_groups())
 
 
-# Host gather (Qwen4Options.host_gather): rows of the n-gram tables gathered on the host
-# from numpy maps of the file and passed into the call as inputs, so MLX never wraps
-# the 11.5 GB tables (a wrapped buffer counts in MLX's active memory and against its
-# gc line: allocator.cpp make_buffer). (weight, scales, biases) uint8, each
-# (n_tables, B, S, bytes).
+# Host-gathered n-gram rows for the current call: (weight, scales, biases), uint8, each
+# (n_tables, B, S, bytes). MLX never wraps the tables: a wrapped buffer counts as active memory.
 _HOST_ROWS: ContextVar = ContextVar("host_rows", default=None)
-# Set while Qwen4.deferring builds: forward calls take placeholder rows and append
-# their gather jobs here instead of waiting for their tokens.
+# Set while Qwen4.deferring builds: forward calls queue their gathers here.
 _DEFER: ContextVar = ContextVar("defer_host_gather", default=None)
 
 
 class NGramEmbedding(nn.Module):
-    """Hashed bigram and trigram tables: (ngram_size - 1) * heads_per_ngram tables.
-
-    For token t, the bigram is (t, t-1) and the trigram is (t, t-1, t-2). Earlier
-    tokens never cross an end-of-sequence token: a position before the last EOS
-    reads as EOS, and so does anything before the start of the text.
-    """
+    """Hashed bigram and trigram tables. Positions before the last EOS, or before the text, read as EOS."""
 
     def __init__(self, c: Qwen4Config, table_rows: list[int], ple_index: int):
         super().__init__()
         n_tables = (c.ngram_size - 1) * c.heads_per_ngram
         dims = c.ple_embed_dim // n_tables
         assert len(table_rows) == n_tables
-        # 11.5 GB over 16 tables, 16 rows read per token: host tables (breakaway.tables).
         self.ngram_embedding = [QEmbedding(rows, dims, c.group_size, c.bits, host=True) for rows in table_rows]
         self.n, self.heads, self.eos = c.ngram_size, c.heads_per_ngram, c.eos_token_id
         seed = ngram.layer_seed(c.ngram_seed, ple_index)
-        self._mults = mx.array(ngram.multipliers(c.vocab_size, c.ngram_size, seed), dtype=mx.int64)
+        mults = ngram.multipliers(c.vocab_size, c.ngram_size, seed)
+        self._mults = mx.array(mults, dtype=mx.int64)
         self._rows = mx.array(table_rows, dtype=mx.int64)
-        self._np_mults = np.array(ngram.multipliers(c.vocab_size, c.ngram_size, seed), dtype=np.int64)
+        self._np_mults = np.array(mults, dtype=np.int64)
         self._np_rows = np.array(table_rows, dtype=np.int64)
 
     def rows(self, ids: mx.array, st: PLEState) -> mx.array:
@@ -866,12 +751,7 @@ class NGramEmbedding(nn.Module):
 
 
 class PLE(nn.Module):
-    """Per-layer n-gram embedding, gated against the current hidden streams.
-
-    The n-gram embedding gives one value (added to every stream) and one key per
-    stream. Each stream's gate is how well its normalized activations match its
-    key. A dilated causal convolution then mixes in the last few positions.
-    """
+    """Per-layer n-gram embedding, gated per stream against the hidden streams."""
 
     def __init__(self, c: Qwen4Config, table_rows: list[int], ple_index: int):
         super().__init__()
@@ -896,7 +776,7 @@ class PLE(nn.Module):
         query = self.norm_query(h).reshape(*h.shape[:-1], self.hc, self.d)
 
         gate = (key * query).sum(axis=-1, keepdims=True) / math.sqrt(self.d)
-        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)  # signed square root
+        gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
         gated = (mx.sigmoid(gate) * value[..., None, :]).reshape(*h.shape)
 
         x = self.norm_conv(gated)
@@ -927,19 +807,13 @@ class GatedResidual(nn.Module):
         return self.read(h)[1:] if self.inject else self.read(h)[1]
 
     def read(self, h: mx.array, residual: tuple | None = None):
-        """As __call__, after first adding a pending block output to the streams
-        (residual: (x, inject), as _add_to_streams). Returns (h, mixed, inject),
-        h being the streams after the add; inject is None without `inject`. With
-        kernels the add and the norm are one fused pass, and so is the mix
-        (kernels.streams); both bit-identical to the separate ops."""
+        """As __call__, after adding a pending block output `residual` (x, inject) to the streams.
+        Returns (h, mixed, inject); inject is None without `inject`."""
         if self.use_kernels and (h.size == h.shape[-1] or one_row_at_a_time()):
             dn, up = self.input_mix_weight_down, self.input_mix_weight_up
             down = ((dn.weight, dn.scales, dn.biases), dn.group_size, dn.bits)
             upq = ((up.weight, up.scales, up.biases), up.group_size, up.bits)
             if hc_read.fits(h, self.d, down, upq, self.lowrank):
-                # Every product one row at a time (decode steps, checking calls built a
-                # row at a time): the whole read in two launches (kernels.hc_read), bit
-                # for bit the ops below.
                 h, _, mixed, inject = hc_read.read(h, self.hc_norm.weight, self.hc_norm.eps, self.d, down, upq,
                                                    self.lowrank, *(residual or ()))
                 return h, mixed, inject if self.inject else None
@@ -951,9 +825,6 @@ class GatedResidual(nn.Module):
                 h = _add_to_streams(h, *residual)
             normed = self.hc_norm(h)
         down = self.input_mix_weight_down(normed)
-        # Low-rank gate: one weight per stream per channel, in (0, 1). The last hc
-        # outputs of the down projection: how strongly each stream takes the
-        # result, in (0, 2).
         w = nn.silu(down[..., : self.lowrank] / self.hc)
         inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc) if self.inject else None
         gate = self.input_mix_weight_up(w)
@@ -985,10 +856,8 @@ class DecoderLayer(nn.Module):
         return _add_to_streams(h, *residual)
 
     def step(self, h: mx.array, residual, ids: mx.array, st: LayerState, pos, n_blocks: int = 0):
-        """The layer on streams h with the previous layer's last block output still
-        to add (residual: (x, inject), or None). Returns (h, residual): this layer's
-        last output is left for the next read to add, which fuses the add with
-        that read's norm."""
+        """The layer on streams h with the previous layer's output `residual` still to add.
+        Returns (h, residual): the next read adds it, fused with its norm."""
         if st.ple is not None:
             if residual is not None:
                 h, residual = _add_to_streams(h, *residual), None
@@ -1019,7 +888,7 @@ class Body(nn.Module):
 
     def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int = 0) -> mx.array:
         h = self.embed_tokens(ids)
-        h = mx.tile(h, (1, 1, self.hc))  # every stream starts as the token embedding
+        h = mx.tile(h, (1, 1, self.hc))
         residual = None
         for layer, st in zip(self.layers, cache, strict=True):
             h, residual = layer.step(h, residual, ids, st, pos, n_blocks)
@@ -1030,17 +899,14 @@ class Body(nn.Module):
 
 
 def _stack(groups) -> None:
-    """For each (module, attr, parts): the parts (QLinear / QExperts reading the same
-    input, same bits and group size) held in one buffer, module.attr, their
-    parameters made views of it (nn.stack_in_place)."""
+    """Hold each group's parts in one buffer at module.attr, their parameters made views of it."""
     for module, attr, parts in groups:
         if same_quantization(parts):
             object.__setattr__(module, attr, stack_in_place(parts))
 
 
 def _layer_stack_groups(layer) -> list:
-    """Every stack of a decoder layer, in one order: the MoE's, then the mixer's.
-    Qwen4.stack builds them and share_stacks shares them from this one list."""
+    """Every stack of a decoder layer, in the one order stack and share_stacks both use."""
     mixer = layer.linear_attn if layer.kind == "linear_attention" else layer.self_attn
     return layer.mlp.stack_groups() + mixer.stack_groups()
 
@@ -1054,25 +920,20 @@ class Qwen4(Runtime, nn.Module):
         self.lm_head = QLinear(c.hidden_size, c.vocab_size, c.group_size, c.bits)
 
     def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int | None = None, inputs=()) -> mx.array:
-        """ids: (B, S) new tokens at positions pos.. pos + S - 1. Returns next-token
-        scores (B, S, vocab). n_blocks: the compiled step's variant (decode_variant).
-        Callers outside this class use forward(), which owns the position.
-        inputs: host-gathered n-gram rows (detach_host_tables)."""
+        """ids: (B, S) new tokens at positions pos.. Returns scores (B, S, vocab). Callers outside
+        use forward(), which owns the position. inputs: host-gathered n-gram rows."""
         mark = _HOST_ROWS.set(tuple(inputs) if inputs else None)
         try:
             out = self.model(ids, cache, pos, n_blocks or 0)
         finally:
             _HOST_ROWS.reset(mark)
-        cut = (lambda x: x[:, -1:]) if last_logits_only() else (lambda x: x)  # Runtime.forward(last_logits=True)
+        cut = (lambda x: x[:, -1:]) if last_logits_only() else (lambda x: x)
         if returning_hidden():
             return self.lm_head(cut(out[0])), out[1]
         return self.lm_head(cut(out))
 
     def detach_host_tables(self, path) -> int:
-        """Hand the n-gram tables to numpy maps of the file at `path` and drop the MLX
-        arrays that wrapped them (load() does it with Qwen4Options.host_gather).
-        Every later call gathers its rows on the host (forward). Returns the bytes
-        MLX no longer holds."""
+        """Serve the n-gram tables from numpy maps of the file at `path`; returns the bytes MLX frees."""
         from breakaway.tables import mapped_shape, safetensors_index
         index = safetensors_index(path)
         freed = 0
@@ -1111,13 +972,12 @@ class Qwen4(Runtime, nn.Module):
                                last_logits=last_logits)
 
     def _host_inputs(self, tokens, cache):
-        """Waits for the tokens and the n-gram history (a host sync), then gathers."""
         (li,) = self._host_layers
         st = cache.states[li].ple
         ids = np.array(tokens.astype(mx.int32)).astype(np.int64)
         past = np.array(st.history).astype(np.int64)
         e = self.model.layers[li].ple.ple_embedding
-        rows = e.host_rows(ids, past)  # (B, S, n_tables)
+        rows = e.host_rows(ids, past)
         B, S, T = rows.shape
         out = []
         for f in ("weight", "scales", "biases"):
@@ -1126,15 +986,8 @@ class Qwen4(Runtime, nn.Module):
         return tuple(out)
 
     def deferring(self, build):
-        """build() with this model's host gathers deferred: each forward call it makes
-        takes placeholder rows (numpy buffers wrapped without a copy, mx.from_dlpack)
-        instead of waiting for its tokens. Returns (build's result, fill): fill() waits
-        for those tokens, gathers on the host and writes the rows into the placeholders.
-        It must run before anything that reads them is evaluated. A caller can then
-        build a call whose tokens are still being computed and pay for the wait and
-        the gather only if it dispatches the call (speculative._speculate: the round
-        after an accepted guess is built before the guess is judged). Without host
-        gather, fill does nothing."""
+        """build() with host gathers deferred to placeholder rows. Returns (result, fill); fill()
+        gathers and writes the rows, and must run before anything that reads them is evaluated."""
         if not getattr(self, "_host_layers", None):
             return build(), lambda: None
         jobs = []
@@ -1146,8 +999,6 @@ class Qwen4(Runtime, nn.Module):
         return out, partial(self._fill_host_inputs, jobs)
 
     def _placeholder_inputs(self, tokens, cache, jobs):
-        """Rows to be written by _fill_host_inputs: the tokens and the n-gram history
-        as they stand now (the history before this call advances it)."""
         (li,) = self._host_layers
         e = self.model.layers[li].ple.ple_embedding
         B, S = tokens.shape
@@ -1158,18 +1009,14 @@ class Qwen4(Runtime, nn.Module):
 
     @staticmethod
     def _fill_host_inputs(jobs):
-        """The deferred gathers: _host_inputs' rows, written in place. The jobs keep
-        their buffers referenced for as long as fill is (the round holding it)."""
+        """Write the deferred gathers in place; the jobs keep their buffers alive as long as fill is."""
         for tokens, history, e, bufs in jobs:
             ids = np.array(tokens.astype(mx.int32)).astype(np.int64)
             past = np.array(history).astype(np.int64)
-            rows = e.host_rows(ids, past)  # (B, S, n_tables)
+            rows = e.host_rows(ids, past)
             for f, buf in zip(("weight", "scales", "biases"), bufs):
                 for i in range(rows.shape[-1]):
                     buf[i] = e._maps[f][i][rows[..., i]]
-
-    # Engine machinery (forward, compiled one-token step, snapshots) is shared:
-    # breakaway.runtime.Runtime. Qwen4 provides its states and its decode variants.
 
     @property
     def vocab_size(self) -> int:
@@ -1179,27 +1026,20 @@ class Qwen4(Runtime, nn.Module):
     def max_context(self) -> int:
         return self.config.max_position_embeddings
 
-    # make_cache's cap when none is given: the longest length the quality bar checks
-    # (tests/test_quality.py::test_long_context_within_noise_floor, windows to 64K).
+    # make_cache's cap when none is given: the longest context the quality tests cover.
     default_context = 65_536
 
     def stack(self) -> None:
-        """After the weights are read in: stack same-input projections (MoE.stack),
-        if the options ask for it. Their parameters become views of the stacked
-        buffers: names, shapes and values unchanged."""
+        """Stack same-input projections after loading. Parameters become views of the stacked buffers."""
         if self.options.use_kernels and self.options.stack_projections:
             for layer in self.model.layers:
                 _stack(_layer_stack_groups(layer))
-                # The originals are free now; MLX would keep them in its buffer
-                # cache (measured: 6.8 GB held after loading).
+                # MLX would otherwise keep the replaced buffers in its cache.
                 mx.clear_cache()
 
     def share_stacks(self, other: "Qwen4") -> None:
-        """Run stacked on another instance's stacked buffers (Qwen4.stack), when this
-        one was loaded on that one's parameters (load(..., weights=...) does not
-        stack shared weights; stacking them would copy them a second time). Takes
-        every stack the other has, from the same list stack() builds
-        (_layer_stack_groups), and checks each part it reads stacked is a view of them."""
+        """Use another instance's stacked buffers when this one was loaded on its parameters
+        (stacking shared weights would copy them)."""
         if not (self.options.use_kernels and self.options.stack_projections):
             return
         for mine, theirs in zip(self.model.layers, other.model.layers, strict=True):
@@ -1207,7 +1047,7 @@ class Qwen4(Runtime, nn.Module):
                                                                  strict=True):
                 stacked = src.__dict__.get(attr)
                 if stacked is None and not same_quantization(their_parts):
-                    continue  # never stacked: the parts differ in bits (_stack)
+                    continue
                 if stacked is None:
                     raise ValueError(f"the other instance is not stacked ({type(src).__name__}.{attr})")
                 for m, o in zip(parts, their_parts, strict=True):
@@ -1238,15 +1078,11 @@ class Qwen4(Runtime, nn.Module):
         return layers
 
     def compiles(self, position: int, S: int, capacity: int) -> bool:
-        """Several tokens within the indexer budget stay on the prompt path: the
-        compiled form attends over a fixed, masked row count, and with 8 tokens its
-        rounding measured 1.32x the prompt path's against float32 (bar 1.25x)."""
+        """Several tokens within the indexer budget stay on the prompt path, closer to float32."""
         return S == 1 or position + S > self.config.indexer_budget or self.options.exact_short_calls
 
     def decode_variant(self, position: int, capacity: int) -> int:
-        """How many key blocks the indexer scores in the one-token step at `position`.
-        Within the budget, none (plain attention). Above it, the blocks up to the end
-        of the options.decode_band-sized band holding the position."""
+        """Key blocks the indexer scores in the one-token step at `position`: none within the budget."""
         if position + 1 <= self.config.indexer_budget:
             return 0
         size = self.options.decode_band

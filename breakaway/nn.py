@@ -1,12 +1,4 @@
-"""Small building blocks shared by models: quantized linear layers, expert stacks, embeddings.
-
-Weights stay in the checkpoint's packed form (affine quantization): `weight` holds
-`bits`-bit integers packed into uint32, and each group of `group_size` inputs has
-one `scale` and one `bias` (bf16), so value = q * scale + bias.
-
-Parameters are created as lazy zeros of the right shape and replaced by the
-checkpoint on load; they are never materialized.
-"""
+"""Quantized layers shared by models; weights stay in the checkpoint's packed affine form."""
 
 import functools
 import math
@@ -29,12 +21,7 @@ def _packed(rows_shape: tuple, in_dims: int, group_size: int, bits: int) -> dict
 
 
 def set_quantization(model: nn.Module, overrides: dict, prefix: str = "") -> int:
-    """Give the quantized layers named in `overrides` ({module path: (group_size,
-    bits)}, the checkpoint's per-tensor quantization) their own group size and bits:
-    their packed placeholders are made again in that shape (the weights load after).
-    prefix: the model's path in the checkpoint's names. Returns how many changed.
-    A path naming no quantized layer is an error, as is a quantized layer the file
-    stores unquantized (False): both mean the model and the file disagree."""
+    """Remake the placeholders of layers in `overrides` ({path: (group_size, bits)}); return how many changed."""
     layers = {name: m for name, m in model.named_modules() if isinstance(m, (QLinear, QExperts, QEmbedding))}
     changed = 0
     for path, q in overrides.items():
@@ -59,8 +46,7 @@ def set_quantization(model: nn.Module, overrides: dict, prefix: str = "") -> int
 
 
 def same_quantization(modules) -> bool:
-    """True when the layers share group size and bits: only then can one product
-    read them stacked (stack_in_place)."""
+    """True when the layers share group size and bits, so one product can read them stacked."""
     return len({(m.group_size, m.bits) for m in modules}) == 1
 
 
@@ -84,18 +70,13 @@ class QLinear(nn.Module):
 
 @functools.lru_cache(maxsize=64)
 def _row_ids(shape: tuple) -> mx.array:
-    """0, 1, ... over `shape`, uint32, evaluated once: gather_qmm's default lhs_indices."""
     out = mx.arange(math.prod(shape), dtype=mx.uint32).reshape(shape)
     mx.eval(out)
     return out
 
 
 def stack_in_place(modules: list, names=("weight", "scales", "biases")) -> tuple[mx.array, ...]:
-    """For each of `names`: one buffer holding the modules' arrays end to end along
-    axis 0, the modules' own arrays replaced by contiguous views of it (same names,
-    shapes and values; nothing copied twice). Returns the buffers. Lets one launch
-    read several same-input projections (stacked outputs) while every parameter
-    keeps its checkpoint name."""
+    """Concatenate each of `names` across modules into one buffer and make the modules' arrays views of it."""
     if not same_quantization(modules):
         raise ValueError("stack_in_place: the layers differ in group size or bits")
     out = []
@@ -122,14 +103,10 @@ class QExperts(nn.Module):
             setattr(self, name, value)
 
     def __call__(self, x: mx.array, indices: mx.array, sorted_indices: bool = False) -> mx.array:
-        """x: (..., 1, in_dims) per selected expert slot; indices: (..., k) expert ids.
+        """x: (..., 1, in_dims) per selected slot; indices: (..., k) expert ids; sorted_indices: x grouped by id.
 
-        sorted_indices: rows of x are grouped by expert id, which lets MLX use its
-        matrix-matrix kernel (used for prompts) instead of one product per row.
-        Unsorted (decode), lhs_indices are passed: what MLX makes when none are
-        given (each row of x is its own input), built once per shape instead of an
-        Arange in every call. Sorted, they are left out: MLX then takes another
-        kernel path (measured: different results with them given).
+        Unsorted, lhs_indices are MLX's default, built once per shape. Sorted, they are left out:
+        given, MLX takes another kernel path and the results differ.
         """
         return mx.gather_qmm(
             x, self.weight, self.scales, self.biases,
@@ -141,12 +118,7 @@ class QExperts(nn.Module):
 
 
 class QEmbedding(nn.Module):
-    """Row lookup in a quantized (num_rows, dims) table.
-
-    host: the table is a big, rarely-read host table (breakaway.tables): rows are
-    gathered on the CPU stream, so the table can stay a memory map of the file
-    (held as raw bytes; the gathered rows are viewed back as their dtype).
-    """
+    """Row lookup in a quantized (num_rows, dims) table; host=True reads a mapped host table on the CPU."""
 
     def __init__(self, num_rows: int, dims: int, group_size: int, bits: int, host: bool = False):
         super().__init__()
@@ -163,11 +135,7 @@ class QEmbedding(nn.Module):
 
 
 class Norm(nn.Module):
-    """RMS norm with a learned scale (the checkpoint stores the scale itself).
-
-    With `group_size`, each consecutive slice of that size is normalized on its
-    own (used on the 4 concatenated hyper-connection streams), then scaled.
-    """
+    """RMS norm with a learned scale; with group_size, each slice of that size is normalized on its own."""
 
     def __init__(self, dims: int, eps: float, group_size: int | None = None):
         super().__init__()

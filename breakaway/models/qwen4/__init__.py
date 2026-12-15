@@ -1,10 +1,4 @@
-"""Qwen4 MoE (model_type "qwen4_moe"): hybrid Gated DeltaNet / sparse attention, MoE,
-hyper-connections and per-layer n-gram embeddings.
-
-What a model package provides to the loader (breakaway.load): Config (with
-from_file), build(config, options), check_layout(tensor names) and
-is_host_tensor(name).
-"""
+"""Qwen4 MoE (qwen4_moe): Gated DeltaNet and sparse attention, MoE, hyper-connections, n-gram embeddings."""
 
 from breakaway.nn import set_quantization
 
@@ -12,13 +6,11 @@ from . import ngram
 from .config import Qwen4Config as Config
 from .model import Qwen4, Qwen4Options as Options
 
-# Layouts whose norm weights hold w for a (1 + w) scale. This package expects the
-# scale itself (as in MLX conversions), so these are refused, not silently misread.
+# These layouts store norm weights as w for a (1 + w) scale; refused rather than misread.
 _UNSUPPORTED_PREFIXES = ("model.language_model.", "language_model.")
 
 
-# Files a checkpoint may ship beside the model: the MTP draft head (load_mtp reads it)
-# and a vision tower this text-only package does not run.
+# Shipped beside the model: the MTP draft head (load_mtp) and an unused vision tower.
 SIDE_FILES = ("model-mtp.safetensors", "model-vision.safetensors")
 
 
@@ -33,8 +25,7 @@ def check_layout(names) -> None:
 
 
 def is_host_tensor(name: str) -> bool:
-    """The n-gram embedding tables (weight, scales, biases): mapped from the file and
-    read on the CPU (breakaway.tables)."""
+    """The n-gram embedding tables, mapped from the file and read on the CPU (breakaway.tables)."""
     return ".ple.ple_embedding.ngram_embedding." in name
 
 
@@ -45,6 +36,6 @@ def build(config: Config, options: Options | None = None) -> Qwen4:
         for i, layer_id in enumerate(config.ple_layer_ids)
     }
     model = Qwen4(config, ple_rows, options)
-    # Per-layer bits from the file (the draft head's "mtp." layers are its own: mtp.py)
+    # The draft head quantizes its own "mtp." layers (mtp.py).
     set_quantization(model, {p: q for p, q in config.quantization if not p.startswith("mtp.")})
     return model
