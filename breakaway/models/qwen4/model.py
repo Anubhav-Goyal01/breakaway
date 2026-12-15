@@ -82,6 +82,9 @@ class Qwen4Options:
 # the uniform 4-bit file and 1 to 5 on the unsloth file (8-bit); past that MLX picks another
 # kernel for the wider product and the last bits move.
 _DN_STACKED_ROWS = 3
+# The same for attention's q, k, v and indexer projections (Attention.stack): up to this
+# many rows the stacked product equals the four (test_attention_stack_is_the_four_products).
+_ATT_STACKED_ROWS = 3
 
 
 class GatedDeltaNet(nn.Module):
@@ -288,13 +291,13 @@ class Indexer(nn.Module):
         st.block_keys = _write(st.block_keys, new_blocks, L, axis=1)
         return keys
 
-    def __call__(self, x: mx.array, st: AttentionState, offset: int):
+    def __call__(self, x: mx.array, st: AttentionState, offset: int, qk: mx.array | None = None):
         """New tokens at positions offset.. . Returns (positions, valid) of shape
         (B, S, (k + 1) * r), or None when every past token fits in the budget (plain
         causal attention)."""
         B, S, _ = x.shape
         r = self.r
-        qk = self.index_qk_proj(x)
+        qk = self.index_qk_proj(x) if qk is None else qk  # qk: from Attention's stacked product
         split = self.n_heads * self.dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
         keys = self._add_keys(qk[..., split:].reshape(B, S, self.dim), st, offset)
@@ -343,13 +346,13 @@ class Indexer(nn.Module):
         # another matmul path, rounded differently (measured).
         return mx.concatenate([score(mx.contiguous(q[:, :, i : i + 1])) for i in range(S)], axis=1)
 
-    def decode(self, x: mx.array, st: AttentionState, pos: mx.array, nb: int):
+    def decode(self, x: mx.array, st: AttentionState, pos: mx.array, nb: int, qk: mx.array | None = None):
         """S new tokens at positions pos.. (pos an array), fixed shapes for the compiled
         step. Scores the first nb key blocks. Returns the selection, or None when
         nb == 0 (the step covers only positions within the budget: plain attention)."""
         B, S, _ = x.shape
         r = self.r
-        qk = self.index_qk_proj(x)
+        qk = self.index_qk_proj(x) if qk is None else qk  # qk: from Attention's stacked product
         split = self.n_heads * self.dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
         raw_k = qk[..., split:].reshape(B, S, self.dim)
@@ -429,14 +432,33 @@ class Attention(nn.Module):
         st.index_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
         st.block_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
 
-    def _qkv(self, x, offset):
+    def stack(self) -> None:
+        """q, k, v and the indexer's projection read the same input: one buffer, one
+        product for short calls (_ATT_STACKED_ROWS), same bits. Parameters become views of it."""
+        parts = [self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj]
+        if same_quantization(parts):
+            object.__setattr__(self, "_in", stack_in_place(parts))
+
+    def _projections(self, x):
+        """(q with its gate, k, v, the indexer's qk or None): one stacked product where
+        it is bit for bit the four (stack), else three (the indexer makes its own)."""
+        stacked = self.__dict__.get("_in")
+        if stacked is not None and x.size // x.shape[-1] <= _ATT_STACKED_ROWS and not one_row_at_a_time():
+            p = self.q_proj
+            out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=p.group_size, bits=p.bits)
+            nq, nk = self.q_proj.weight.shape[0], self.k_proj.weight.shape[0]
+            return mx.split(out, [nq, nq + nk, nq + 2 * nk], axis=-1)
+        return self.q_proj(x), self.k_proj(x), self.v_proj(x), None
+
+    def _qkv(self, x, offset, proj=None):
         B, S, _ = x.shape
+        qf, kf, vf, _ = proj if proj is not None else self._projections(x)
         # Each head's q_proj output is [query (head_dim), output gate (head_dim)].
-        q, gate = mx.split(self.q_proj(x).reshape(B, S, self.n_heads, -1), 2, axis=-1)
+        q, gate = mx.split(qf.reshape(B, S, self.n_heads, -1), 2, axis=-1)
         gate = gate.reshape(B, S, -1)
         q = self.q_norm(q).transpose(0, 2, 1, 3)
-        k = self.k_norm(self.k_proj(x).reshape(B, S, self.n_kv, -1)).transpose(0, 2, 1, 3)
-        v = self.v_proj(x).reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
+        k = self.k_norm(kf.reshape(B, S, self.n_kv, -1)).transpose(0, 2, 1, 3)
+        v = vf.reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
         return self.rope(q, offset), self.rope(k, offset), v, gate
 
     def __call__(self, x: mx.array, st: AttentionState, pos, n_blocks: int = 0) -> mx.array:
@@ -450,12 +472,13 @@ class Attention(nn.Module):
             self.allocate(st, max(DEFAULT_PART_MAX_LEN, L + S), B, x.dtype)
         if L + S > st.max_len:
             raise ValueError(f"cache full: {L} + {S} tokens > max_len {st.max_len}")
-        q, k, v, gate = self._qkv(x, L)
+        proj = self._projections(x)
+        q, k, v, gate = self._qkv(x, L, proj)
         st.keys = _write(st.keys, k, L, axis=2)
         st.values = _write(st.values, v, L, axis=2)
         k, v = st.keys[:, :, : L + S], st.values[:, :, : L + S]
 
-        selection = self.indexer(x, st, L)
+        selection = self.indexer(x, st, L, proj[3])
         if selection is None:
             out = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.scale, mask="causal" if S > 1 else None
@@ -485,7 +508,8 @@ class Attention(nn.Module):
         """S tokens at positions pos.. (pos an array; S is small: one token, or a few
         guesses to check): write k, v in place, attend to the indexer's selection."""
         B, S, _ = x.shape
-        q, k, v, gate = self._qkv(x, pos)
+        proj = self._projections(x)
+        q, k, v, gate = self._qkv(x, pos, proj)
         st.keys = mx.slice_update(st.keys, k, pos, axes=(2,))
         st.values = mx.slice_update(st.values, v, pos, axes=(2,))
         # Checking guesses (keeping steps), the indexer scores and picks per row, as
@@ -493,7 +517,7 @@ class Attention(nn.Module):
         # block scores rounded for a two-row call can pick other blocks (measured:
         # the largest flipped margin in checking calls, 1.625 at 33,448).
         with rows_apart(keeping_steps() and S > 1):
-            selection = self.indexer.decode(x, st, pos, n_blocks)
+            selection = self.indexer.decode(x, st, pos, n_blocks, proj[3])
         if selection is None:
             # Within the budget: every past token, as plain attention over the first
             # `budget` rows with the rest masked (causally for several tokens).
@@ -1116,6 +1140,8 @@ class Qwen4(Runtime, nn.Module):
                 layer.mlp.stack()
                 if layer.kind == "linear_attention":
                     layer.linear_attn.stack()
+                else:
+                    layer.self_attn.stack()
                 # The originals are free now; MLX would keep them in its buffer
                 # cache (measured: 6.8 GB held after loading).
                 mx.clear_cache()

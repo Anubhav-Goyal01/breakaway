@@ -770,3 +770,28 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
         for a, b in zip(one, sep):
             assert a.dtype == b.dtype and a.shape == b.shape
             assert mx.array_equal(a, b).item(), (a != b).sum()
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("rows", [1, 2, 3])
+def test_attention_stack_is_the_four_products(bits, rows):
+    """Attention's q, k, v and indexer projections as one stacked product (Attention.stack)
+    equal the four products bit for bit up to _ATT_STACKED_ROWS rows, at Qwen4's shapes."""
+    from breakaway.models.qwen4.model import _ATT_STACKED_ROWS
+    from breakaway.nn import QLinear, stack_in_place
+
+    assert rows <= _ATT_STACKED_ROWS
+    mx.random.seed(130 + bits + rows)
+    parts = []
+    for out in (8192, 512, 512, 640):
+        p = QLinear(2048, out, 64, bits)
+        p.weight, p.scales, p.biases = mx.quantize((mx.random.normal((out, 2048)) * 0.02).astype(mx.bfloat16), 64, bits)
+        parts.append(p)
+    x = mx.random.normal((1, rows, 2048)).astype(mx.bfloat16)
+    separate = [p(x) for p in parts]
+    mx.eval(separate)
+    stacked = stack_in_place(parts)
+    out = mx.quantized_matmul(x, *stacked, transpose=True, group_size=64, bits=bits)
+    split = mx.split(out, [8192, 8704, 9216], axis=-1)
+    for a, b in zip(split, separate):
+        assert mx.array_equal(a, b).item()
