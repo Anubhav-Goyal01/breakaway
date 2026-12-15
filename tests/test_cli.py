@@ -30,27 +30,25 @@ def test_only_serve_and_claude_pass_options_on():
     assert e.value.code == 2
 
 
-def _http_server(handler):
+def _running(srv):
     import threading
-    from http.server import ThreadingHTTPServer
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    srv.daemon_threads, srv.verbose, srv.log = True, False, None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
 
 def test_another_program_on_the_port_is_not_taken_for_breakaway(monkeypatch, tmp_path):
-    from http.server import BaseHTTPRequestHandler
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    from breakaway.server import Handler
+    from breakaway.server import Server, ServerConfig
 
     class Other(BaseHTTPRequestHandler):
         def do_HEAD(self):
             self.send_response(200)
             self.end_headers()
 
-    other, ours = _http_server(Other), _http_server(Handler)
+    other = _running(ThreadingHTTPServer(("127.0.0.1", 0), Other))
+    ours = _running(Server(("127.0.0.1", 0), ServerConfig()))
     try:
         assert cli.probe(other.server_address[1]) == "other"
         assert cli.probe(ours.server_address[1]) == "breakaway"

@@ -181,7 +181,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.server_version
 
     def log_message(self, fmt, *args):
-        if self.server.verbose:
+        if self.server.config.verbose:
             super().log_message(fmt, *args)
 
     def _json(self, status: int, obj: dict) -> None:
@@ -214,7 +214,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _refusal(self) -> RequestError | None:
         """Why this client may not use the server, or None."""
-        key = self.server.api_key
+        key = self.server.config.api_key
         if key:
             given = self.headers.get("x-api-key") or self.headers.get("authorization", "").removeprefix("Bearer ")
             if not secrets.compare_digest(given.strip().encode(), key.encode()):
@@ -260,7 +260,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise RequestError("expected a JSON object")
             if path == "/v1/messages/count_tokens":
-                chat, options = to_chat(body, getattr(self.server, "default_effort", None))
+                chat, options = to_chat(body, self.server.config.default_effort)
                 self._json(200, {"input_tokens": len(self._encode(chat, options))})
             elif path == "/v1/messages":
                 self._messages(body)
@@ -297,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _think_budget(self, requested):
         """Thinking tokens before the server closes the thinking: the request's budget or --think-budget."""
-        cap = getattr(self.server, "think_budget", 0) or None
+        cap = self.server.config.think_budget or None
         given = [b for b in (requested, cap) if b]
         return min(given) if given else None
 
@@ -305,7 +305,7 @@ class Handler(BaseHTTPRequestHandler):
         from breakaway.speculative import Sampling
 
         chat_format = self.server.chat
-        chat, options = to_chat(body, getattr(self.server, "default_effort", None))
+        chat, options = to_chat(body, self.server.config.default_effort)
         max_tokens = body.get("max_tokens")
         if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
             raise RequestError("max_tokens: expected a positive integer")
@@ -325,10 +325,10 @@ class Handler(BaseHTTPRequestHandler):
         ids = self._encode(chat, options)
         self.stats.update(model=body.get("model"), prompt=len(ids), max_tokens=max_tokens, stream=bool(body.get("stream")),
                           tools=len(options.get("tools") or []), thinking=options.get("enable_thinking"))
-        room = self.server.max_len - len(ids) - 2  # a speculative round may feed two tokens past the last
+        room = self.server.config.max_len - len(ids) - 2  # a speculative round may feed two tokens past the last
         if room < 1:
             # The Anthropic API's wording: Claude Code recognizes it and compacts.
-            raise RequestError(f"prompt is too long: {len(ids) + 2} tokens > {self.server.max_len} maximum")
+            raise RequestError(f"prompt is too long: {len(ids) + 2} tokens > {self.server.config.max_len} maximum")
         n = min(max_tokens, room)
         thinking = ids[-1] == chat_format.special.get("<think>")
         budget = self._think_budget(budget)
@@ -344,7 +344,7 @@ class Handler(BaseHTTPRequestHandler):
         asm = Assembler(chat_format, thinking, stops, options.get("tools"))
         message = {
             "id": "msg_" + secrets.token_hex(12), "type": "message", "role": "assistant", "content": [],
-            "model": body.get("model", self.server.model_name), "stop_reason": None, "stop_sequence": None,
+            "model": body.get("model", self.server.config.model_name), "stop_reason": None, "stop_sequence": None,
             "usage": {"input_tokens": len(ids), "cache_read_input_tokens": 0, "output_tokens": 0},
         }
         stream = bool(body.get("stream"))
@@ -417,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
                 except queue.Empty:
                     pass
             self._checked = time.perf_counter()
-            worker = getattr(self.server, "worker", None)
+            worker = self.server.worker
             if worker is not None and not worker.is_alive():
                 return ("error", RuntimeError("the model worker stopped; restart the server"))
             if self._client_gone():
@@ -454,7 +454,26 @@ class Handler(BaseHTTPRequestHandler):
         return send
 
 
-def serve(args, make_engine=None) -> ThreadingHTTPServer:
+@dataclass(frozen=True)
+class ServerConfig:
+    model_name: str = "breakaway"
+    max_len: int = 65536
+    verbose: bool = False
+    think_budget: int = 0  # 0: no budget
+    default_effort: str | None = None
+    api_key: str | None = None
+
+
+class Server(ThreadingHTTPServer):
+    """The HTTP server and what its handlers share: the settings, the chat format, the job queue and the worker."""
+
+    def __init__(self, address, config: ServerConfig, chat=None, jobs=None, worker=None, log=None):
+        super().__init__(address, Handler)
+        self.config, self.chat, self.jobs, self.worker = config, chat, jobs, worker
+        self.log, self.log_lock = log, threading.Lock()
+
+
+def serve(args, make_engine=None) -> Server:
     """The server with its worker started; call serve_forever() on it."""
     chat = ChatFormat(Path(args.model_dir))
     jobs: queue.Queue = queue.Queue()
@@ -465,16 +484,9 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
     ready["event"].wait()
     if "error" in ready:
         raise ready["error"]
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.daemon_threads = True
-    server.chat, server.jobs, server.max_len, server.worker = chat, jobs, args.max_len, thread
-    server.model_name, server.verbose = Path(args.model_dir).name, args.verbose
-    server.think_budget = getattr(args, "think_budget", 0)
-    server.default_effort = getattr(args, "default_effort", None)
-    server.api_key = getattr(args, "api_key", None)
-    log = getattr(args, "log", None)
-    server.log, server.log_lock = (open(log, "a") if log else None), threading.Lock()
-    return server
+    config = ServerConfig(Path(args.model_dir).name, args.max_len, args.verbose, args.think_budget,
+                          args.default_effort, args.api_key)
+    return Server((args.host, args.port), config, chat, jobs, thread, open(args.log, "a") if args.log else None)
 
 
 def stop(server, timeout: float = 60.0) -> None:

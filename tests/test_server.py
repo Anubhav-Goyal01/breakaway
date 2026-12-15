@@ -282,7 +282,8 @@ def server(qwen4, head, qwen4_path):
     from breakaway.prefix_cache import PrefixCache
     from breakaway.server import serve, stop
 
-    args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8, verbose=False)
+    args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8,
+                              verbose=False, think_budget=0, default_effort=None, api_key=None, log=None)
     srv = serve(args, make_engine=lambda: PrefixCache(qwen4, head, 8192))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
@@ -771,16 +772,13 @@ def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with, mtp_path):
 def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatch):
     """--think-budget bounds a request's own thinking.budget_tokens: a client
     sending 31,999 does not lift the cap."""
-    import breakaway.server as srv
+    from types import SimpleNamespace
 
-
-    class FakeServer:
-        think_budget = 6144
+    from breakaway.server import Handler, ServerConfig
 
     def budget(req, cap):
-        h = srv.Handler.__new__(srv.Handler)
-        h.server = FakeServer()
-        FakeServer.think_budget = cap
+        h = Handler.__new__(Handler)
+        h.server = SimpleNamespace(config=ServerConfig(think_budget=cap))
         return h._think_budget(req)
 
     assert budget(31999, 6144) == 6144
@@ -971,7 +969,8 @@ class _FakeEngine:
 def _fake_server(qwen4_path, engine):
     from breakaway.server import serve
 
-    args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8, verbose=False)
+    args = argparse.Namespace(model_dir=str(qwen4_path), mtp=None, host="127.0.0.1", port=0, max_len=8192, snapshots=8,
+                              verbose=False, think_budget=0, default_effort=None, api_key=None, log=None)
     srv = serve(args, make_engine=lambda: engine)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
@@ -979,12 +978,9 @@ def _fake_server(qwen4_path, engine):
 
 def _bare_server(api_key=None):
     """The HTTP layer alone, without a model: refused requests never get past it."""
-    from http.server import ThreadingHTTPServer
+    from breakaway.server import Server, ServerConfig
 
-    from breakaway.server import Handler
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    srv.daemon_threads, srv.verbose, srv.log, srv.api_key = True, False, None, api_key
+    srv = Server(("127.0.0.1", 0), ServerConfig(api_key=api_key))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 
