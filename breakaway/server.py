@@ -597,8 +597,8 @@ def main(argv=None):
     p.add_argument(
         "--depth",
         choices=["1", "2"],
-        default="1",
-        help="guesses the head chains a round: 2 is faster on short contexts",
+        default=None,
+        help="guesses the head chains a round (default: 2 for prompts up to 8,192 tokens, else 1)",
     )
     p.add_argument(
         "--log-divergence",

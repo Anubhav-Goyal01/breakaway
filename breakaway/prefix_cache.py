@@ -27,6 +27,15 @@ class _Slot:
     max_len: int = 0  # positions its cache holds
 
 
+# Above this prompt length, depth 2 can be slower than depth 1 when sampling.
+DEPTH_2_UP_TO = 8192
+
+
+def draft_depth(position: int, depth: int | None) -> int:
+    """Guesses the head chains a round: depth if given, else 2 up to DEPTH_2_UP_TO tokens, else 1."""
+    return depth or (2 if position <= DEPTH_2_UP_TO else 1)
+
+
 class PrefixCache:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
@@ -41,7 +50,7 @@ class PrefixCache:
         route_after=8192,
         slot_lens=None,
         held_cap=None,
-        depth=1,
+        depth=None,
     ):
         import mlx.core as mx
 
@@ -50,9 +59,8 @@ class PrefixCache:
         self.mx, self.model, self.head = mx, model, head
         self.max_len, self.keep, self.chunk = max_len, snapshots, chunk or PREFILL_CHUNK
         self.route_after = route_after
-        # Guesses the head chains a round, 1 or 2.
-        if depth not in (1, 2):
-            raise ValueError(f"depth: 1 or 2, not {depth!r}")
+        if depth not in (None, 1, 2):
+            raise ValueError(f"depth: 1, 2 or None, not {depth!r}")
         self.depth = depth
         self.keep_windows = False  # _divergence: keep the tokens around the split (--log-divergence)
         # slot_lens: slots of different sizes (a long one for the conversation, a short one for
@@ -302,6 +310,7 @@ class PrefixCache:
                 return sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n)
             return sp.greedy_stream(self.model, last, self.cache, n=n)
         self.stats = stats = sp.Stats(round_log=[])
+        depth = draft_depth(self.cache.position, self.depth)
         if sampling:
             return sp.speculative_sample_stream(
                 self.model,
@@ -314,7 +323,7 @@ class PrefixCache:
                 stats=stats,
                 n=n,
                 pending=pending,
-                depth=self.depth,
+                depth=depth,
             )
         return sp.speculative_greedy_stream(
             self.model,
@@ -325,7 +334,7 @@ class PrefixCache:
             stats=stats,
             n=n,
             pending=pending,
-            depth=self.depth,
+            depth=depth,
         )
 
 
@@ -348,7 +357,7 @@ def load_engine(args) -> PrefixCache:
         args.max_len,
         args.snapshots,
         slots=args.slots,
-        depth=int(getattr(args, "depth", "1")),
+        depth=int(args.depth) if getattr(args, "depth", None) else None,
         route_after=args.route_after,
         slot_lens=args.slot_lens,
         held_cap=args.held_cap or None,

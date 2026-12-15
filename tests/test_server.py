@@ -1444,3 +1444,13 @@ def test_the_logged_peak_starts_after_loading():
     threading.Thread(target=worker, args=(load, queue.Queue(), ready, set()), daemon=True).start()
     assert ready["event"].wait(30) and "error" not in ready
     assert mx.get_peak_memory() < mx.get_active_memory() + 200e6
+
+
+def test_draft_depth_is_two_up_to_the_band_edge_unless_set():
+    """Without --depth, prompts up to DEPTH_2_UP_TO tokens chain two guesses a round, longer ones one."""
+    from breakaway.prefix_cache import DEPTH_2_UP_TO, draft_depth
+
+    assert draft_depth(DEPTH_2_UP_TO, None) == 2
+    assert draft_depth(DEPTH_2_UP_TO + 1, None) == 1
+    assert draft_depth(0, 1) == 1
+    assert draft_depth(DEPTH_2_UP_TO + 1, 2) == 2
