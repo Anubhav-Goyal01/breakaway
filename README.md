@@ -57,10 +57,11 @@ In Claude Code sessions (prompts of 20K to 90K tokens, sampled), decode ran at a
 - At 32K tokens of context, speculative greedy output can differ from plain greedy output
   after some tokens (each step is checked against the model, so this is a numerics question, not
   lost quality); under investigation.
-- Three of the quality tests in `tests/test_quality.py` fail on this release, by small margins:
-  a long text read in 512-token pieces, a short text, and checking drafted tokens at 8K tokens of
-  context. In all three, agreement with mlx-lm on the chosen tokens is within the limit. Only
-  perplexity is over it. The cause is being tracked down.
+- Three of the quality tests in `tests/test_quality.py` fail on this release: a long text read in
+  512-token pieces, a short text, and checking drafted tokens at 8K tokens of context. In all
+  three, agreement with mlx-lm on the chosen tokens is within the limit. Only the perplexity
+  difference is over it: about 3 times the limit, just over it, and about 13 times it. The cause
+  is being tracked down.
 - `--fallback` is experimental.
 - Memory: the model, its draft head, the n-gram tables (memory-mapped) and two 64K cache slots fit in
   48 GB. Smaller machines are untested.
