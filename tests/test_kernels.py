@@ -821,3 +821,73 @@ def test_sparse_attend_is_gather_then_attention(n, dtype):
     got = sparse_attend.attend(q, keys, values, tok, valid, 256**-0.5)
     assert got.shape == want.shape
     assert mx.array_equal(got, want).item()
+
+
+def _select_reference(scores, n_complete, last_visible, last_row, r, k):
+    """Indexer._select with MLX ops (argpartition), cols = 0..n-1."""
+    B, S, n = scores.shape
+    cols = mx.arange(n)
+    top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
+    best = mx.take_along_axis(scores, top, axis=-1)
+    ids = mx.take_along_axis(mx.broadcast_to(cols, scores.shape), top, axis=-1)
+    ids = mx.concatenate([ids, n_complete[..., None]], axis=-1)
+    tok = (ids[..., None] * r + mx.arange(r)).reshape(B, S, -1)
+    picked = mx.concatenate([best > -mx.inf, mx.ones((B, S, 1), mx.bool_)], axis=-1)
+    valid = mx.repeat(picked, r, axis=-1) & (tok <= last_visible)
+    return mx.minimum(tok, last_row), valid
+
+
+@pytest.mark.parametrize("n,k,S", [(8192, 512, 1), (8192, 512, 3), (600, 512, 1), (512, 512, 2), (20000, 512, 1), (3000, 100, 2)])
+@pytest.mark.parametrize("ties", [False, True])
+def test_block_select_is_argpartition_selection(n, k, S, ties):
+    """kernels.block_select: the indexer's selection, bit for bit the argpartition one, order
+    included (MLX's sort is stable: equal scores keep index order), with masked (-inf) blocks,
+    NaN, signed zeros and, with ties, many equal scores around the k-th."""
+    from breakaway.kernels import block_select
+
+    mx.random.seed(n + k + S)
+    r = 4
+    scores = mx.random.normal((1, S, n))
+    if ties:
+        scores = mx.round(scores * 3) / 3  # few distinct values
+        scores = mx.where(mx.arange(n) % 97 == 5, mx.array(0.0), scores)
+        scores = mx.where(mx.arange(n) % 89 == 7, mx.array(-0.0), scores)
+        scores = mx.where(mx.arange(n) == 11, mx.array(float("nan")), scores)
+    at = n * r - 5 + mx.arange(S)
+    n_complete = mx.broadcast_to(((at + 1) // r)[None], (1, S))
+    cut = n - 40  # the last blocks not complete yet: masked
+    scores = mx.where(mx.arange(n) < cut, scores, -mx.inf)
+    last_visible = at[:, None]
+    want = _select_reference(scores, n_complete, last_visible, n * r + 7, r, k)
+    got = block_select.select(scores, n_complete, last_visible, n * r + 7, r, k)
+    for g, w in zip(got, want):
+        assert g.shape == w.shape and g.dtype == w.dtype
+        assert mx.array_equal(g, w).item()
+
+
+@pytest.mark.parametrize("S", [2, 3, 4])
+def test_sparse_attend_rows_is_gather_then_attention(S):
+    """kernels.sparse_attend.attend_rows: S queries of one cache, each over its own selection,
+    bit for bit Attention._attend_selected_rows (the S queries as S batch entries of MLX's
+    attention over their gathered rows)."""
+    from breakaway.kernels import sparse_attend
+
+    mx.random.seed(S)
+    rows, n, kv = 40960, 2052, 2
+    keys = mx.random.normal((1, kv, rows, 256)).astype(mx.bfloat16)
+    values = mx.random.normal((1, kv, rows, 256)).astype(mx.bfloat16)
+    q = (mx.random.normal((1, 16, S, 256)) * 0.3).astype(mx.bfloat16)
+    tok = mx.random.randint(0, rows, (1, S, n)).astype(mx.int32)
+    valid = mx.random.uniform(shape=(1, S, n)) > 0.1
+    if not sparse_attend.rows_fit(q, keys, tok):
+        pytest.skip("MLX runs this attention in one pass on this device")
+    first = mx.arange(0, kv * rows, rows).reshape(1, -1, 1)
+    idx = first + tok[0][:, None, :]
+    k = mx.take(keys.reshape(-1, 256), idx, axis=0)
+    v = mx.take(values.reshape(-1, 256), idx, axis=0)
+    want = mx.fast.scaled_dot_product_attention(
+        q.transpose(2, 1, 0, 3), k, v, scale=256**-0.5, mask=valid[0][:, None, None, :]
+    ).transpose(2, 1, 0, 3)
+    got = sparse_attend.attend_rows(q, keys, values, tok, valid, 256**-0.5)
+    assert got.shape == want.shape
+    assert mx.array_equal(got, want).item()

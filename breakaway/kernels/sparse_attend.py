@@ -36,7 +36,8 @@ _PASS1 = """
     const uint simd_lid = thread_index_in_simdgroup;
 
     const device T* qp = queries + o_offset * D + simd_lid * qk_per_thread;
-    const int kv_batch_head_idx = batch_idx * num_kv_heads + kv_head_idx;
+    // SHARED: every batch entry is one query row of the same cache (batch 1).
+    const int kv_batch_head_idx = (SHARED ? 0 : batch_idx * num_kv_heads) + kv_head_idx;
     const device T* kbase = keys + size_t(kv_batch_head_idx) * ROWS * D + simd_lid * qk_per_thread;
     const device T* vbase = values + size_t(kv_batch_head_idx) * ROWS * V + simd_lid * v_per_thread;
     const device int* rows = tok + batch_idx * N;
@@ -210,7 +211,8 @@ def fits(q: mx.array, keys: mx.array, tok: mx.array) -> bool:
     )
 
 
-def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float) -> mx.array:
+def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float,
+           shared: bool = False) -> mx.array:
     """mx.fast.scaled_dot_product_attention(q, k, v, scale, mask=valid[:, None]) with k, v the
     rows tok of keys and values (per batch entry and kv head), without gathering them.
     q (B, Hq, 1, D); keys, values (B, Hkv, rows, D); tok (B, 1, N) int; valid (B, 1, N) bool."""
@@ -220,7 +222,7 @@ def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: 
     N = tok.shape[-1]
     gqa = Hq // Hkv
     nb = blocks(N, gqa)
-    tmpl = [("T", q.dtype), ("D", D), ("V", V), ("GQA", gqa), ("NKV", Hkv), ("BLOCKS", nb), ("N", N), ("ROWS", rows), ("TK", 4)]
+    tmpl = [("T", q.dtype), ("D", D), ("V", V), ("GQA", gqa), ("NKV", Hkv), ("SHARED", shared), ("BLOCKS", nb), ("N", N), ("ROWS", rows), ("TK", 4)]
     partials, sums, maxs = _pass1(
         inputs=[q, keys, values, tok.astype(mx.int32), valid, mx.array([scale], dtype=mx.float32)],
         template=tmpl, grid=(Hkv * 32, B * gqa, nb), threadgroup=(32, gqa, 1),
@@ -233,3 +235,16 @@ def attend(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: 
         output_shapes=[(B, Hq, 1, V)], output_dtypes=[q.dtype],
     )
     return out
+
+
+def attend_rows(q: mx.array, keys: mx.array, values: mx.array, tok: mx.array, valid: mx.array, scale: float) -> mx.array:
+    """Each of S queries (batch 1) over its own selection: what Attention._attend_selected_rows
+    gives (the S queries as S batch entries of MLX's attention over their gathered rows),
+    without gathering. q (1, Hq, S, D); keys, values (1, Hkv, rows, D); tok, valid (1, S, N).
+    Returns (1, Hq, S, V)."""
+    out = attend(q.transpose(2, 1, 0, 3), keys, values, tok[0][:, None], valid[0][:, None], scale, shared=True)
+    return out.transpose(2, 1, 0, 3)
+
+
+def rows_fit(q: mx.array, keys: mx.array, tok: mx.array) -> bool:
+    return q.shape[0] == 1 and fits(q[:, :, :1], keys, tok[:, :1])

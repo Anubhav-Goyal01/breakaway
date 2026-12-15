@@ -24,7 +24,7 @@ import numpy as np
 from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, _row_ids, same_quantization, stack_in_place
 
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
-from breakaway.kernels import hc_read, moe_fused, router, sparse_attend, streams
+from breakaway.kernels import block_select, hc_read, moe_fused, router, sparse_attend, streams
 from breakaway.kernels.moe_tail import fits as tail_fits, moe_tail
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.kernels.deltanet_prep import deltanet_prep, fits as prep_fits, norm_gate
@@ -258,8 +258,9 @@ class Indexer(nn.Module):
     blocks, and attends to their tokens plus the tokens of its own unfinished block.
     """
 
-    def __init__(self, c: Qwen4Config):
+    def __init__(self, c: Qwen4Config, use_kernels: bool = True):
         super().__init__()
+        self.use_kernels = use_kernels
         out = (c.indexer_n_heads + c.indexer_kv_heads) * c.indexer_head_dim
         self.index_qk_proj = QLinear(c.hidden_size, out, c.group_size, c.bits)
         self.q_layernorm = Norm(c.indexer_head_dim, c.rms_norm_eps)
@@ -323,6 +324,9 @@ class Indexer(nn.Module):
         B, S, n_blocks = scores.shape
         r = self.r
         k = min(self.budget // r, n_blocks)
+        if self.use_kernels and block_select.fits(n_blocks, k) and cols.size == n_blocks:
+            # cols is 0..n_blocks-1 at both callers: the kernel's block ids are the columns.
+            return block_select.select(scores, n_complete, last_visible, last_row, r, k)
         top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
         best = mx.take_along_axis(scores, top, axis=-1)
         ids = mx.take_along_axis(mx.broadcast_to(cols, scores.shape), top, axis=-1)
@@ -416,7 +420,7 @@ class Attention(nn.Module):
         self.o_proj = QLinear(c.num_attention_heads * c.head_dim, c.hidden_size, *q)
         self.q_norm = Norm(c.head_dim, c.rms_norm_eps)
         self.k_norm = Norm(c.head_dim, c.rms_norm_eps)
-        self.indexer = Indexer(c)
+        self.indexer = Indexer(c, use_kernels)
         self.n_heads, self.n_kv, self.head_dim = c.num_attention_heads, c.num_key_value_heads, c.head_dim
         self.scale = c.head_dim**-0.5
         self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
@@ -550,6 +554,8 @@ class Attention(nn.Module):
         which kernel and block count it picks depends on the key count, head counts
         and head size, not the batch (scaled_dot_product_attention.cpp, MLX
         v0.32.5), so each row is what its own call gives, bit for bit."""
+        if self.use_kernels and sparse_attend.rows_fit(q, keys, tok):
+            return sparse_attend.attend_rows(q, keys, values, tok, valid, self.scale)
         _, _, T, D = keys.shape
         first = index_range(0, self.n_kv * T, T).reshape(1, -1, 1)
         rows = first + tok[0][:, None, :]  # (S, n_kv, n_sel)
