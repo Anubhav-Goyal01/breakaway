@@ -950,7 +950,10 @@ def _sse(name: str, data: dict) -> bytes:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "breakaway"
+    server_version = f"breakaway/{__version__}"
+
+    def version_string(self):
+        return self.server_version
 
     def log_message(self, fmt, *args):
         if self.server.verbose:

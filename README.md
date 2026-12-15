@@ -40,8 +40,10 @@ breakaway claude
 ```
 
 This starts the server if it isn't running, waits for the model to load, and opens Claude Code
-pointed at it. The first start reads the weights from disk and takes about [N] seconds. When Claude
-Code exits, the server it started stops. Options it doesn't know, like `--resume`, go to Claude Code.
+pointed at it. The first start reads the weights from disk and takes about [N] seconds. Several
+Claude Code sessions can share the server, and it stops when the last one exits; `breakaway stop`
+stops it sooner. Options it doesn't know, like `--resume`, go to Claude Code. If another program
+already uses port 8080, pass `--port`.
 
 It sets these for Claude Code, unless you have set them yourself:
 
