@@ -1,16 +1,4 @@
-"""Chat prompts as token ids, from the model's own chat template.
-
-The template is rendered as transformers renders it (same Jinja settings and
-helpers), with one difference: text that comes from a message (content,
-reasoning, string tool arguments) is tokenized as plain text, so a message that
-contains "<|im_end|>" stays text instead of becoming the control token. The
-template's own control tokens are inserted as ids. For text without control
-strings the ids equal tokenizing the rendered string, because the tokenizer
-splits at control tokens before anything else.
-
-    chat = ChatFormat(model_dir)
-    ids = chat.encode([{"role": "user", "content": "hi"}], reasoning_effort="low")
-"""
+"""Chat prompts as token ids, rendered as transformers renders the model's chat template."""
 
 import json
 import re
@@ -25,8 +13,7 @@ _HOLD = re.compile("(\\d+)")  # a held message text in the rendered templa
 
 
 class _Generation(jinja2.ext.Extension):
-    """{% generation %}...{% endgeneration %} (transformers marks assistant tokens
-    with it): renders its body unchanged."""
+    """{% generation %}...{% endgeneration %}, transformers' marker for assistant tokens: renders the body."""
 
     tags = {"generation"}
 
@@ -71,12 +58,10 @@ class ChatFormat:
         self.defaults = {k: gen[k] for k in ("temperature", "top_k", "top_p") if k in gen}
 
     def render(self, messages: list[dict], tools=None, add_generation_prompt=True, **options) -> str:
-        """The template's output as a string, as transformers would give it."""
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **options)
 
     def encode(self, messages: list[dict], tools=None, add_generation_prompt=True, **options) -> list[int]:
-        """Token ids of the rendered conversation; message text is never read as
-        control tokens."""
+        """Token ids of the rendered conversation; message text is never read as control tokens."""
         held = []
 
         def hold(text):
@@ -92,7 +77,7 @@ class ChatFormat:
                 run.clear()
 
         for i, piece in enumerate(_HOLD.split(flat)):
-            if i % 2:  # a held message text
+            if i % 2:
                 run.append(held[int(piece)])
                 continue
             for j, part in enumerate(self._split.split(piece)):
@@ -106,10 +91,7 @@ class ChatFormat:
 
     @property
     def think_close(self) -> tuple:
-        """Ids fed to end thinking that ran past its budget: Qwen's documented
-        early-exit text, then "</think>". Nothing after it: the chat template
-        writes an answer straight after "</think>" (reasoning + '</think>' +
-        content), so what follows is the model's own."""
+        """Ids that end thinking past its budget: Qwen's documented early-exit text, then "</think>"."""
         # No newline before "</think>": the template trims reasoning before writing it.
         text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now."
         return (*self._literal.encode(text, add_special_tokens=False).ids, self.special["</think>"])
@@ -119,9 +101,7 @@ class ChatFormat:
 
 
 def _hold_texts(messages, hold):
-    """Messages with every text field replaced by a placeholder. The template trims
-    assistant content and reasoning; the placeholder would not be trimmed, so the
-    text is trimmed here first."""
+    """Messages with each text field held as a placeholder; assistant text is trimmed first, as by the template."""
     out = []
     for m in messages:
         m = dict(m)

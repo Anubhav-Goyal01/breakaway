@@ -1,41 +1,6 @@
-"""Engine machinery shared by every model: the cache, forward, the compiled
-one-token step, snapshot and restore.
+"""Engine machinery shared by every model: the cache, forward, compiled short steps, snapshot, restore.
 
-A model subclasses `Runtime` (with nn.Module) and provides only its own parts:
-
-- `new_states(capacity)`: its per-layer state objects with every buffer allocated
-  for `capacity` positions. States are dataclasses (nesting and lists allowed)
-  whose array fields are marked `positional(axis)`, `recurrent()` or `ring()`:
-    positional: row p holds position p, for every position (full attention keys
-      and values), along `axis`. Rolling back is just moving the position: rows
-      past it are always written again before they are read. Snapshots do not
-      keep them. The runtime grows them (below).
-    recurrent: a summary of all past tokens (a linear-attention state, a
-      convolution's last inputs). Snapshots keep them.
-    ring: slots reused as positions advance (sliding-window attention with a ring
-      buffer: position p in slot p % window). A guessed token overwrites a slot that
-      still holds an older in-window token, which moving the position back cannot
-      restore, so snapshots keep the whole buffer. Marking such a buffer
-      positional would make restore silently wrong (tests/test_runtime.py).
-- `__call__(tokens, states, pos, variant=None)`: the forward pass. `pos` is the
-  position of the first token: a Python int on the prompt path, a (1,) int32
-  array inside a compiled short step (S in `compiled_lengths`: one token, or a
-  few guessed tokens to check at once).
-- `decode_variant(position, capacity)`: anything besides shapes the compiled
-  step must be specialized on, for a step whose last token is at `position`
-  (default: nothing). One compiled function is built per (capacity, variant, S).
-- `options` with `compile_decode` (default True).
-- `max_context`: the longest sequence the model supports.
-- `default_context`: make_cache's cap when none is given. Set only once the model
-  passes its quality bar at that length; until then callers pass max_len.
-
-Positional buffers grow with the sequence instead of being reserved up front: a
-cache starts with `grow_by` rows and `forward` extends every positional field to
-the next multiple of `grow_by` before a call would pass the end, up to the cache's
-`max_len`. Before each growth it checks the OS's available memory, and raises
-MemoryError instead of growing into swap. So the practical limit is the machine's
-free memory, not a number fixed when the cache is made.
-"""
+A model subclasses Runtime (with nn.Module), provides new_states and __call__, and marks its state fields."""
 
 import contextlib
 import contextvars
@@ -49,56 +14,42 @@ from dataclasses import dataclass, field, fields, is_dataclass
 
 import mlx.core as mx
 
-GROW_BY = 8192  # positional buffers grow by this many rows at a time
-MEMORY_RESERVE = 2 << 30  # left free after a growth: activations, other programs
+GROW_BY = 8192
+MEMORY_RESERVE = 2 << 30
 
 POSITIONAL, RECURRENT, RING = "positional", "recurrent", "ring"
 KEPT_BY_SNAPSHOTS = (RECURRENT, RING)
 
 
 def positional(axis: int):
-    """A state field with one row per position along `axis`; rolled back by moving
-    the position, grown by the runtime."""
+    """A field with one row per position along `axis`; rolled back by moving the position."""
     return field(default=None, metadata={"kind": POSITIONAL, "axis": axis})
 
 
 def recurrent():
-    """A state field that summarises all past tokens; snapshots keep it."""
+    """A field summarising all past tokens; snapshots keep it."""
     return field(default=None, metadata={"kind": RECURRENT})
 
 
 def ring():
-    """A state field whose slots are reused as positions advance (a ring buffer);
-    snapshots keep the whole buffer."""
+    """A ring buffer field; snapshots keep it whole, since moving the position back cannot restore it."""
     return field(default=None, metadata={"kind": RING})
 
 
-# Set while a call keeps per-token values of its kept fields (Runtime.forward(...,
-# keep_steps=True)); models read it with keeping_steps().
 _KEEPING = contextvars.ContextVar("keeping_steps", default=False)
 
 
-# Set while a short call (2 to max(compiled_lengths) tokens) must compute each row as
-# a one-token call would, bit for bit (options.exact_short_calls). Exact for 2 to 4
-# tokens; longer calls still differ in places (Qwen4Options.exact_short_calls).
 _ROWWISE = contextvars.ContextVar("one_row_at_a_time", default=False)
 
 
 def one_row_at_a_time() -> bool:
-    """Whether the call being built must give each token's row exactly what a
-    one-token call gives. Ops whose rounding depends on the row count (quantized and
-    float32 matmuls, top-k over several rows, packed kernels) then run per row.
-    Checking guessed tokens this way accepts exactly what one-token greedy decoding
-    would emit, at the cost of reading those weights once per row."""
+    """Whether each row must match a one-token call bit for bit (exact for 2 to 4 tokens)."""
     return _ROWWISE.get()
 
 
 @functools.lru_cache(maxsize=256)
 def index_range(start: int, stop: int | None = None, step: int = 1) -> mx.array:
-    """mx.arange(start, stop, step) as int32, built and evaluated once per arguments.
-    A decode step needs the same index ranges every token; built in the step, each
-    is an Arange kernel launch per token (Qwen4: 160 per step). Inside a compiled
-    step the cached array is a constant input."""
+    """mx.arange as int32, evaluated once per arguments so a step reads it instead of launching an Arange."""
     out = mx.arange(start, stop, step, dtype=mx.int32) if stop is not None else mx.arange(start, dtype=mx.int32)
     mx.eval(out)
     return out
@@ -106,9 +57,7 @@ def index_range(start: int, stop: int | None = None, step: int = 1) -> mx.array:
 
 @contextlib.contextmanager
 def rows_apart(on: bool = True):
-    """Within this block, build as one_row_at_a_time() calls do (each row as a
-    one-token call computes it), if `on`. For parts of a call whose output must
-    not depend on the row count while the rest stays batched."""
+    """If `on`, build this block one row at a time while the rest of the call stays batched."""
     token = _ROWWISE.set(on or _ROWWISE.get())
     try:
         yield
@@ -116,44 +65,34 @@ def rows_apart(on: bool = True):
         _ROWWISE.reset(token)
 
 
-# Set while a call must also return the model's hidden state per token
-# (Runtime.forward(..., with_hidden=True)).
 _HIDDEN = contextvars.ContextVar("returning_hidden", default=False)
 
 
-# Set while only the last row's logits are needed (a prompt fed in chunks: Runtime.forward(...,
-# last_logits=True)). Hidden states are still returned for every row; only the vocab projection is cut.
 _LAST_LOGITS = contextvars.ContextVar("last_logits", default=False)
 
 
 def last_logits_only() -> bool:
-    """Whether the model's __call__ may score only the last row (the others' logits are never read)."""
+    """Whether __call__ may score only the last row; hidden states still cover every row."""
     return _LAST_LOGITS.get()
 
 
 def returning_hidden() -> bool:
-    """Whether the model's __call__ must return (logits, hidden): hidden is whatever
-    per-token state a draft head of this model reads (model-specific)."""
+    """Whether __call__ must return (logits, hidden), hidden being what this model's draft head reads."""
     return _HIDDEN.get()
 
 
 def keeping_steps() -> bool:
-    """Whether the call being built must record, for every recurrent and ring field
-    it writes, the field's value after each of its tokens but the last
-    (record_steps)."""
+    """Whether __call__ must record_steps for every recurrent and ring field it writes."""
     return _KEEPING.get()
 
 
 def record_steps(state, name: str, steps: mx.array) -> None:
-    """For a call of S tokens: steps (S - 1, ...) is field `name` of `state` after
-    each of its first S - 1 tokens (the field itself holds the value after all S)."""
+    """Record field `name`'s values after each of a call's first S - 1 tokens, as (S - 1, ...)."""
     state.__dict__.setdefault("_steps", {})[name] = steps
 
 
 def window_steps(full: mx.array, length: int, axis: int = 1) -> mx.array:
-    """Steps of a field that keeps the last `length` inputs along `axis`: `full` is
-    the past window followed by the call's S new inputs, so after token t the field
-    is full[t : t + length]. Returns (S - 1, ...)."""
+    """Steps of a field holding the last `length` inputs, from `full` (past window, then the S new inputs)."""
     S = full.shape[axis] - length
     idx = [slice(None)] * full.ndim
     out = []
@@ -164,7 +103,6 @@ def window_steps(full: mx.array, length: int, axis: int = 1) -> mx.array:
 
 
 def _fields(states):
-    """(object, field) of every marked array field, in a fixed order."""
     if isinstance(states, (list, tuple)):
         for s in states:
             yield from _fields(s)
@@ -177,17 +115,18 @@ def _fields(states):
 
 
 def _slots(states, kinds=None):
-    """(object, field name) of every marked array field, in a fixed order."""
     for obj, f in _fields(states):
         if kinds is None or f.metadata["kind"] in kinds:
             yield obj, f.name
 
 
 def state_arrays(states, kinds=None) -> list[mx.array]:
+    """Every marked array field of `states` (of `kinds`, if given), in a fixed order."""
     return [getattr(obj, name) for obj, name in _slots(states, kinds)]
 
 
 def set_state_arrays(states, arrays, kinds=None) -> None:
+    """Set the fields state_arrays lists, in the same order."""
     slots = list(_slots(states, kinds))
     if len(slots) != len(arrays):
         raise ValueError(f"{len(arrays)} arrays for {len(slots)} state fields")
@@ -196,7 +135,6 @@ def set_state_arrays(states, arrays, kinds=None) -> None:
 
 
 def _collect_steps(states) -> list[mx.array]:
-    """The per-token values recorded for every kept field, in snapshot order."""
     out = []
     for obj, name in _slots(states, KEPT_BY_SNAPSHOTS):
         recorded = obj.__dict__.get("_steps", {})
@@ -207,7 +145,6 @@ def _collect_steps(states) -> list[mx.array]:
 
 
 def _empty_like(states):
-    """The same structure with every marked array field set to None."""
     if isinstance(states, (list, tuple)):
         return type(states)(_empty_like(s) for s in states)
     if is_dataclass(states):
@@ -221,20 +158,17 @@ def _empty_like(states):
     return states
 
 
-@dataclass(eq=False)  # identity hash: the runtime keeps a weak set of its caches (_prune_steps)
+@dataclass(eq=False)  # identity hash: the runtime keeps a WeakSet of its caches
 class Cache:
-    """Everything one sequence needs to continue: the position and every layer's state."""
+    """One sequence's position and every layer's state."""
 
     max_len: int
     states: list
     position: int = 0
-    restores: list[int] = field(default_factory=list, repr=False)  # positions restored to, in order
-    # After forward(..., keep_steps=True): (first position, tokens, per-token kept arrays).
+    restores: list[int] = field(default_factory=list, repr=False)
     pending: tuple | None = field(default=None, repr=False)
 
     def __post_init__(self):
-        # The state layout is fixed for the cache's life: find the fields once, not
-        # on every token (walking the dataclasses cost ~0.5 ms of Python per step).
         self._all = list(_slots(self.states))
         self._kept = list(_slots(self.states, KEPT_BY_SNAPSHOTS))
         self._positional = [(o, f.name, f.metadata["axis"]) for o, f in _fields(self.states)
@@ -242,7 +176,7 @@ class Cache:
 
     @property
     def capacity(self) -> int:
-        """Positions the buffers hold now (at most max_len)."""
+        """Positions the buffers hold now, at most max_len."""
         if not self._positional:
             return self.max_len
         obj, name, axis = self._positional[0]
@@ -270,10 +204,7 @@ class Cache:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """A position and the recurrent and ring state at it. Positional buffers are not
-    kept: keeping a reference would also stop the next step from writing them in
-    place, forcing a copy of every buffer. Ring buffers are kept, so the next write
-    copies them once; they are window-sized."""
+    """Position plus recurrent and ring state; positional buffers are left out so steps write them in place."""
 
     position: int
     arrays: tuple = field(repr=False)
@@ -281,8 +212,7 @@ class Snapshot:
 
 
 def available_memory() -> int:
-    """Bytes the OS can hand out without swapping: on macOS free, inactive,
-    speculative and purgeable pages (vm_stat); on Linux MemAvailable."""
+    """Bytes the OS can hand out without swapping (macOS vm_stat, Linux MemAvailable)."""
     if os.path.exists("/proc/meminfo"):
         text = open("/proc/meminfo").read()
         return int(re.search(r"MemAvailable:\s+(\d+) kB", text).group(1)) * 1024
@@ -293,7 +223,7 @@ def available_memory() -> int:
 
 
 class Runtime:
-    """The engine interface (breakaway.engine.LanguageModel), shared by every model."""
+    """breakaway.engine.LanguageModel, shared by every model."""
 
     max_context: int | None = None
     default_context: int | None = None  # make_cache's cap when none is given
@@ -302,23 +232,22 @@ class Runtime:
     memory_reserve: int = MEMORY_RESERVE
 
     def new_states(self, capacity: int) -> list:
+        """Per-layer state dataclasses with every marked field allocated for `capacity` positions."""
         raise NotImplementedError
 
     def decode_variant(self, position: int, capacity: int):
+        """What besides shapes a compiled step for a last token at `position` is specialized on."""
         return None
 
     def compiles(self, position: int, S: int, capacity: int) -> bool:
-        """Whether a call of S tokens at `position` (S in compiled_lengths) takes the
-        compiled step; otherwise the prompt path. A model can keep some calls on the
-        prompt path where its compiled form is not held to the same bar."""
+        """Whether a call of S tokens (S in compiled_lengths) takes the compiled step, not the prompt path."""
         return True
 
     def available_memory(self) -> int:
         return available_memory()
 
     def make_cache(self, max_len: int | None = None) -> Cache:
-        """A cache for up to max_len tokens (default: the model's default_context).
-        Positional buffers start at grow_by rows and grow as the sequence does."""
+        """A cache for up to max_len tokens (default: default_context), starting at grow_by rows."""
         max_len = max_len or self.default_context
         if not max_len:
             raise ValueError("max_len is required: the model sets no default_context")
@@ -332,17 +261,13 @@ class Runtime:
         return cache
 
     def _prune_steps(self) -> None:
-        """Drop the compiled steps of capacities no live cache has (they are keyed by
-        capacity; another slot's cache may still be at an old one)."""
         steps = self.__dict__.get("_compiled_steps", {})
         live = {c.capacity for c in self.__dict__.get("_caches", ())}
         for key in [k for k in steps if k[0] not in live]:
             del steps[key]
 
     def grow(self, cache: Cache, length: int) -> None:
-        """Make the positional buffers hold at least `length` positions: the next
-        multiple of grow_by, at most max_len. Raises MemoryError, leaving the cache
-        as it was, if the OS has too little memory for the grown buffers."""
+        """Grow positional buffers to hold `length` positions; MemoryError, cache unchanged, if memory is short."""
         old = cache.capacity
         new = min(cache.max_len, -(-length // self.grow_by) * self.grow_by)
         if new <= old:
@@ -366,11 +291,7 @@ class Runtime:
         self._prune_steps()
 
     def shrink(self, cache: Cache, length: int) -> None:
-        """Give back the positional rows past `length` (rounded up to grow_by): each
-        field is copied to a buffer of the new size, one at a time, and the old one
-        released, so at most one extra field is alive. The cache must be at or before
-        `length` (restore it first). Compiled steps of the old size go only if no other
-        live cache has it (_prune_steps)."""
+        """Give back positional rows past `length`, one field at a time so at most one extra copy is alive."""
         if cache.position > length:
             raise ValueError(f"cache is at {cache.position}, past {length}: restore it before shrinking")
         new = max(self.grow_by, -(-length // self.grow_by) * self.grow_by)
@@ -390,21 +311,13 @@ class Runtime:
         self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = (),
         last_logits: bool = False,
     ):
-        """Run `tokens` (1, S) at the cache's position and advance it. keep_steps (S > 1):
-        also keep every recurrent and ring field's value after each token, so
-        keep(cache, n) can then accept only the first n tokens (checking guesses).
-        with_hidden: return (logits, hidden), hidden being what the model's draft
-        head reads (returning_hidden). inputs: per-token arrays the model takes
-        besides token ids (a draft head: the main model's hidden states), passed to
-        its __call__ as `inputs`. last_logits: the logits returned are the last row's only (1, 1, vocab):
-        a prompt fed in chunks reads no other row, and scoring the vocab for every row of a 2,048-token
-        chunk is ~2 TFLOP and a ~1 GB array thrown away. Applies to the uncompiled path only; a compiled
-        short call still returns every row (callers take [:, -1:] either way)."""
+        """Run `tokens` (1, S) at the cache's position and advance it.
+
+        keep_steps: record recurrent and ring fields after each token, for keep(). with_hidden: (logits, hidden).
+        inputs: extra per-token arrays for __call__. last_logits: last row only, on the uncompiled path."""
         tokens = tokens.astype(mx.int32)
         S = tokens.shape[1]
         if keep_steps and S > max(self.compiled_lengths):
-            # Every recurrent field once per token: for a long call, far more memory
-            # than the cache itself (Qwen4: 60 MB per token).
             raise ValueError(f"keep_steps is for short calls (at most {max(self.compiled_lengths)} tokens), not {S}")
         keep_steps = keep_steps and S > 1
         cache.pending = None
@@ -414,7 +327,7 @@ class Runtime:
             self.grow(cache, cache.position + S)
         rowwise = getattr(self.options, "exact_short_calls", False) and 1 < S <= max(self.compiled_lengths)
         mark, row_mark, hid_mark = _KEEPING.set(keep_steps), _ROWWISE.set(rowwise), _HIDDEN.set(with_hidden)
-        last_mark = _LAST_LOGITS.set(False)  # never on while a compiled step traces: it would bake the cut in
+        last_mark = _LAST_LOGITS.set(False)  # off while a compiled step traces, or the cut is baked in
         try:
             if (
                 S in self.compiled_lengths
@@ -437,17 +350,12 @@ class Runtime:
         if keep_steps:
             cache.pending = (cache.position, S, steps)
         cache.position += S
-        # Make the logits depend on the whole new state, so whatever evaluates the
-        # logits also computes the state. Left lazy, state the logits don't read
-        # would keep each step's version of its buffers queued until something
-        # finally read it.
+        # Evaluating the logits must also compute the new state; otherwise unread state stays queued.
         logits = mx.depends(logits, cache.arrays() + (steps or []))
         return (logits, hidden) if with_hidden else logits
 
     def keep(self, cache: Cache, n: int) -> None:
-        """After forward(..., keep_steps=True) of S tokens: keep only the first n of
-        them. Recurrent and ring fields take their value after token n; the position
-        moves back (positional rows past it are rewritten by later calls)."""
+        """After forward(..., keep_steps=True) of S tokens, keep only the first n."""
         if cache.pending is None:
             raise ValueError("keep() needs a forward(..., keep_steps=True) just before it")
         start, S, steps = cache.pending
@@ -461,11 +369,12 @@ class Runtime:
         cache.restores.append(cache.position)
 
     def snapshot(self, cache: Cache) -> Snapshot:
+        """The cache's position and the recurrent and ring state at it."""
         return Snapshot(cache.position, tuple(cache.kept_arrays()), len(cache.restores))
 
     def restore(self, cache: Cache, snapshot: Snapshot) -> None:
-        # Positional rows before the snapshot's position must be the ones it saw:
-        # the cache must not have gone back further than it since it was taken.
+        """Put the cache back to the snapshot's position and state."""
+        # Rows before the snapshot's position are valid only if the cache has not gone back further since.
         lowest = min([cache.position, *cache.restores[snapshot.restores_seen :]])
         if snapshot.position > lowest:
             raise ValueError(
@@ -476,15 +385,12 @@ class Runtime:
         cache.restores.append(snapshot.position)
 
     def clear_compiled(self) -> None:
-        """Drop compiled one-token steps, e.g. after swapping a part's code."""
+        """Drop compiled steps, e.g. after swapping a part's code."""
         self.__dict__.pop("_compiled_steps", None)
 
     def _decode_step(
         self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = ()
     ):
-        """A few tokens through a compiled step. The position is an input array, so
-        one compiled function serves every position with the same variant and length;
-        the state arrays go in and come out, written in place."""
         capacity, S = cache.capacity, tokens.shape[1]
         variant = self.decode_variant(cache.position + S - 1, capacity)
         steps = self.__dict__.setdefault("_compiled_steps", {})
