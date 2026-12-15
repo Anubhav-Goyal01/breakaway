@@ -1,10 +1,18 @@
 # Development
 
+To work on breakaway, clone it and run everything through uv, so it uses your checkout:
+
+```sh
+git clone https://github.com/Anubhav-Goyal01/breakaway && cd breakaway
+uv sync --group dev
+uv run breakaway setup
+```
+
 ## Tests
 
 ```sh
-uv sync --extra server --group dev
-BREAKAWAY_QWEN4=models/qwen4 BREAKAWAY_QWEN4_MTP=models/qwen4/model-mtp.safetensors uv run pytest
+uv sync --group dev
+BREAKAWAY_QWEN4=~/.breakaway/qwen4 BREAKAWAY_QWEN4_MTP=~/.breakaway/qwen4/model-mtp.safetensors uv run pytest
 ```
 
 Tests that need the model or the MTP head are skipped when these variables are not set. The tests
@@ -33,8 +41,8 @@ CI runs five model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
 ## Benchmarks
 
 ```sh
-uv run python bench/decode.py models/qwen4
-uv run python bench/prefill.py models/qwen4
+uv run python bench/decode.py ~/.breakaway/qwen4
+uv run python bench/prefill.py ~/.breakaway/qwen4
 ```
 
 `bench/` also has scripts that measure GPU memory bandwidth, the fixed cost of starting a GPU job,

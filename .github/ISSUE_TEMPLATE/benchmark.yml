@@ -13,7 +13,7 @@ body:
     id: version
     attributes:
       label: breakaway version
-      description: The output of `uv run breakaway --version`.
+      description: The output of `breakaway --version`.
     validations:
       required: true
   - type: textarea

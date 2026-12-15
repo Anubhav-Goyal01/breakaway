@@ -20,28 +20,48 @@ Speed. If oMLX is faster, say so here.]
 
 ## Install
 
-You need [uv](https://docs.astral.sh/uv/).
+You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/) (or pipx).
 
 ```sh
-git clone https://github.com/Anubhav-Goyal01/breakaway && cd breakaway
-uv sync --extra server
-uv run python tools/prepare_qwen4.py models/qwen4 --delete-source
+uv tool install breakaway
+breakaway setup
 ```
 
-`prepare_qwen4.py` downloads [unsloth/Qwen4-35B-A3B-MLX-4bit](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit)
-(34.5 GB, at a pinned revision) and writes a copy in the layout breakaway loads, into `models/qwen4`.
-It needs the download and the copy on disk at once. `--delete-source` removes the download once the
-copy loads. Leave it out to keep the download in the Hugging Face cache.
+`breakaway setup` downloads [unsloth/Qwen4-35B-A3B-MLX-4bit](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit)
+(34.5 GB, at a pinned revision) and writes a copy in the layout breakaway loads, into
+`~/.breakaway/qwen4`. It needs the download and the copy on disk at once, then deletes the download.
+`--keep-download` keeps it in the Hugging Face cache. `--model-dir`, before the command, puts the
+model somewhere else.
 
-## Run
+## Use it with Claude Code
 
 ```sh
-uv run python -m breakaway.server models/qwen4 --mtp models/qwen4/model-mtp.safetensors
+breakaway claude
 ```
 
-The first start reads the weights from disk and takes about [N] seconds. When it is ready it prints
-`breakaway: serving ... on http://127.0.0.1:8080`. Ctrl-C stops it. Leave out `--mtp` to run
-without speculative decoding.
+This starts the server if it isn't running, waits for the model to load, and opens Claude Code
+pointed at it. The first start reads the weights from disk and takes about [N] seconds. When Claude
+Code exits, the server it started stops. Options it doesn't know, like `--resume`, go to Claude Code.
+
+It sets these for Claude Code, unless you have set them yourself:
+
+- Every model alias (`ANTHROPIC_MODEL` and the opus, sonnet and haiku defaults) to qwen4. Otherwise
+  a subagent that asks for sonnet or opus sends a Claude model name, and Claude Code sizes its
+  context for that model instead of for this server.
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536`, the server's context length, and
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000`.
+- `CLAUDE_CODE_EFFORT_LEVEL=low` and `CLAUDE_CODE_SUBAGENT_EFFORT=low`. Claude Code asks for high
+  effort unless you set it. At higher effort the model thinks longer, so each turn takes longer. My
+  Claude Code sessions ran at low effort.
+
+## Run the server on its own
+
+```sh
+breakaway serve
+```
+
+When it is ready it prints `breakaway: serving ... on http://127.0.0.1:8080`. Ctrl-C stops it.
+`--no-mtp` runs it without speculative decoding, and `breakaway serve --help` lists the rest.
 
 To check that it works:
 
@@ -57,26 +77,9 @@ The server handles `POST /v1/messages`, streamed or not, and `POST /v1/messages/
 text, thinking and tool use. The model name in a request is ignored, and every request goes to
 Qwen4. The model reads text only, so images and PDFs in a request are replaced with a short note.
 
-The server runs one request at a time, and others wait in a queue. It has no authentication and
-listens on 127.0.0.1. Don't use `--host` to put it on a network you don't trust.
-
-## Use it with Claude Code
-
-```sh
-ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local \
-ANTHROPIC_MODEL=qwen4 ANTHROPIC_DEFAULT_OPUS_MODEL=qwen4 \
-ANTHROPIC_DEFAULT_SONNET_MODEL=qwen4 ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 \
-CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 \
-CLAUDE_CODE_EFFORT_LEVEL=low CLAUDE_CODE_SUBAGENT_EFFORT=low claude
-```
-
-Point every model alias at qwen4. Otherwise a subagent that asks for sonnet or opus sends a Claude
-model name, and Claude Code sizes its context for that model instead of for this server.
-`CLAUDE_CODE_MAX_CONTEXT_TOKENS` must not be larger than the server's `--max-len`, which is 65,536
-by default.
-
-Claude Code asks for high effort unless you set it. At higher effort the model thinks longer, so each
-turn takes longer. My Claude Code sessions ran at low effort.
+The server runs one request at a time, and others wait in a queue. It listens on 127.0.0.1 and only
+answers clients on this Mac. To reach it from another machine, set a key with `BREAKAWAY_API_KEY`
+and pass `--host`; clients then send the key as their API key. See [SECURITY.md](SECURITY.md).
 
 ## Speed
 
@@ -103,14 +106,17 @@ the quantization together. Where breakaway is slower, say so.]
 
 ## Uninstall
 
-Stop the server and delete the `breakaway` folder. The prepared weights are inside it, in `models/`.
-If you prepared without `--delete-source`, also delete
-`~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-MLX-4bit`.
+```sh
+uv tool uninstall breakaway
+rm -rf ~/.breakaway
+```
+
+If you used `--keep-download`, also delete `~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-MLX-4bit`.
 
 ## Problems
 
-Open an issue at https://github.com/Anubhav-Goyal01/breakaway/issues. Include the server command and
-its output, and your Mac's chip, memory and macOS version.
+Run `breakaway doctor`. It prints your Mac, the versions and the model's state, and a link that
+opens an issue with them filled in. Add the command you ran and its output.
 
 ## Development
 

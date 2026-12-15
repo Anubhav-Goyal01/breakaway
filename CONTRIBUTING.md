@@ -8,7 +8,7 @@ so we can agree on the approach before you write it.
 
 ```sh
 git clone https://github.com/Anubhav-Goyal01/breakaway && cd breakaway
-uv sync --extra server --group dev
+uv sync --group dev
 ```
 
 The dev group adds pytest, the official `anthropic` client and mlx-lm, which the tests compare

@@ -5,7 +5,7 @@ body:
     id: version
     attributes:
       label: breakaway version
-      description: The output of `uv run breakaway --version`, or the commit you're on.
+      description: The output of `breakaway --version`, or the commit you are on.
     validations:
       required: true
   - type: input
@@ -19,7 +19,7 @@ body:
     id: model
     attributes:
       label: Model files
-      description: How you prepared them, for example "tools/prepare_qwen4.py, default source".
+      description: How you prepared them, for example "breakaway setup".
     validations:
       required: true
   - type: textarea
