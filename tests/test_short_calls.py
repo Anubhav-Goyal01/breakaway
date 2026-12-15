@@ -24,6 +24,17 @@ def exact(qwen4_with):
     return model
 
 
+def test_an_instance_on_shared_weights_runs_every_stack(exact, qwen4):
+    """F15: the exact-mode instance holds every stack the served model holds, attention's
+    (q, k, v and the indexer's projection) included, so the tests run the served paths."""
+    from .conftest import assert_same_stacks, layer_stacks
+
+    assert_same_stacks(exact, qwen4)
+    kinds = {(type(src).__name__, attr) for layer in qwen4.model.layers
+             for src, attr in layer_stacks(layer) if attr in src.__dict__}
+    assert ("Attention", "_in") in kinds and ("GatedDeltaNet", "_in") in kinds, kinds
+
+
 @pytest.fixture(scope="module")
 def ids():
     return json.loads((DATA / "eval_ids.json").read_text())

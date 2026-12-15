@@ -24,8 +24,9 @@ _SOURCE = """
     const uint lid = thread_position_in_threadgroup.x;
     const uint simd_lid = thread_index_in_simdgroup;
     const uint simd_gid = simdgroup_index_in_threadgroup;
-    // The block count is read at run time: a template value would compile a new kernel
-    // every 4 tokens (MLX hashes template args into the source; libraries are never evicted).
+    // The block count is read at run time: as a template value it compiled a new kernel per
+    // prompt length past the budget and per decode band (MLX hashes template args into the
+    // source; libraries are never evicted).
     const int NB = int(scores_shape[1]);
     const device float* s = scores + size_t(row) * NB;
 

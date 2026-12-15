@@ -113,12 +113,13 @@ class GatedDeltaNet(nn.Module):
         self.kernel = c.linear_conv_kernel_dim
         self.gate_act = mx.sigmoid if c.output_gate_type == "sigmoid" else nn.silu
 
-    def stack(self) -> None:
+    def stack_groups(self):
         """qkv, z, b and a read the same input: one buffer, one product for short
-        calls (_DN_STACKED_ROWS), same bits. Parameters become views of it."""
-        parts = [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a]
-        if same_quantization(parts):
-            object.__setattr__(self, "_in", stack_in_place(parts))
+        calls (_DN_STACKED_ROWS), same bits (_stack)."""
+        return [(self, "_in", [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a])]
+
+    def stack(self) -> None:
+        _stack(self.stack_groups())
 
     def prep(self, src: mx.array, mixed: mx.array, past: mx.array):
         """From the in-projection's qkv part `mixed` (B, S, conv_dim) (src: the array
@@ -436,12 +437,13 @@ class Attention(nn.Module):
         st.index_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
         st.block_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
 
-    def stack(self) -> None:
+    def stack_groups(self):
         """q, k, v and the indexer's projection read the same input: one buffer, one
-        product for short calls (_ATT_STACKED_ROWS), same bits. Parameters become views of it."""
-        parts = [self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj]
-        if same_quantization(parts):
-            object.__setattr__(self, "_in", stack_in_place(parts))
+        product for short calls (_ATT_STACKED_ROWS), same bits (_stack)."""
+        return [(self, "_in", [self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj])]
+
+    def stack(self) -> None:
+        _stack(self.stack_groups())
 
     def _projections(self, x):
         """(q with its gate, k, v, the indexer's qk or None): one stacked product where
@@ -616,11 +618,13 @@ class Experts(nn.Module):
         self.up_proj = QExperts(n, d, w, *q)
         self.down_proj = QExperts(n, w, d, *q)
 
+    def stack_groups(self):
+        """Gate and up in one buffer, so decoding reads both in one launch. Bit for
+        bit the same products (_stack)."""
+        return [(self, "_gate_up", [self.gate_proj, self.up_proj])]
+
     def stack(self) -> None:
-        """Hold gate and up in one buffer (their parameters become views of it), so
-        decoding reads both in one launch. Bit for bit the same products."""
-        if same_quantization([self.gate_proj, self.up_proj]):
-            object.__setattr__(self, "_gate_up", stack_in_place([self.gate_proj, self.up_proj]))
+        _stack(self.stack_groups())
 
     def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
         """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d). both: (B, S, 2k),
@@ -740,13 +744,14 @@ class MoE(nn.Module):
             ((s.down_proj.weight, s.down_proj.scales, s.down_proj.biases), *q(s.down_proj)),
         )
 
-    def stack(self) -> None:
-        """Stack the projections that read the same input (Experts.stack; the shared
-        expert's gate, up and gate row): fewer launches per token, same bits."""
-        self.switch_mlp.stack()
+    def stack_groups(self):
+        """The projections that read the same input (Experts' gate and up; the shared
+        expert's gate, up and gate row): fewer launches per token, same bits (_stack)."""
         s = self.shared_expert
-        if same_quantization([s.gate_proj, s.up_proj, self.shared_expert_gate]):
-            object.__setattr__(self, "_shared_in", stack_in_place([s.gate_proj, s.up_proj, self.shared_expert_gate]))
+        return self.switch_mlp.stack_groups() + [(self, "_shared_in", [s.gate_proj, s.up_proj, self.shared_expert_gate])]
+
+    def stack(self) -> None:
+        _stack(self.stack_groups())
 
 
 # Host gather (Qwen4Options.host_gather): rows of the n-gram tables gathered on the host
@@ -1005,6 +1010,22 @@ class Body(nn.Module):
         return mixed
 
 
+def _stack(groups) -> None:
+    """For each (module, attr, parts): the parts (QLinear / QExperts reading the same
+    input, same bits and group size) held in one buffer, module.attr, their
+    parameters made views of it (nn.stack_in_place)."""
+    for module, attr, parts in groups:
+        if same_quantization(parts):
+            object.__setattr__(module, attr, stack_in_place(parts))
+
+
+def _layer_stack_groups(layer) -> list:
+    """Every stack of a decoder layer, in one order: the MoE's, then the mixer's.
+    Qwen4.stack builds them and share_stacks shares them from this one list."""
+    mixer = layer.linear_attn if layer.kind == "linear_attention" else layer.self_attn
+    return layer.mlp.stack_groups() + mixer.stack_groups()
+
+
 class Qwen4(Runtime, nn.Module):
     def __init__(self, c: Qwen4Config, ple_table_rows: dict[int, list[int]], options: Qwen4Options | None = None):
         super().__init__()
@@ -1149,51 +1170,30 @@ class Qwen4(Runtime, nn.Module):
         buffers: names, shapes and values unchanged."""
         if self.options.use_kernels and self.options.stack_projections:
             for layer in self.model.layers:
-                layer.mlp.stack()
-                if layer.kind == "linear_attention":
-                    layer.linear_attn.stack()
-                else:
-                    layer.self_attn.stack()
+                _stack(_layer_stack_groups(layer))
                 # The originals are free now; MLX would keep them in its buffer
                 # cache (measured: 6.8 GB held after loading).
                 mx.clear_cache()
 
     def share_stacks(self, other: "Qwen4") -> None:
-        """Run stacked on another instance's stacked buffers (MoE.stack), when this
+        """Run stacked on another instance's stacked buffers (Qwen4.stack), when this
         one was loaded on that one's parameters (load(..., weights=...) does not
-        stack shared weights; stacking them would copy them a second time). Checks
-        that every parameter it reads stacked is a view of them."""
+        stack shared weights; stacking them would copy them a second time). Takes
+        every stack the other has, from the same list stack() builds
+        (_layer_stack_groups), and checks each part it reads stacked is a view of them."""
         if not (self.options.use_kernels and self.options.stack_projections):
             return
         for mine, theirs in zip(self.model.layers, other.model.layers):
-            a, b = mine.mlp, theirs.mlp
-            for dst, src, attr, parts in (
-                (a.switch_mlp, b.switch_mlp, "_gate_up", [b.switch_mlp.gate_proj, b.switch_mlp.up_proj]),
-                (a, b, "_shared_in", [b.shared_expert.gate_proj, b.shared_expert.up_proj, b.shared_expert_gate]),
-            ):
+            for (dst, attr, parts), (src, _, their_parts) in zip(_layer_stack_groups(mine), _layer_stack_groups(theirs)):
                 stacked = src.__dict__.get(attr)
-                if stacked is None and not same_quantization(parts):
-                    continue  # never stacked: the layers differ in bits (MoE.stack)
+                if stacked is None and not same_quantization(their_parts):
+                    continue  # never stacked: the parts differ in bits (_stack)
                 if stacked is None:
-                    raise ValueError(f"the other instance is not stacked ({attr})")
-                mine_parts = [dst.gate_proj, dst.up_proj] if attr == "_gate_up" else [
-                    dst.shared_expert.gate_proj, dst.shared_expert.up_proj, dst.shared_expert_gate]
-                for m, o in zip(mine_parts, parts):
+                    raise ValueError(f"the other instance is not stacked ({type(src).__name__}.{attr})")
+                for m, o in zip(parts, their_parts):
                     if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
-                        raise ValueError(f"not loaded on the other instance's parameters ({attr})")
+                        raise ValueError(f"not loaded on the other instance's parameters ({type(src).__name__}.{attr})")
                 object.__setattr__(dst, attr, stacked)
-            if mine.kind == "linear_attention":
-                a, b = mine.linear_attn, theirs.linear_attn
-                parts = [b.in_proj_qkv, b.in_proj_z, b.in_proj_b, b.in_proj_a]
-                stacked = b.__dict__.get("_in")
-                if stacked is None and not same_quantization(parts):
-                    continue
-                if stacked is None:
-                    raise ValueError("the other instance is not stacked (_in)")
-                for m, o in zip([a.in_proj_qkv, a.in_proj_z, a.in_proj_b, a.in_proj_a], parts):
-                    if any(getattr(m, n) is not getattr(o, n) for n in ("weight", "scales", "biases")):
-                        raise ValueError("not loaded on the other instance's parameters (_in)")
-                object.__setattr__(a, "_in", stacked)
 
     def new_states(self, capacity: int) -> list[LayerState]:
         layers = []

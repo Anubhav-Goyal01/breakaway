@@ -63,6 +63,27 @@ def qwen4(pair):
     return pair[1]
 
 
+def layer_stacks(layer) -> list:
+    """(module, attr) of each stack a served decoder layer can hold, listed here
+    independently of the model's own list, so a stack the model forgets to share
+    still shows: experts' gate+up, the shared expert's in, the mixer's in
+    (attention's q, k, v and indexer projection, or DeltaNet's qkv, z, b, a)."""
+    mixer = layer.linear_attn if layer.kind == "linear_attention" else layer.self_attn
+    return [(layer.mlp.switch_mlp, "_gate_up"), (layer.mlp, "_shared_in"), (mixer, "_in")]
+
+
+def assert_same_stacks(model, served) -> None:
+    """Every stacked buffer the served model holds, this instance holds too, the same
+    buffer: it runs the served paths."""
+    n = 0
+    for mine, theirs in zip(model.model.layers, served.model.layers):
+        for (dst, attr), (src, _) in zip(layer_stacks(mine), layer_stacks(theirs)):
+            if attr in src.__dict__:
+                assert dst.__dict__.get(attr) is src.__dict__[attr], f"{type(dst).__name__}.{attr} not shared"
+                n += 1
+    assert n, "the served model has no stacks"
+
+
 @pytest.fixture(scope="session")
 def qwen4_with(pair, qwen4_path):
     """Another instance of our model with other options, on the same weights (no
@@ -82,6 +103,7 @@ def qwen4_with(pair, qwen4_path):
             weights = dict(tree_flatten(pair[1].parameters()))
             model = load(qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options), map_host=False)
             model.share_stacks(pair[1])
+            assert_same_stacks(model, pair[1])
             built[key] = model
         return built[key]
 
