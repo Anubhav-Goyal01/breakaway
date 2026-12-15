@@ -269,7 +269,8 @@ def _greedy_after(model, ids, n):
     return list(greedy_stream(model, mx.array(ids[-1:])[None], cache, n=n))
 
 
-def test_server_path_keeps_the_head_aligned(exact, mtp_head):
+@pytest.mark.parametrize("depth", [1, 2])
+def test_server_path_keeps_the_head_aligned(exact, mtp_head, depth):
     """The server's prompt pieces and snapshot restores give the stream functions' tokens, rounds
     and acceptances, so the head's pending row stays aligned."""
     from breakaway.prefix_cache import PrefixCache
@@ -283,9 +284,11 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head):
             _, pending = feed(exact, mtp_head, x[:, a:b], cache, head_cache, pending)
         want = Stats()
         tokens = list(
-            speculative_greedy_stream(exact, mtp_head, x[:, 39:], cache, head_cache, stats=want, n=48, pending=pending)
+            speculative_greedy_stream(
+                exact, mtp_head, x[:, 39:], cache, head_cache, stats=want, n=48, pending=pending, depth=depth
+            )
         )
-        engine = PrefixCache(exact, mtp_head, max_len=4096)
+        engine = PrefixCache(exact, mtp_head, max_len=4096, depth=depth)
         if first:
             s, _ = engine.start(first, 32, None, 0)
             list(s)
