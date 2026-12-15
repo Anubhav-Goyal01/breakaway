@@ -35,6 +35,7 @@ not parse, status); never bodies or headers.
 import argparse
 import ast
 import json
+import os
 import queue
 import re
 import secrets
@@ -47,9 +48,12 @@ import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from breakaway.chat import ChatFormat
 
+MAX_BODY = 32 * 1024 * 1024  # the Messages API's own request size limit
+LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 EFFORTS = {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}  # API -> template
 
 
@@ -979,10 +983,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-length", "0")
         self.end_headers()
 
+    def _refusal(self) -> RequestError | None:
+        """Why this client may not use the server, or None."""
+        key = self.server.api_key
+        if key:
+            given = self.headers.get("x-api-key") or self.headers.get("authorization", "").removeprefix("Bearer ")
+            if not secrets.compare_digest(given.strip().encode(), key.encode()):
+                return RequestError("invalid API key", 401, "authentication_error")
+            return None
+        # Without a key only local clients are served. A web page that reaches 127.0.0.1 through
+        # DNS rebinding sends its own site's name as Host, and a browser sends the page's Origin.
+        origin = self.headers.get("origin")
+        if urlsplit("//" + self.headers.get("host", "")).hostname not in LOOPBACK or (
+            origin is not None and urlsplit(origin).hostname not in LOOPBACK
+        ):
+            return RequestError("only local clients may use this server without an API key", 403, "permission_error")
+        return None
+
     def do_GET(self):
         self.request_id = "req_" + secrets.token_hex(12)
-        self._record(method="GET", status=404)
-        self._error(404, "not_found_error", f"no route for GET {self.path.split('?')[0]}")
+        refusal = self._refusal() or RequestError(f"no route for GET {self.path.split('?')[0]}", 404, "not_found_error")
+        self._record(method="GET", status=refusal.status)
+        self._error(refusal.status, refusal.kind, str(refusal))
 
     def do_POST(self):
         self.request_id, self.wrote_headers, self.sse = "req_" + secrets.token_hex(12), False, False
@@ -990,7 +1012,16 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0].rstrip("/")
         status = 200
         try:
-            length = int(self.headers.get("content-length") or 0)
+            if refusal := self._refusal():
+                raise refusal
+            if self.headers.get_content_type() != "application/json":
+                raise RequestError("content-type must be application/json", 415)
+            try:
+                length = int(self.headers.get("content-length") or 0)
+            except ValueError:
+                raise RequestError("invalid content-length") from None
+            if length > MAX_BODY:
+                raise RequestError(f"request body over {MAX_BODY} bytes", 413, "request_too_large")
             try:
                 body = json.loads(self.rfile.read(length) or b"null")
             except json.JSONDecodeError as e:
@@ -1007,6 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
         except RequestError as e:
             status = e.status
             self.stats["error"] = str(e)[:200]
+            self.close_connection = True  # the body may be unread
             self._error(e.status, e.kind, str(e))
         except (BrokenPipeError, ConnectionResetError):
             status = "disconnected"
@@ -1212,6 +1244,7 @@ def serve(args, make_engine=None) -> ThreadingHTTPServer:
     server.model_name, server.verbose = Path(args.model_dir).name, args.verbose
     server.think_budget = getattr(args, "think_budget", 0)
     server.default_effort = getattr(args, "default_effort", None)
+    server.api_key = getattr(args, "api_key", None)
     log = getattr(args, "log", None)
     server.log, server.log_lock = (open(log, "a") if log else None), threading.Lock()
     return server
@@ -1234,6 +1267,9 @@ def main(argv=None):
                    help="the draft head scores its guesses with the main lm_head requantized to these bits when the "
                         "main one has more (0: the main lm_head itself); emitted tokens always use the main lm_head")
     p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--api-key", default=os.environ.get("BREAKAWAY_API_KEY"),
+                   help="require this key in x-api-key or Authorization: Bearer (default: $BREAKAWAY_API_KEY); "
+                        "needed to listen on an address other than localhost")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--max-len", type=int, default=65536, help="context length, in tokens (the quality bar checks to 64K)")
     # 8, not 16: snapshots are ~99 MB each with the head's (mem-ab3.log), and with two slots
@@ -1267,6 +1303,8 @@ def main(argv=None):
                         "to a snapshot that fits (0: no cap)")
     p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)
+    if args.host not in LOOPBACK and not args.api_key:
+        p.error(f"--host {args.host} would expose the server without a key: set --api-key or BREAKAWAY_API_KEY")
     if args.slot_lens:
         args.max_len = max(args.slot_lens)  # requests are checked against the longest slot
     t0 = time.perf_counter()

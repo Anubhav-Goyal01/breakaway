@@ -981,6 +981,74 @@ def _fake_server(qwen4_path, engine):
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
+def _bare_server(api_key=None):
+    """The HTTP layer alone, without a model: refused requests never get past it."""
+    from http.server import ThreadingHTTPServer
+
+    from breakaway.server import Handler
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads, srv.verbose, srv.log, srv.api_key = True, False, None, api_key
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def _status(srv, headers, body=b"{}"):
+    """The status of a POST to a path with no route: 404 means the request got through."""
+    import http.client
+
+    conn = http.client.HTTPConnection(*srv.server_address, timeout=10)
+    conn.request("POST", "/v1/none", body, {"content-type": "application/json", **headers})
+    return conn.getresponse().status
+
+
+def test_a_web_page_reaching_the_server_by_another_name_is_refused():
+    srv = _bare_server()
+    port = srv.server_address[1]
+    try:
+        assert _status(srv, {"host": "attacker.example"}) == 403
+        assert _status(srv, {"host": f"127.0.0.1:{port}", "origin": "https://attacker.example"}) == 403
+        assert _status(srv, {"host": f"127.0.0.1:{port}", "origin": "null"}) == 403
+        for host in (f"127.0.0.1:{port}", "localhost", f"[::1]:{port}"):
+            assert _status(srv, {"host": host}) == 404
+        assert _status(srv, {"host": "localhost", "origin": "http://localhost:3000"}) == 404
+    finally:
+        srv.shutdown()
+
+
+def test_only_json_bodies_within_the_size_limit_are_read():
+    from breakaway.server import MAX_BODY
+
+    srv = _bare_server()
+    try:
+        assert _status(srv, {"content-type": "text/plain"}) == 415
+        assert _status(srv, {"content-length": str(MAX_BODY + 1)}, body=b"") == 413
+        assert _status(srv, {"content-type": "application/json; charset=utf-8"}) == 404
+    finally:
+        srv.shutdown()
+
+
+def test_with_an_api_key_every_request_must_carry_it():
+    srv = _bare_server(api_key="k3y")
+    try:
+        assert _status(srv, {}) == 401
+        assert _status(srv, {"x-api-key": "wrong"}) == 401
+        assert _status(srv, {"x-api-key": "k3y"}) == 404
+        assert _status(srv, {"authorization": "Bearer k3y"}) == 404
+        assert _status(srv, {"x-api-key": "k3y", "host": "mac.lan:8080"}) == 404  # any name, once the key is right
+    finally:
+        srv.shutdown()
+
+
+def test_listening_beyond_this_machine_needs_an_api_key(monkeypatch):
+    from breakaway.server import main
+
+    monkeypatch.delenv("BREAKAWAY_API_KEY", raising=False)
+    with pytest.raises(SystemExit) as e:
+        main(["models/none", "--host", "0.0.0.0"])
+    assert e.value.code == 2
+
+
 SHORT = {"model": "qwen4", "max_tokens": 16, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]}
 
 
@@ -1019,7 +1087,7 @@ def test_a_client_gone_during_prefill_cancels_it_and_the_next_request_runs(chat,
     try:
         body = json.dumps(SHORT).encode()  # not streamed: nothing is written to the client until the reply is done
         s = socket.create_connection(srv.server_address)
-        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n"
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
                   b"content-length: %d\r\n\r\n%s" % (len(body), body))
         time.sleep(0.5)  # the job is in its (held) prefill
         s.close()
@@ -1044,7 +1112,7 @@ def test_a_client_gone_while_tokens_flow_stops_the_reply(chat, qwen4_path):
     try:
         body = json.dumps(dict(SHORT, max_tokens=4000)).encode()
         s = socket.create_connection(srv.server_address)
-        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n"
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n"
                   b"content-length: %d\r\n\r\n%s" % (len(body), body))
         time.sleep(1.0)  # tokens flowing
         s.close()
