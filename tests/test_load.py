@@ -13,7 +13,7 @@ _EVICTS = pytest.mark.skipif(sys.platform != "darwin", reason="msync(MS_INVALIDA
 
 
 def test_strict_load(qwen4_path):
-    model = load(qwen4_path, lazy=True)  # names and shapes only: a second 20 GB copy next to the pair swaps
+    model = load(qwen4_path, lazy=True)  # names and shapes only: no second copy of the weights
     params = dict(tree_flatten(model.parameters()))
     assert len(params) == 2271
 
@@ -51,8 +51,8 @@ def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
     """The default load maps host tables from the file (breakaway.tables); the test
     pair keeps them in memory, and nothing else differs between the two. So: every
     table, mapped, gives the same rows as in memory, through the model's own CPU
-    gather (first, last and 4,096 spread rows), bit for bit. One shard at a time: a
-    whole mapped second instance next to the 31 GB pair pushed the machine into swap."""
+    gather (first, last and 4,096 spread rows), bit for bit. One shard at a time, so no
+    whole second instance sits beside the pair."""
     import gc
 
     import mlx.core as mx

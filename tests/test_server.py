@@ -37,9 +37,7 @@ def test_requests_map_to_template_messages():
 
 
 def test_mid_conversation_system_messages_are_their_own_turns():
-    """Claude Code sends role "system" messages inside messages. Each becomes a system
-    turn where it sits, as Qwen's encoder and Ollama render it, never text in a user
-    turn (render-diff-1a #1)."""
+    """A role "system" message inside messages becomes a system turn where it sits, as Qwen's encoder renders it."""
     chat, _ = to_chat({"messages": [
         {"role": "user", "content": "hi"},
         {"role": "system", "content": [{"type": "text", "text": "Be terse."}]},
@@ -287,7 +285,7 @@ def server(qwen4, head, qwen4_path):
     srv = serve(args, make_engine=lambda: Engine(qwen4, head, 8192))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
-    stop(srv)  # the worker and its two-slot engine too, not only the HTTP side (F9)
+    stop(srv)  # the worker and its two-slot engine too, not only the HTTP side
 
 
 def _post(url, body):
@@ -639,9 +637,8 @@ def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat
     """thinking.budget_tokens: after that many thinking tokens the server feeds
     Qwen's early-exit text and "</think>" itself, and the model answers. Which
     answer is not pinned: right after the forced close the first answer token is a
-    near-tie (top four within ~1 logit), and prefill vs decode of the same text
-    alone moves logits by up to 4.6 there (budget-logits.log), so token identity
-    with any reference tests rounding. Engine.resume's state is tested below."""
+    near-tie, where prefill and decode of the same text round differently, so token
+    identity with any reference would test rounding. Engine.resume's state is tested below."""
     budget = 48
     body = {"model": "qwen4", "max_tokens": 160, "temperature": 0, "thinking": {"type": "enabled", "budget_tokens": budget},
             "messages": [{"role": "user", "content": "Is 391 a prime number? Think it through."}]}
@@ -684,8 +681,7 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
 
     ids = eval_ids()[:700]
     engine = Engine(qwen4, head, max_len=4096)
-    # 90 tokens: greedy's top-2 margin is 0.125 at token 98 and 0.0 at 100 (margin98.log),
-    # where the order of rounds alone can flip the pick; up to 90 nothing after the cut is that close.
+    # Up to 90 tokens no pick after the cut is a near tie that the order of rounds could flip.
     N = 90
     s, _ = engine.start(ids, N, 0.0, 0, 1.0, 0)
     whole = list(s)
@@ -712,7 +708,7 @@ def test_resume_feeds_the_live_cache_and_goes_on_exactly(qwen4, head, qwen4_path
 
 
 def test_resume_without_the_head_goes_on_exactly(qwen4_with):
-    """F28: a plain stream (no --mtp) closed early has already fed its last token, so a
+    """A plain stream (no --mtp) closed early has already fed its last token, so a
     resume after a thinking cut must not feed it again. Exact short calls, so the resumed
     run is the uninterrupted one token for token. Fed 1 and 3: the server feeds the close
     of thinking; with nothing fed the cache can't go on (it reports None: reread)."""
@@ -886,8 +882,7 @@ def test_a_rewind_stays_in_its_slot(qwen4, head):
 
 
 def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4, head, monkeypatch):
-    """long4's pattern, scaled down (requests-long4.jsonl: the conversation at 65-72K,
-    a subagent from 9.8K to 42.7K, then the conversation again). With slots of equal
+    """A long conversation, a growing subagent, then the conversation again. With slots of equal
     length the subagent never leaves its own slot; when the rows of both pass
     held_cap, the conversation's slot gives back rows down to its longest snapshot
     that fits, keeps its pin, and the conversation's next turn starts from there
@@ -1103,9 +1098,7 @@ def test_a_client_gone_during_prefill_cancels_it_and_the_next_request_runs(chat,
 
 
 def test_a_client_gone_while_tokens_flow_stops_the_reply(chat, qwen4_path):
-    """F26: a non-streamed request whose client leaves mid-reply, while a token arrives every
-    20 ms (so the event queue is never idle for the old 1 s wait), is cancelled within about
-    the handler's check interval, not after max_tokens; the next request then runs."""
+    """A non-streamed request whose client leaves while tokens keep arriving is cancelled within the check interval."""
     import socket
     import time
 
@@ -1141,8 +1134,7 @@ def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
 
 
 def test_a_request_cancelled_while_queued_leaves_the_engine_as_it_was(qwen4, head, chat):
-    """F27: a job whose client left while it waited in the queue changes nothing: no slot
-    chosen, no restore, the warm conversation's snapshots and rows kept."""
+    """A job whose client left while it was queued changes nothing in the warm conversation's slot."""
     from breakaway.server import Engine
 
     engine = Engine(qwen4, head, 4096, chunk=256, slots=1)

@@ -57,8 +57,8 @@ def test_twin_exact(plain_reference, plain_ours, name):
     pos = 0
     for n in CALLS[name]:
         x = ids[:, pos : pos + n]
-        # One model at a time, the reference's logits parked on disk: next to the
-        # 31 GB pair, both 2,304-token plain prompt passes at once swapped.
+        # One model at a time, the reference's logits parked on disk, so two prompt passes
+        # never sit beside the pair at once.
         a = _to_disk(ref_step(x))
         mx.clear_cache()
         b = step(x)

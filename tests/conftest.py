@@ -120,10 +120,7 @@ def qwen4_with(pair, qwen4_path):
 
 
 def pytest_configure(config):
-    """Keep at most 0.5 GB of freed buffers for reuse (MLX's default is ~38 GB here).
-    Next to the 31 GB pair only ~6 GB is free, and the reference's 2,304-token prompt
-    pass swapped with the default; with 0.5 GB it peaks at 1.5 GB free, no swap.
-    Changes no result: which freed buffer gets reused, not what is computed."""
+    """Keep at most 0.5 GB of freed buffers, so the reference's prompt pass fits beside the pair; no result changes."""
     import mlx.core as mx
 
     mx.set_cache_limit(512 * 1024**2)
@@ -131,8 +128,7 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def _free_buffer_cache():
-    """Hand MLX's cache of freed buffers back after each test. Kept, buffers from
-    earlier tests stack on the 31 GB pair and the next big prompt pass swaps."""
+    """Hand MLX's freed buffers back after each test, so they don't pile up beside the pair."""
     yield
     import gc
 

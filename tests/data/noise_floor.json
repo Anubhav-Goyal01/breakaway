@@ -126,7 +126,7 @@
       "kl_mean": 2,
       "kl_p99": 2
     },
-    "set": "2026-12-11, from the calibration below, after Phase 1 (commit eb8f0ba) and before any Phase 2 change or custom kernel",
+    "set": "from the calibration below, before any custom kernel",
     "why": "Correct variants (compiled parts, fp32 activations, unsorted experts, explicit fp32 attention) reach at most 1.15x floor top-1 disagreement, 1.51x perplexity diff, 1.0x KL mean, 1.0x KL p99. The mildest planted bug (top-7 experts) reaches 2.08x disagreement, 2.44x perplexity diff, 3.76x KL mean, 3.41x KL p99. 2x sits in the gap for the perplexity and KL numbers; 2x disagreement would sit 6 positions from top-7, so top-1 uses 1.5x. The bar reliably catches bugs at least as large as dropping 1 of 8 experts. Smaller bugs (one layer, long-context-only) are within its noise, so every new kernel must pass its per-part test first; the bar is the backstop, not the main check."
   }
 }

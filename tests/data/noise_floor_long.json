@@ -81,6 +81,6 @@
     "why": "the main bar's multiples (tests/data/noise_floor.json): top-1 and KL on the pooled floor, perplexity on each window's floor (pooled perplexity cancels across windows)"
   },
   "refrozen": [
-    "2026-12-12: perplexity per window; pooled perplexity cancels across windows"
+    "perplexity per window; pooled perplexity cancels across windows"
   ]
 }

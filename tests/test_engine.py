@@ -26,7 +26,7 @@ def _decode(model, ids, prompt, steps, max_len=512):
     out = [model.forward(ids[:, :prompt], cache)[:, -1:]]
     for t in range(prompt, prompt + steps):
         out.append(model.forward(ids[:, t : t + 1], cache))
-        mx.eval(out[-1])  # one graph per step: 160 steps in one graph swapped a 48 GB machine
+        mx.eval(out[-1])  # one graph per step: one graph for all steps holds every step's memory
     out = mx.concatenate(out, axis=1)
     mx.eval(out)
     return out, cache
@@ -232,7 +232,7 @@ def test_decode_memory_stays_bounded(qwen4, ids):
 def test_prompt_memory_does_not_grow_with_length(qwen4, ids):
     """Through engine.prefill (chunks of 512), the prompt pass's memory high-water mark
     must not grow with prompt length: 4,096 tokens may use at most 25% more than
-    1,024. (In one call it grows ~1 MB per token: 2,048 tokens took 2.2 GB.)"""
+    1,024."""
     from breakaway.engine import prefill
 
     text = ids[0].tolist()

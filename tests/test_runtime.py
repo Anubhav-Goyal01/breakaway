@@ -153,8 +153,7 @@ def test_growth_keeps_only_current_compiled_steps():
 
 
 def test_growth_keeps_the_steps_other_caches_use():
-    """F29: one slot's cache growing leaves the compiled steps of the capacity another
-    live cache still has (no retrace for it); they go once no cache has it."""
+    """A growing cache keeps the compiled steps another live cache still uses, until none does."""
     import gc
 
     model = _grown(4)

@@ -68,8 +68,8 @@ def main():
         "kernels_on_repeat": quality(kernels, again, ids),
     }
     if out.parent != DATA:
-        # Another checkpoint: its bar is the main bar's frozen multiples (set 2026-12-11 by
-        # tools/calibrate_bar.py on the uniform 4-bit file) applied to its own floor.
+        # Another checkpoint: its bar is the main bar's frozen multiples (tools/calibrate_bar.py)
+        # applied to its own floor.
         m = json.loads((DATA / "noise_floor.json").read_text())["bar"]["multiples_of_floor"]
         f = floor["floor"]
         floor["bar"] = {

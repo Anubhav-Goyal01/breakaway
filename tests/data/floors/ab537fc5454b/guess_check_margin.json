@@ -22,7 +22,7 @@
   },
   "allowed_margin": 1.75,
   "why": "2x the largest margin that flipped in this checkpoint's floor, the rule tests/data/guess_check_margin.json uses.",
-  "measured_on": "floor: 2026-12-14, margin_floor.py on this checkpoint (runs/2026-12-14/port/tonight.log)",
+  "measured_on": "floor: this checkpoint, mlx 0.32.5, mlx-lm 7b35ab5",
   "windows": [
     [
       2116,

@@ -23,8 +23,7 @@ def exact(qwen4_with):
 
 
 def test_an_instance_on_shared_weights_runs_every_stack(exact, qwen4):
-    """F15: the exact-mode instance holds every stack the served model holds, attention's
-    (q, k, v and the indexer's projection) included, so the tests run the served paths."""
+    """The exact-mode instance holds every stack the served model holds, so the tests run the served paths."""
     from .conftest import assert_same_stacks, layer_stacks
 
     assert_same_stacks(exact, qwen4)
@@ -255,7 +254,7 @@ def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mt
     stream.close()
     assert got == plain[:k]
     assert cache.position == prompt.shape[1] + k - 1
-    if depth != 1:  # every row but the pending one (depth 1 can lose one: see PROGRESS 12-15, close after a bonus)
+    if depth != 1:  # every row but the pending one; depth 1 closed after a bonus can lose one
         assert head_cache.position == cache.position - 1
     snap = exact.snapshot(cache)
     assert list(greedy_stream(exact, mx.array([[got[-1]]]), cache, n=8)) == plain[k : k + 8]

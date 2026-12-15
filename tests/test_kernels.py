@@ -287,9 +287,7 @@ def test_route_is_the_separate_ops(rows, ties, compiled):
 
 @pytest.mark.parametrize("row", ["all_nan", "all_neg_inf", "some_nan"])
 def test_route_never_picks_an_expert_past_the_weights(row):
-    """F22: a NaN or -inf router row (a NaN hidden state) still gives 8 distinct experts
-    below 256, the ids the fused MoE kernels read weights at. Some NaN scores: the top 8
-    of the rest, NaN counted as -inf."""
+    """A NaN or -inf router row still gives 8 distinct expert ids below 256, NaN counted as -inf."""
     from breakaway.kernels.router import route
 
     mx.random.seed(45)

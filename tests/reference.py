@@ -22,11 +22,7 @@ def eval_ids(name: str = "eval_ids.json") -> list[int]:
 
 
 def floor_dir(model_dir) -> Path:
-    """Where a checkpoint's frozen floors and limits live (noise_floor*.json,
-    part_limits.json, guess_check_margin.json). The uniform 4-bit file's are in
-    tests/data, as measured on 12-11; a file quantized otherwise has its own in
-    tests/data/floors/<its quantization's hash>, measured once by the same tools
-    (tools/measure_*), its bar the main bar's frozen multiples of its own floor."""
+    """A checkpoint's frozen floors and limits: tests/data, or tests/data/floors/<quantization hash>."""
     import hashlib
 
     raw = json.loads((Path(model_dir) / "config.json").read_text())
@@ -43,8 +39,7 @@ def load_pair(model_dir):
     Ours loads first (breakaway.load reads in pieces and drops each piece's file
     pages); the reference is then built lazily on our arrays. Tables are in memory
     here (map_host=False): the reference gathers table rows on the GPU, which makes a
-    mapped table wholly resident (+11.5 GB wired), so a mapped pair is larger, not
-    smaller. The mapped default is checked against this pair bit for bit
+    mapped table wholly resident, so a mapped pair is larger, not smaller. The mapped default is checked against this pair bit for bit
     (tests/test_load.py).
     """
     from mlx_lm import load as load_reference
@@ -54,8 +49,7 @@ def load_pair(model_dir):
     ours = load(model_dir, map_host=False)
     ref, tokenizer = load_reference(str(model_dir), lazy=True)
     ref.load_weights(tree_flatten(ours.parameters()), strict=True)
-    # Make the weights resident on the GPU in small steps before any test sends a
-    # 2,000-token call: a first big call doing it at once swapped near the limit.
+    # Make the weights resident in small steps before any test sends a long call.
     from breakaway.engine import prefill
 
     warm = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2048])[None]
@@ -67,8 +61,7 @@ def load_pair(model_dir):
 def _evaluated_every(n: int):
     """The reference's plain delta-rule loop (mlx_lm.layers.recurrent.gated_delta_ops),
     same ops in the same order, evaluated every n tokens. Left as one lazy graph, a
-    2,304-token prompt holds every step's state at once (6.7 GB above the weights,
-    measured), which next to the 31 GB pair pushed a 48 GB machine into swap.
+    long prompt holds every step's state at once.
     Evaluation points do not change any value; the twin test checks it bit for bit."""
     from mlx_lm.layers import recurrent
 
@@ -138,8 +131,7 @@ ROWS = 128  # positions per piece when scoring: keeps temporaries ~0.1 GB at a 2
 
 def _disk_rows(T: int, V: int) -> np.memmap:
     """A (T, V) float32 array in a temporary file (removed when the array is): its
-    pages are file pages the OS can drop under pressure instead of swapping. Two
-    full sets of log-probabilities next to the 31 GB pair swapped a 48 GB machine."""
+    pages are file pages the OS can drop under pressure instead of swapping."""
     with tempfile.NamedTemporaryFile(prefix="logprobs-", suffix=".f32") as f:
         return np.memmap(f.name, dtype=np.float32, mode="w+", shape=(T, V))
 
@@ -259,7 +251,7 @@ def _quality(a, b, target: mx.array) -> dict:
 # checkpoint by tools/freeze_reference.py (load_pair, kernels on, the helpers above), so
 # the quality tests load only our model. Full-vocab float32, the exact arrays the tests
 # would compute live: a drop-in for the live base, not an approximation. The arrays
-# (~4 GB) live outside git under REFERENCE_DIR/<weights key>; the committed record
+# live outside git under REFERENCE_DIR/<weights key>; the committed record
 # (floor_dir/frozen_reference.json) holds each array's sha256 and shape and what made it.
 # The weights key hashes the weight files' bytes: floor_dir keys on the quantization only,
 # and two checkpoints quantized alike must not share a reference.
