@@ -60,9 +60,11 @@ To put the model somewhere else, set `BREAKAWAY_MODEL_DIR` and keep it set for e
 (`--model-dir` before the command does the same for one run). The download still lands in the
 Hugging Face cache in your home folder first, so that disk needs the 34.5 GB too.
 
-On a machine that isn't an Apple Silicon Mac, or a Mac with less than 32 GB, `setup`, `serve` and
-`claude` stop with a message before anything is downloaded. Between 32 and 48 GB they run with a
-warning, and may swap and run slowly until 32 GB support is ready.
+MLX needs an Apple Silicon Mac with macOS 14 or later, so on an Intel Mac or an older macOS the
+install itself fails. breakaway has only been tested on macOS 27.2. On any other machine, or a Mac
+with less than 32 GB, `setup`, `serve` and `claude` stop with a message before anything is
+downloaded. Between 32 and 48 GB they run with a warning, and may swap and run slowly until 32 GB
+support is ready.
 
 ## Use it with Claude Code
 
@@ -137,48 +139,35 @@ The options you are most likely to change (`breakaway serve --help` lists all of
 
 ## Speed
 
-[TWO TABLES, filled from release-next.log (MLX engines) and three-engines9.log (GGUF engines) with
-release_table.py.]
-
-Measured on 16 December 2026 on an M5 Pro with 48 GB of memory, macOS 27.2, breakaway [sha]. Each
+Measured on 16 December 2026 on an M5 Pro with 48 GB of memory, macOS 27.2, breakaway 3a4b968. Each
 engine ran through its own server, with thinking off and 500 tokens generated per request. The
 prompts were about 2,650 and 32,560 tokens. Engines took turns, with the order reversed each round
-and a 20-second rest before each timed request. Each number is the median of the [3N] timed requests
-from [N] rounds. Each run of the benchmark sends one untimed request first, and the first round
-isn't counted.
+and a 20-second rest before each timed request. Each run of the benchmark sends one untimed request
+first, and the first round isn't counted. Each number is the median of the timed requests from the
+other rounds: 6 per cell in the first table, [3] in the second.
 
 **On the same weights file**
 ([unsloth/Qwen4-35B-A3B-MLX-4bit](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit), revision
-ee9d210). Tokens per second while generating:
+ee9d210). Tokens per second while generating, then seconds to the first token with greedy decoding:
 
-| | 2.6K, greedy | 2.6K, sampled | 32K, greedy | 32K, sampled |
-|---|---|---|---|---|
-| breakaway | | | | |
-| breakaway `--no-mtp` | | | | |
-| oMLX 0.8.5, MTP on | | | | |
-| oMLX 0.8.5, MTP off | | | | |
-| mlx-lm 7b35ab5 | | | ran out of memory | ran out of memory |
+| | 2.6K, greedy | 2.6K, sampled | 32K, greedy | 32K, sampled | First token, 2.6K | First token, 32K |
+|---|---|---|---|---|---|---|
+| breakaway | 82.4 | 80.7 | 75.6 | 76.8 | 1.28 | 16.2 |
+| breakaway `--no-mtp` | 58.1 | 60.0 | 59.1 | 58.8 | 1.27 | 15.5 |
+| oMLX 0.8.5, MTP on | 85.9 | 91.8 | 75.3 | 79.5 | 1.22 | 14.3 |
+| oMLX 0.8.5, MTP off | 67.2 | 67.4 | 63.0 | 63.0 | 1.20 | 13.7 |
+| mlx-lm 7b35ab5 | 49.5 | 49.5 | ran out of memory | ran out of memory | 2.11 | ran out of memory |
 
 **Against GGUF engines, each on its own 4-bit file** of the same model (Ollama:
 `qwen4:35b-a3b-q4_K_M`; Strata: Unsloth's UD-Q4_K_XL). This compares the file and the engine
-together. Tokens per second while generating:
+together. Same columns:
 
-| | 2.6K, greedy | 2.6K, sampled | 32K, greedy | 32K, sampled |
-|---|---|---|---|---|
-| breakaway | | | | |
-| Ollama 0.40.21 | | | | |
-| Ollama 0.40.21, draft off | | | | |
-| Strata 0.2.29, MTP on | | | | |
-
-Seconds to the first token, greedy:
-
-| | 2.6K | 32K |
-|---|---|---|
-| breakaway | | |
-| oMLX 0.8.5, MTP on | | |
-| Ollama 0.40.21 | | |
-| Strata 0.2.29, MTP on | | |
-| mlx-lm 7b35ab5 | | ran out of memory |
+| | 2.6K, greedy | 2.6K, sampled | 32K, greedy | 32K, sampled | First token, 2.6K | First token, 32K |
+|---|---|---|---|---|---|---|
+| breakaway | | | | | | |
+| Ollama 0.40.21 | | | | | | |
+| Ollama 0.40.21, draft off | | | | | | |
+| Strata 0.2.29, MTP on | | | | | | |
 
 - Sampled requests set temperature 1.0, top-p 0.95 and top-k 20; greedy ones set temperature 0.
   Claude Code's requests are sampled.
