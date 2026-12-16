@@ -1301,6 +1301,21 @@ def test_listening_beyond_this_machine_needs_an_api_key(monkeypatch):
     assert e.value.code == 2
 
 
+def test_serving_on_a_used_port_says_so_before_loading_the_model(monkeypatch):
+    import socket
+
+    from breakaway import server
+
+    monkeypatch.setattr(server, "load_engine", lambda args: pytest.fail("loaded the model"))
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen()
+        port = held.getsockname()[1]
+        with pytest.raises(SystemExit) as e:
+            server.main(["models/none", "--port", str(port)])
+    assert e.value.code == f"port {port} is already in use: is breakaway already running? Pass --port to use another"
+
+
 SHORT = {
     "model": "qwen4",
     "max_tokens": 16,

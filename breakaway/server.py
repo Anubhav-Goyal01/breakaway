@@ -5,6 +5,7 @@ on the thread whose stream built it. A prefix cache keeps snapshots of earlier p
 so a follow-up request feeds only what is new. usage: python -m breakaway.server MODEL_DIR [--mtp]"""
 
 import argparse
+import errno
 import json
 import os
 import queue
@@ -562,6 +563,19 @@ def stop(server, timeout: float = 60.0) -> None:
     server.worker.join(timeout)
 
 
+def port_free(host: str, port: int) -> bool:
+    """Whether the server could listen there, checked before the model loads."""
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as the server's own bind
+        try:
+            s.bind((host, port))
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                return False
+            raise
+    return True
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--version", action="version", version=f"breakaway {__version__}")
@@ -654,6 +668,8 @@ def main(argv=None):
         p.error(f"--host {args.host} would expose the server without a key: set --api-key or BREAKAWAY_API_KEY")
     if args.slot_lens:
         args.max_len = max(args.slot_lens)  # requests are checked against the longest slot
+    if not port_free(args.host, args.port):
+        sys.exit(f"port {args.port} is already in use: is breakaway already running? Pass --port to use another")
     t0 = time.perf_counter()
     server = serve(args)
     print(
