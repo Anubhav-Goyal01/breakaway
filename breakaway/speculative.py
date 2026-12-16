@@ -134,7 +134,8 @@ def _step_after(model, cache, y, pick):
 def greedy_stream(model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None):
     """Plain greedy decoding, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
-    y = mx.argmax(prefill(model, prompt, cache, chunk)[:, -1], axis=-1)[:, None]
+    y = mx.argmax(prefill(model, prompt, cache, chunk, wait=False)[:, -1], axis=-1)[:, None]
+    mx.async_eval(y)  # runs while the next step is built
     emitted = 0
     while n is None or emitted < n:
         if n is not None and emitted + 1 == n:  # the last token: nothing to queue
@@ -162,9 +163,10 @@ def sample_stream(
     """Plain sampling, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
     key = mx.random.key(seed)
-    last = prefill(model, prompt, cache, chunk)
+    last = prefill(model, prompt, cache, chunk, wait=False)
     key, k = mx.random.split(key)
     y = draw_candidate(*candidates(last[:, -1], sampling), k)[:, None]
+    mx.async_eval(y)  # runs while the next step is built
     emitted = 0
     while n is None or emitted < n:
         if n is not None and emitted + 1 == n:

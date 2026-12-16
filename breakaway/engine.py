@@ -47,13 +47,19 @@ class LanguageModel(Protocol):
 PREFILL_CHUNK = 2048
 
 
-def prefill(model: LanguageModel, tokens: mx.array, cache: Cache, chunk: int = PREFILL_CHUNK) -> mx.array:
-    """Run a prompt (1, S) in chunks to bound peak memory; return the last position's logits (1, 1, vocab)."""
+def prefill(
+    model: LanguageModel, tokens: mx.array, cache: Cache, chunk: int = PREFILL_CHUNK, wait: bool = True
+) -> mx.array:
+    """Run a prompt (1, S) in chunks to bound peak memory; return the last position's logits (1, 1, vocab).
+    wait=False: the last chunk is dispatched but not waited for."""
     if chunk < 1:
         raise ValueError("chunk must be at least 1")
     S = tokens.shape[1]
     last = None
     for start in range(0, S, chunk):
         last = model.forward(tokens[:, start : start + chunk], cache, last_logits=True)[:, -1:]
-        mx.eval(last)  # left lazy, every chunk's activations would be alive at once
+        if wait or start + chunk < S:
+            mx.eval(last)  # left lazy, every chunk's activations would be alive at once
+        else:
+            mx.async_eval(last)
     return last
