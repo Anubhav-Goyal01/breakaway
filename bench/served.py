@@ -1,9 +1,9 @@
 """Served speed: time to first token and decode speed of any running server, breakaway or not.
 
-Sends the same request to an Anthropic /v1/messages or OpenAI /v1/chat/completions endpoint: the
+Sends the same request to an Anthropic /v1/messages, OpenAI /v1/chat/completions or Ollama /api/chat endpoint: the
 first --chars characters of tests/data/long_eval_text.txt, a fresh first line so no prompt cache
 helps, up to --max-tokens out, greedy or sampled, thinking set explicitly. One JSON line per run,
-then medians. usage: python bench/served.py LABEL BASE_URL MODEL [--api openai] [--sampled] [--thinking on] [--idle 20]
+then medians. usage: python bench/served.py LABEL BASE_URL MODEL [--api openai|ollama] [--options JSON] [--sampled] [--thinking on] [--idle 20]
 """
 
 import argparse
@@ -33,7 +33,16 @@ def run(args) -> dict:
         "messages": [{"role": "user", "content": prompt}],
     }
     think = args.thinking == "on"
-    if args.api == "openai":
+    if args.api == "ollama":
+        body = {
+            "model": args.model,
+            "stream": True,
+            "think": think,
+            "messages": body["messages"],
+            "options": {**sampling, "num_predict": args.max_tokens, **json.loads(args.options)},
+        }
+        path, headers = "/api/chat", {}
+    elif args.api == "openai":
         body["stream_options"] = {"include_usage": True}
         body["chat_template_kwargs"] = {"enable_thinking": think}
         path, headers = "/v1/chat/completions", {"authorization": "Bearer local"}
@@ -50,10 +59,19 @@ def run(args) -> dict:
     with urllib.request.urlopen(req, timeout=1800) as r:
         for raw in r:
             line = raw.decode().strip()
-            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+            if args.api != "ollama":
+                if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                    continue
+                line = line[5:]
+            elif not line:
                 continue
-            event = json.loads(line[5:])
-            if args.api == "openai":
+            event = json.loads(line)
+            if args.api == "ollama":
+                if event.get("done"):
+                    prompt_tokens, out_tokens = event.get("prompt_eval_count"), event.get("eval_count")
+                message = event.get("message") or {}
+                got = bool(message.get("content") or message.get("thinking"))
+            elif args.api == "openai":
                 usage = event.get("usage") or {}
                 prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
                 out_tokens = usage.get("completion_tokens", out_tokens)
@@ -97,7 +115,8 @@ def main():
     p.add_argument("label")
     p.add_argument("base_url")
     p.add_argument("model")
-    p.add_argument("--api", choices=["anthropic", "openai"], default="anthropic")
+    p.add_argument("--api", choices=["anthropic", "openai", "ollama"], default="anthropic")
+    p.add_argument("--options", default="{}", help="with --api ollama: JSON merged into the request's options")
     p.add_argument("--chars", type=int, default=7600, help="prompt length: 7,600 is about 2K tokens, 100,000 about 32K")
     p.add_argument("--max-tokens", type=int, default=500)
     p.add_argument("--sampled", action="store_true", help="temperature 1.0, top_k 20, top_p 0.95 instead of greedy")
