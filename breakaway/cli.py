@@ -18,7 +18,8 @@ from breakaway import __version__
 
 STATE = Path.home() / ".breakaway"
 MODEL_DIR = Path(os.environ.get("BREAKAWAY_MODEL_DIR", STATE / "qwen4"))
-ISSUES = "https://github.com/Anubhav-Goyal01/breakaway/issues/new"
+REPO = "Anubhav-Goyal01/breakaway"
+ISSUES = f"https://github.com/{REPO}/issues/new"
 CONTEXT = 65536
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",
@@ -220,6 +221,12 @@ def report(**facts) -> str:
     return f"To report a problem, open {ISSUES}?{query}"
 
 
+def home_relative(path) -> str:
+    """The path with the home folder as ~, so a pasted report doesn't name the account."""
+    path, home = str(path), str(Path.home())
+    return "~" + path[len(home) :] if path == home or path.startswith(home + os.sep) else path
+
+
 def doctor(args) -> None:
     import mlx.core as mx
 
@@ -233,9 +240,9 @@ def doctor(args) -> None:
         "Mac": f"{chip}, {memory:.0f} GB, macOS {platform.mac_ver()[0]}",
         "MLX": mx.__version__,
         "Python": platform.python_version(),
-        "model": f"{args.model_dir} ({'ready' if not missing else 'missing ' + ', '.join(missing)})",
+        "model": f"{home_relative(args.model_dir)} ({'ready' if not missing else 'missing ' + ', '.join(missing)})",
         "free disk": f"{disk:.0f} GB",
-        "Claude Code": shutil.which("claude") or "not found",
+        "Claude Code": home_relative(shutil.which("claude") or "not found"),
     }
     for name, value in facts.items():
         print(f"{name:12} {value}")
@@ -243,6 +250,11 @@ def doctor(args) -> None:
     if error or warning:
         print(f"\n{error or warning}")
     print(f"\n{report(mac=facts['Mac'])}")
+    print(
+        "With the GitHub CLI signed in, Claude Code can file it for you: "
+        f'gh issue create --repo {REPO} --title "<one line>" '
+        '--body "<this output, the command you ran and what it printed>"'
+    )
 
 
 def main(argv=None) -> None:

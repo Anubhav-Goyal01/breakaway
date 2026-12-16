@@ -190,3 +190,18 @@ def test_the_server_stops_only_when_the_last_session_leaves(monkeypatch, tmp_pat
         assert not any(cli.sessions(8123).iterdir())
     finally:
         other.kill()
+
+
+def test_doctor_gives_a_report_link_and_a_filing_command_without_the_account_name(monkeypatch, tmp_path, capsys):
+    import types
+
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(tmp_path / ".local" / "bin" / "claude"))
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="Apple M5 Pro"))
+    cli.main(["--model-dir", str(tmp_path / ".breakaway" / "qwen4"), "doctor"])
+    out = capsys.readouterr().out
+    assert str(tmp_path) not in out
+    assert "~/.breakaway/qwen4 (missing" in out and "~/.local/bin/claude" in out
+    assert f"version={cli.__version__}" in out and "mac=Apple+M5+Pro%2C+48+GB" in out
+    assert "gh issue create --repo Anubhav-Goyal01/breakaway --title" in out
