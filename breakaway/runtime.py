@@ -359,6 +359,59 @@ class Runtime:
         logits = mx.depends(logits, cache.arrays() + (steps or []))
         return (logits, hidden) if with_hidden else logits
 
+    @property
+    def splits_steps(self) -> bool:
+        """Whether a one-token step can run as begin_step then finish_step."""
+        return bool(getattr(self, "split_at", 0)) and getattr(self.options, "compile_decode", True)
+
+    def begin_step(self, token: mx.array, cache: Cache) -> tuple:
+        """Dispatch the model's start() of a one-token step; finish_step must follow before anything else
+        runs on the cache, since the first split_at layers' state has already moved on."""
+        cache.pending = None
+        if cache.position + 1 > cache.max_len:
+            raise ValueError(f"cache full: {cache.position} + 1 tokens > max_len {cache.max_len}")
+        if cache.position + 1 > cache.capacity:
+            self.grow(cache, cache.position + 1)
+        capacity, head = cache.capacity, cache.states[: self.split_at]
+        variant = self.decode_variant(cache.position, capacity)
+        steps = self.__dict__.setdefault("_compiled_steps", {})
+        key = (capacity, variant, "start")
+        if key not in steps:
+            template = _empty_like(head)
+
+            def piece(token, pos, *arrays):
+                states = _empty_like(template)
+                set_state_arrays(states, arrays)
+                return (*self.start(token, states, pos, variant), *state_arrays(states))
+
+            steps[key] = mx.compile(piece)
+        arrays = state_arrays(head)
+        out = steps[key](token.astype(mx.int32), mx.array([cache.position], dtype=mx.int32), *arrays)
+        set_state_arrays(head, out[len(out) - len(arrays) :])
+        return tuple(out[: len(out) - len(arrays)])
+
+    def finish_step(self, carry: tuple, token: mx.array, cache: Cache, inputs: tuple = ()) -> mx.array:
+        """The rest of the step begin_step started: the logits (1, 1, vocab), and the cache advanced."""
+        capacity, tail = cache.capacity, cache.states[self.split_at :]
+        variant = self.decode_variant(cache.position, capacity)
+        steps = self.__dict__.setdefault("_compiled_steps", {})
+        key = (capacity, variant, "finish", len(inputs))
+        if key not in steps:
+            template, n_in, n_carry = _empty_like(tail), len(inputs), len(carry)
+
+            def piece(token, pos, *arrays):
+                carry, extra, arrays = arrays[:n_carry], arrays[n_carry : n_carry + n_in], arrays[n_carry + n_in :]
+                states = _empty_like(template)
+                set_state_arrays(states, arrays)
+                return (self.finish(carry, token, states, pos, variant, extra), *state_arrays(states))
+
+            steps[key] = mx.compile(piece)
+        pos = mx.array([cache.position], dtype=mx.int32)
+        logits, *out = steps[key](token.astype(mx.int32), pos, *carry, *inputs, *state_arrays(tail))
+        set_state_arrays(tail, out)
+        cache.position += 1
+        return mx.depends(logits, cache.arrays())
+
     def keep(self, cache: Cache, n: int) -> None:
         """After forward(..., keep_steps=True) of S tokens, keep only the first n."""
         if cache.pending is None:

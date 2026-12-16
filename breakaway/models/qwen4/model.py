@@ -946,10 +946,18 @@ class Body(nn.Module):
         self.hc = c.hc_count
 
     def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int = 0) -> mx.array:
-        h = self.embed_tokens(ids)
-        h = mx.tile(h, (1, 1, self.hc))
-        residual = None
-        for layer, st in zip(self.layers, cache, strict=True):
+        return self.finish(self.start(ids, cache[:1], pos, n_blocks), ids, cache[1:], pos, n_blocks)
+
+    def start(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int = 0) -> tuple:
+        """The embedding and layer 0 (cache: its state alone): the streams and layer 0's output still to add."""
+        h = mx.tile(self.embed_tokens(ids), (1, 1, self.hc))
+        h, residual = self.layers[0].step(h, None, ids, cache[0], pos, n_blocks)
+        return (h, *residual)
+
+    def finish(self, carry: tuple, ids: mx.array, cache: list[LayerState], pos, n_blocks: int = 0) -> mx.array:
+        """Layers 1 on and the final mixer, from what start returned; cache: those layers' states."""
+        h, *residual = carry
+        for layer, st in zip(self.layers[1:], cache, strict=True):
             h, residual = layer.step(h, residual, ids, st, pos, n_blocks)
         h, mixed, _ = self.hyper_connection_mixer.read(h, residual)
         if returning_hidden():  # the MTP head reads the streams before the final mixer
@@ -978,12 +986,20 @@ class Qwen4(Runtime, nn.Module):
         self.model = Body(c, ple_table_rows, self.options)
         self.lm_head = QLinear(c.hidden_size, c.vocab_size, c.group_size, c.bits)
 
+    split_at = 1  # start() runs layer 0, finish() the rest
+
     def __call__(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int | None = None, inputs=()) -> mx.array:
         """ids: (B, S) new tokens at positions pos.. Returns scores (B, S, vocab). Callers outside
         use forward(), which owns the position. inputs: host-gathered n-gram rows."""
+        return self.finish(self.start(ids, cache[:1], pos, n_blocks), ids, cache[1:], pos, n_blocks, inputs)
+
+    def start(self, ids: mx.array, cache: list[LayerState], pos, n_blocks: int | None = None) -> tuple:
+        return self.model.start(ids, cache, pos, n_blocks or 0)
+
+    def finish(self, carry, ids, cache: list[LayerState], pos, n_blocks: int | None = None, inputs=()) -> mx.array:
         mark = _HOST_ROWS.set(tuple(inputs) if inputs else None)
         try:
-            out = self.model(ids, cache, pos, n_blocks or 0)
+            out = self.model.finish(carry, ids, cache, pos, n_blocks or 0)
         finally:
             _HOST_ROWS.reset(mark)
         cut = (lambda x: x[:, -1:]) if last_logits_only() else (lambda x: x)
@@ -1044,6 +1060,12 @@ class Qwen4(Runtime, nn.Module):
         return super().forward(
             tokens, cache, keep_steps=keep_steps, with_hidden=with_hidden, inputs=inputs, last_logits=last_logits
         )
+
+    def finish_step(self, carry, tokens, cache, inputs: tuple = ()):
+        if getattr(self, "_host_layers", None) and not inputs:
+            jobs = _DEFER.get()
+            inputs = self._host_inputs(tokens, cache) if jobs is None else self._placeholder_inputs(tokens, cache, jobs)
+        return super().finish_step(carry, tokens, cache, inputs)
 
     def _host_inputs(self, tokens, cache):
         (li,) = self._host_layers

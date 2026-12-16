@@ -116,8 +116,18 @@ class Stats:
 def _step_after(model, cache, y, pick):
     """Dispatch the step after token y; returns (y read on the host, the next token)."""
 
-    def step():
-        return pick(model.forward(y, cache)[:, -1])[:, None]
+    if getattr(model, "splits_steps", False):
+        # Layer 0 runs behind the step in flight, so the GPU has work while the host reads y and gathers.
+        carry = model.begin_step(y, cache)
+        mx.async_eval(carry)
+
+        def step():
+            return pick(model.finish_step(carry, y, cache)[:, -1])[:, None]
+
+    else:
+
+        def step():
+            return pick(model.forward(y, cache)[:, -1])[:, None]
 
     if not getattr(model, "gathers_on_host", False):
         nxt = step()

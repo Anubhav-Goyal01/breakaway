@@ -109,6 +109,28 @@ def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_pa
         del host.__dict__["deferring"]
 
 
+@pytest.mark.parametrize("gather", [False, True])
+@pytest.mark.parametrize("P", [700, 2100])
+def test_split_step_is_the_one_step(pair, qwen4_with, qwen4_path, gather, P):
+    """A one-token step run as layer 0 and then the rest gives the single compiled step's logits
+    and cache bit for bit, step after step, below and above the indexer budget."""
+    from breakaway.engine import prefill
+
+    _, ours, _ = pair
+    model = _host_model(qwen4_with, qwen4_path) if gather else ours
+    prompt = mx.array(eval_ids()[:P])[None]
+    a, b = model.make_cache(4096), model.make_cache(4096)
+    t = mx.argmax(prefill(model, prompt, a)[:, -1:], axis=-1)
+    prefill(model, prompt, b)
+    for _ in range(20):
+        la = model.forward(t, a)
+        lb = model.finish_step(model.begin_step(t, b), t, b)
+        assert mx.array_equal(la, lb).item() and a.position == b.position
+        t = mx.argmax(la[:, -1:], axis=-1)
+    for x, y in zip(a.arrays(), b.arrays(), strict=True):
+        assert mx.array_equal(x, y).item()
+
+
 @pytest.mark.parametrize("sampled", [False, True])
 def test_deferred_gathers_change_no_plain_token(pair, qwen4_with, qwen4_path, sampled, monkeypatch):
     """Plain decoding on a host-gather model builds each step before reading the token it needs.
