@@ -129,6 +129,50 @@ def test_another_program_on_the_port_is_not_taken_for_breakaway(monkeypatch, tmp
         ours.shutdown()
 
 
+def test_sessions_started_together_start_one_server(monkeypatch, tmp_path, a_48gb_mac):
+    import threading
+    import time
+
+    up_at = []
+    started = []
+
+    class Server:
+        pid = 1 << 22
+
+        def poll(self):
+            return None
+
+    def popen(argv, **kw):
+        started.append(argv)
+        up_at.append(time.monotonic() + 1)
+        return Server()
+
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/true")
+    monkeypatch.setattr(cli, "probe", lambda port: "breakaway" if up_at and time.monotonic() >= up_at[0] else None)
+    monkeypatch.setattr(cli.subprocess, "Popen", popen)
+    monkeypatch.setattr(cli.subprocess, "call", lambda argv, env: time.sleep(0.5) or 0)
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(cli, "stop_server", lambda port: True)
+    (tmp_path / "qwen4").mkdir()
+    (tmp_path / "qwen4" / "config.json").write_text("{}")
+    codes = []
+
+    def session():
+        try:
+            cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude"])
+        except SystemExit as e:
+            codes.append(e.code)
+
+    sessions = [threading.Thread(target=session) for _ in range(2)]
+    for t in sessions:
+        t.start()
+    for t in sessions:
+        t.join(10)
+    assert codes == [0, 0]
+    assert len(started) == 1
+
+
 def test_the_server_stops_only_when_the_last_session_leaves(monkeypatch, tmp_path):
     import os
     import subprocess

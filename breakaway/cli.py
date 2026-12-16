@@ -135,32 +135,15 @@ def serve(args, rest: list[str]) -> None:
 def claude(args, rest: list[str]) -> None:
     if not shutil.which("claude"):
         sys.exit("claude not found: install Claude Code first (https://code.claude.com)")
-    running = probe(args.port)
-    if running == "other":
-        sys.exit(in_use(args.port))
+    # Held until the server answers, so sessions started together start one server.
     with locked():
+        running = probe(args.port)
+        if running == "other":
+            sys.exit(in_use(args.port))
+        if running is None:
+            start_server(args)
         (sessions(args.port) / str(os.getpid())).touch()
     try:
-        if running is None:
-            log = STATE / "server.log"
-            argv = server_argv(args.model_dir, not args.no_mtp, ["--port", str(args.port)])
-            print(f"starting the server (output in {log})", flush=True)
-            # Its own session, so a Ctrl-C meant for Claude Code doesn't stop it.
-            server = subprocess.Popen(
-                [sys.executable, "-m", "breakaway.server", *argv],
-                stdout=open(log, "a"),
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            (STATE / f"server-{args.port}.pid").write_text(str(server.pid))
-            while probe(args.port) != "breakaway":
-                if server.poll() is not None:
-                    sys.exit(
-                        in_use(args.port)
-                        if "Address already in use" in log.read_text()
-                        else f"the server stopped, see {log}"
-                    )
-                time.sleep(1)
         signal.signal(signal.SIGINT, lambda *_: None)
         code = subprocess.call(["claude", *rest], env=claude_env(args.port))
     finally:
@@ -168,6 +151,28 @@ def claude(args, rest: list[str]) -> None:
             if leave(args.port):
                 stop_server(args.port)
     sys.exit(code)
+
+
+def start_server(args) -> None:
+    log = STATE / "server.log"
+    argv = server_argv(args.model_dir, not args.no_mtp, ["--port", str(args.port)])
+    print(f"starting the server (output in {log})", flush=True)
+    seen = log.stat().st_size if log.exists() else 0
+    # Its own session, so a Ctrl-C meant for Claude Code doesn't stop it.
+    server = subprocess.Popen(
+        [sys.executable, "-m", "breakaway.server", *argv],
+        stdout=open(log, "a"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    pid_file = STATE / f"server-{args.port}.pid"
+    pid_file.write_text(str(server.pid))
+    while probe(args.port) != "breakaway":
+        if server.poll() is not None:
+            pid_file.unlink()
+            said = log.read_bytes()[seen:]
+            sys.exit(in_use(args.port) if b"already in use" in said else f"the server stopped, see {log}")
+        time.sleep(1)
 
 
 def stop(args) -> None:
