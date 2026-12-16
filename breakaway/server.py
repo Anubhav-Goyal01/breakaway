@@ -630,7 +630,7 @@ def main(argv=None, from_cli: bool = False):
         default=8,
         help="prompt snapshots kept per cache slot, beside one pinned at the end of the system prompt and tools",
     )
-    p.add_argument("--cache-limit-gb", type=float, default=4.0, help="freed GPU buffers MLX may keep for reuse")
+    p.add_argument("--cache-limit-gb", type=float, default=0.5, help="freed GPU buffers MLX may keep for reuse")
     p.add_argument("--verbose", action="store_true")
     p.add_argument(
         "--depth",
