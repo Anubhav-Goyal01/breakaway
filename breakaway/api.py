@@ -68,6 +68,12 @@ def _tools(body: dict) -> tuple[list | None, str | None]:
         ask = f"Respond by calling the {name} tool."
     out = []
     for i, t in enumerate(tools):
+        kind = t.get("type") if isinstance(t, dict) else None
+        if kind not in (None, "custom"):
+            # The API's wording: Claude Code reads the type after "Input tag", leaves that tool out and retries.
+            raise RequestError(
+                f"tools.{i}: Input tag '{kind}' found using 'type' does not match any of the expected tags: 'custom'"
+            )
         if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not isinstance(t.get("input_schema"), dict):
             raise RequestError(f"tools.{i}: expected a custom tool with name and input_schema")
         spec = {"name": t["name"], "parameters": t["input_schema"]}

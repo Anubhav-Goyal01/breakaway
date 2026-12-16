@@ -422,3 +422,60 @@ def test_stop_says_so_when_the_server_outlives_the_wait(monkeypatch, tmp_path, c
     monkeypatch.setattr(cli, "probe", lambda port: "breakaway")
     cli.stop(argparse.Namespace(port=8080))
     assert "didn't stop within 30 seconds" in capsys.readouterr().out
+
+
+def test_claude_code_gets_this_server_whatever_its_settings_say(monkeypatch, tmp_path, a_48gb_mac, signals):
+    import json
+    import os
+
+    seen = {}
+
+    def call(argv, env):
+        path = argv[argv.index("--settings") + 1]
+        seen.update(path=path, mode=os.stat(path).st_mode & 0o777, env=json.loads(open(path).read())["env"])
+        return 0
+
+    monkeypatch.setenv("BREAKAWAY_API_KEY", "k3y")
+    _fake_session(monkeypatch, tmp_path, call)
+    with pytest.raises(SystemExit):
+        cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude"])
+    assert seen["mode"] == 0o600
+    env = seen["env"]
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080" and env["ANTHROPIC_AUTH_TOKEN"] == "k3y"
+    assert env["ANTHROPIC_API_KEY"] == ""
+    for provider in ("BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD"):
+        assert env[f"CLAUDE_CODE_USE_{provider}"] == ""
+    assert not os.path.exists(seen["path"])
+
+
+@pytest.mark.parametrize("form", ["file", "file=", "json"])
+def test_a_users_own_settings_for_claude_are_merged_not_dropped(monkeypatch, tmp_path, a_48gb_mac, signals, form):
+    """claude takes one --settings: passing the user's beside ours would drop one of them."""
+    import json
+
+    theirs = {"model": "qwen4", "env": {"MY_KEY": "1", "ANTHROPIC_BASE_URL": "https://elsewhere.example"}}
+    path = tmp_path / "mine.json"
+    path.write_text(json.dumps(theirs))
+    passed = {
+        "file": ["--settings", str(path)],
+        "file=": [f"--settings={path}"],
+        "json": ["--settings", json.dumps(theirs)],
+    }[form]
+    seen = {}
+
+    def call(argv, env):
+        assert argv.count("--settings") == 1 and not any(a.startswith("--settings=") for a in argv)
+        seen.update(json.loads(open(argv[argv.index("--settings") + 1]).read()), rest=argv[3:])
+        return 0
+
+    _fake_session(monkeypatch, tmp_path, call)
+    with pytest.raises(SystemExit):
+        cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude", *passed, "-p", "hi"])
+    assert seen["model"] == "qwen4" and seen["env"]["MY_KEY"] == "1"
+    assert seen["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080"
+    assert seen["rest"] == ["-p", "hi"]
+
+
+def test_claude_code_loads_every_tool_up_front(monkeypatch):
+    monkeypatch.delenv("ENABLE_TOOL_SEARCH", raising=False)
+    assert cli.claude_env(8080)["ENABLE_TOOL_SEARCH"] == "false"

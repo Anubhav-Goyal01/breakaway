@@ -48,6 +48,13 @@ def test_requests_map_to_template_messages():
     assert options == {"enable_thinking": False}
 
 
+def test_a_tool_type_the_server_lacks_is_named_the_way_claude_code_reads_it():
+    body = {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "advisor_20260301", "name": "advisor"}]}
+    with pytest.raises(RequestError) as e:
+        to_chat(body)
+    assert "Input tag 'advisor_20260301'" in str(e.value) and e.value.status == 400
+
+
 def test_mid_conversation_system_messages_are_their_own_turns():
     """A role "system" message inside messages becomes a system turn where it sits, as Qwen's encoder renders it."""
     chat, _ = to_chat(

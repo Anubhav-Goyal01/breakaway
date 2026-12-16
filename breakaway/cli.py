@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import http.client
+import json
 import os
 import platform
 import shutil
@@ -30,7 +31,11 @@ CLAUDE_ENV = {
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16000",
     "CLAUDE_CODE_EFFORT_LEVEL": "low",
     "CLAUDE_CODE_SUBAGENT_EFFORT": "low",
+    # The server takes every tool up front: tool search would only cost rejected requests.
+    "ENABLE_TOOL_SEARCH": "false",
 }
+# Claude Code's provider switches: any of them set would send the session away from ANTHROPIC_BASE_URL.
+PROVIDERS = ("BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD")
 
 
 def server_argv(model_dir: Path, mtp: bool, rest: list[str]) -> list[str]:
@@ -144,6 +149,38 @@ def claude_env(port: int) -> dict:
     return env
 
 
+def own_settings(rest: list[str]) -> tuple[dict, list[str]]:
+    """The --settings the user passed for claude, read, and the other arguments."""
+    for i, arg in enumerate(rest):
+        if arg == "--settings" and i + 1 < len(rest):
+            value, others = rest[i + 1], rest[:i] + rest[i + 2 :]
+        elif arg.startswith("--settings="):
+            value, others = arg.split("=", 1)[1], rest[:i] + rest[i + 1 :]
+        else:
+            continue
+        try:  # a file or a JSON string, as claude takes it
+            got = json.loads(value if value.lstrip().startswith("{") else Path(value).expanduser().read_text())
+        except (OSError, ValueError) as e:
+            sys.exit(f"can't read the --settings for claude: {e}")
+        if not isinstance(got, dict):
+            sys.exit("can't read the --settings for claude: expected a JSON object")
+        return got, others
+    return {}, rest
+
+
+def pinned_settings(port: int, own: dict | None = None) -> dict:
+    """The user's own --settings, if any, with what has to reach this server over its env."""
+    own = own or {}
+    env = {
+        "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+        "ANTHROPIC_AUTH_TOKEN": os.environ.get("BREAKAWAY_API_KEY", "local"),
+        "ANTHROPIC_API_KEY": "",
+    }
+    # Claude Code takes an empty value as unset for choosing the provider.
+    pinned = {**env, **{f"CLAUDE_CODE_USE_{p}": "" for p in PROVIDERS}}
+    return {**own, "env": {**own.get("env", {}), **pinned}}
+
+
 def setup(args) -> None:
     from breakaway.prepare import prepare
 
@@ -162,6 +199,8 @@ def serve(args, rest: list[str]) -> None:
 def claude(args, rest: list[str]) -> None:
     if not shutil.which("claude"):
         sys.exit("claude not found: install Claude Code first (https://code.claude.com)")
+    # claude takes one --settings: a user's own is merged into ours, not passed beside it.
+    own, rest = own_settings(rest)
     # Closing the terminal or a kill still leaves the session, and stops the server if this was the last one.
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
@@ -176,10 +215,15 @@ def claude(args, rest: list[str]) -> None:
             (sessions(args.port) / str(os.getpid())).touch()
     except KeyboardInterrupt:
         sys.exit(130)
+    # Passed with --settings, which outranks user and project settings; a file, so a key doesn't show in ps.
+    settings = STATE / f"claude-settings-{os.getpid()}.json"
     try:
         signal.signal(signal.SIGINT, lambda *_: None)
-        code = subprocess.call(["claude", *rest], env=claude_env(args.port))
+        with os.fdopen(os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(pinned_settings(args.port, own), f)
+        code = subprocess.call(["claude", "--settings", str(settings), *rest], env=claude_env(args.port))
     finally:
+        settings.unlink(missing_ok=True)
         with locked():
             if leave(args.port):
                 stop_server(args.port)
