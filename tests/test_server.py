@@ -465,9 +465,9 @@ def test_messages_stream_and_reply_match_and_hit_the_prefix_cache(server, chat):
     }
     events = _events(_post(server + "/v1/messages", {**body, "stream": True}))
     kinds = [e["type"] for e in events]
-    assert kinds[0] == "message_start" and kinds[-2:] == ["message_delta", "message_stop"]
-    assert kinds[1] == "content_block_start" and kinds[-3] == "content_block_stop"
-    assert set(kinds[2:-3]) == {"content_block_delta"}
+    assert kinds[:2] == ["ping", "message_start"] and kinds[-2:] == ["message_delta", "message_stop"]
+    assert kinds[2] == "content_block_start" and kinds[-3] == "content_block_stop"
+    assert set(kinds[3:-3]) == {"content_block_delta"}
     text = "".join(e["delta"]["text"] for e in events if e["type"] == "content_block_delta")
     assert "1" in text and "5" in text
     stop = events[-2]["delta"]["stop_reason"]
@@ -1235,6 +1235,38 @@ def _fake_server(qwen4_path, engine):
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
+def test_a_streamed_request_waiting_behind_another_gets_pings(chat, qwen4_path, monkeypatch):
+    import http.client
+    import time
+
+    from breakaway.server import Handler
+
+    monkeypatch.setattr(Handler, "PING_EVERY", 0.3)
+    engine = _FakeEngine(
+        chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], hold=True
+    )
+    srv, url = _fake_server(qwen4_path, engine)
+    body = json.dumps({**SHORT, "stream": True})
+    first = http.client.HTTPConnection(*srv.server_address, timeout=30)
+    second = http.client.HTTPConnection(*srv.server_address, timeout=2)
+    try:
+        first.request("POST", "/v1/messages", body, {"content-type": "application/json"})
+        holding = first.getresponse()  # kept: dropping it closes the connection, which cancels the request
+        assert holding.status == 200  # its prefill holds the worker until it is cancelled
+        start = time.monotonic()
+        second.request("POST", "/v1/messages", body, {"content-type": "application/json"})
+        waiting = second.getresponse()
+        assert waiting.status == 200
+        assert waiting.readline() == b"event: ping\n"
+        assert time.monotonic() - start < 1
+        lines = [waiting.readline() for _ in range(3)]
+        assert lines[2] == b"event: ping\n"  # and again while it waits
+    finally:
+        first.close()
+        second.close()
+        srv.shutdown()
+
+
 def _bare_server(api_key=None):
     """The HTTP layer alone, without a model: refused requests never get past it."""
     from breakaway.server import Server, ServerConfig
@@ -1314,6 +1346,29 @@ def test_serving_on_a_used_port_says_so_before_loading_the_model(monkeypatch):
         with pytest.raises(SystemExit) as e:
             server.main(["models/none", "--port", str(port)])
     assert e.value.code == f"port {port} is already in use: is breakaway already running? Pass --port to use another"
+
+
+def test_the_server_listens_on_an_ipv6_loopback():
+    from breakaway.server import Server, ServerConfig, port_free
+
+    assert port_free("::1", 0)
+    srv = Server(("::1", 0), ServerConfig())
+    srv.server_close()
+
+
+def test_ctrl_c_while_serve_loads_exits_quietly(monkeypatch):
+    from breakaway import server
+
+    def interrupt(args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(server, "serve", interrupt)
+    try:
+        server.main(["models/none", "--port", "0"])
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C ended in a traceback")
+    except SystemExit as e:
+        assert e.code == 130
 
 
 SHORT = {
@@ -1454,7 +1509,7 @@ def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_p
     monkeypatch.setattr(Assembler, "finish", broken)
     try:
         events = _events(_post(url + "/v1/messages", {**SHORT, "stream": True}))
-        assert events[0]["type"] == "message_start" and events[-1]["type"] == "error"
+        assert [e["type"] for e in events[:2]] == ["ping", "message_start"] and events[-1]["type"] == "error"
         assert "assembler bug" in events[-1]["error"]["message"]
     finally:
         srv.shutdown()

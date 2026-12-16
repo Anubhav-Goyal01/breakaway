@@ -389,11 +389,17 @@ class Handler(BaseHTTPRequestHandler):
         send, release = self._stream_start() if stream else ((lambda name, data: None), (lambda: None))
         try:
             stop_reason, out, started, first = None, 0, False, None
+            # A streamed request may wait behind others: Claude Code gives up on a stream silent for 5 minutes.
+            idle = self.PING_EVERY if stream else None
+            if stream:
+                send("ping", {"type": "ping"})
             while True:
                 if job.events.empty():
                     release()  # nothing more is ready: the client gets what is held in one write
-                kind, value = self._next_event(job)
-                if kind == "start":
+                kind, value = self._next_event(job, None if started else idle)
+                if kind == "idle":
+                    send("ping", {"type": "ping"})
+                elif kind == "start":
                     self.stats.update(hit=value, queued=round(time.perf_counter() - self.t0, 3))
                     message["usage"]["input_tokens"] = len(ids) - value
                     message["usage"]["cache_read_input_tokens"] = value
@@ -416,7 +422,7 @@ class Handler(BaseHTTPRequestHandler):
                         stop_reason = "stop_sequence"
                         job.cancel.set()
                 elif kind == "error":
-                    if not (stream and started):
+                    if not stream:
                         raise RequestError(f"{type(value).__name__}: {value}", 500, "api_error")
                     send("error", {"type": "error", "error": {"type": "api_error", "message": str(value)}})
                     return
@@ -466,10 +472,15 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     CHECK_EVERY = 0.5  # s between the worker / client checks, whether or not events are flowing
+    PING_EVERY = 10.0  # s between pings while a streamed request waits for its turn
 
-    def _next_event(self, job):
-        """The job's next event, checking every CHECK_EVERY seconds that the worker lives and the client is there."""
+    def _next_event(self, job, idle: float | None = None):
+        """The job's next event, checking every CHECK_EVERY seconds that the worker lives and the client is there;
+        ("idle", None) when idle seconds pass without one."""
+        until = None if idle is None else time.perf_counter() + idle
         while True:
+            if until is not None and time.perf_counter() >= until:
+                return ("idle", None)
             wait = getattr(self, "_checked", 0.0) + self.CHECK_EVERY - time.perf_counter()
             if wait > 0:
                 try:
@@ -533,6 +544,7 @@ class Server(ThreadingHTTPServer):
     """The HTTP server and what its handlers share: the settings, the chat format, the job queue and the worker."""
 
     def __init__(self, address, config: ServerConfig, chat=None, jobs=None, worker=None, log=None):
+        self.address_family = family(*address)
         super().__init__(address, Handler)
         self.config, self.chat, self.jobs, self.worker = config, chat, jobs, worker
         self.log, self.log_lock = log, threading.Lock()
@@ -563,9 +575,14 @@ def stop(server, timeout: float = 60.0) -> None:
     server.worker.join(timeout)
 
 
+def family(host: str, port: int) -> socket.AddressFamily:
+    """IPv4 or IPv6, whichever the host names."""
+    return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][0]
+
+
 def port_free(host: str, port: int) -> bool:
     """Whether the server could listen there, checked before the model loads."""
-    with socket.socket() as s:
+    with socket.socket(family(host, port)) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as the server's own bind
         try:
             s.bind((host, port))
@@ -671,7 +688,10 @@ def main(argv=None):
     if not port_free(args.host, args.port):
         sys.exit(f"port {args.port} is already in use: is breakaway already running? Pass --port to use another")
     t0 = time.perf_counter()
-    server = serve(args)
+    try:
+        server = serve(args)
+    except KeyboardInterrupt:
+        sys.exit(130)
     print(
         f"breakaway: serving {args.model_dir} on http://{args.host}:{args.port} (ready in {time.perf_counter() - t0:.1f}s)",
         flush=True,
