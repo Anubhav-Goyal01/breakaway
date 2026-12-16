@@ -398,14 +398,14 @@ def test_moe_tail_is_the_separate_ops(rows, compiled, grouped):
         r = (routed * weights[..., None]).sum(axis=-2).astype(routed.dtype)
         return r + mx.sigmoid(wide[..., 1024:]) * shared
 
-    def fused(routed, weights, wide, shared):
+    def fused(routed, weights, wide, shared, shuffled, inv):
         if grouped:
             return moe_tail(shuffled, weights, wide, shared, 1024, inv)
         return moe_tail(routed, weights, wide, shared, 1024)
 
     if compiled:
         separate, fused = mx.compile(separate), mx.compile(fused)
-    a, b = separate(routed, weights, wide, shared), fused(routed, weights, wide, shared)
+    a, b = separate(routed, weights, wide, shared), fused(routed, weights, wide, shared, shuffled, inv)
     assert a.dtype == b.dtype and a.shape == b.shape
     assert mx.array_equal(a, b).item(), (a != b).sum()
 
