@@ -11,7 +11,8 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from breakaway.tables import map_tensor, mapped_shape, safetensors_index, table_dtype, take_rows
+from breakaway import tables
+from breakaway.tables import PageReader, map_tensor, mapped_shape, safetensors_index, table_dtype, take_rows
 
 
 def _write_safetensors(path, tensors):
@@ -113,3 +114,42 @@ def test_wrapping_never_copies(tmp_path):
     first = take_rows(mapped, mx.array([0, rows - 1]), mx.uint32)
     expected = np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=(rows, cols * 4))
     assert np.array_equal(np.array(first.view(mx.uint8)), expected[[0, rows - 1]])
+
+
+def test_page_reader_reads_each_needed_page_once(tmp_path, monkeypatch):
+    """A gather's pages are read before its copy, rows that straddle a page included; pages read once
+    are not read again, and decode-sized gathers read nothing."""
+    import mmap
+
+    page = mmap.PAGESIZE
+    path = tmp_path / "t.bin"
+    path.write_bytes(np.random.default_rng(0).integers(0, 256, 3 + 64 * 4096 + 4 * 4096, dtype=np.uint8).tobytes())
+    wide = np.memmap(path, dtype=np.uint8, mode="r", offset=3, shape=(4096, 64))
+    narrow = np.memmap(path, dtype=np.uint8, mode="r", offset=3 + 64 * 4096, shape=(4096, 4))
+    reads = []
+    monkeypatch.setattr(tables, "_pread_quietly", lambda fd, n, off: reads.append((off, n)))
+    reader = PageReader([(wide, 0), (narrow, 1)])
+
+    def pages_read():
+        got = {(off + k) // page for off, n in reads for k in range(0, n, page)}
+        reads.clear()
+        return got
+
+    def pages_of(mm, r):
+        start = mm.offset + r * mm.shape[1]
+        return {int(p) for p in np.concatenate([start // page, (start + mm.shape[1] - 1) // page])}
+
+    straddler = (page - 3) // 64  # its 64 bytes cross the first page boundary
+    rows = np.array([[0, 7], [straddler, 9], [1000, 4000], [3000, 11], [5, 4095], [6, 2], [7, 3], [8, 1], [9, 0]])
+    reader.read(rows[None])
+    assert pages_read() == pages_of(wide, rows[:, 0]) | pages_of(narrow, rows[:, 1])
+    assert len(pages_of(wide, np.array([straddler]))) == 2
+    reader.read(rows[None])
+    assert pages_read() == set()
+    reader.read(rows[None, :8] + 1)  # fewer rows than a prompt gather: left to the copy
+    assert pages_read() == set()
+    more = np.concatenate([rows, [[4095, 1500]]])
+    reader.read(more[None])
+    assert pages_read() == pages_of(wide, np.array([4095])) - pages_of(wide, rows[:, 0]) | (
+        pages_of(narrow, np.array([1500])) - pages_of(narrow, rows[:, 1])
+    )

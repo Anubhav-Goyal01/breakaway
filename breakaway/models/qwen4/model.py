@@ -1009,7 +1009,7 @@ class Qwen4(Runtime, nn.Module):
 
     def detach_host_tables(self, path) -> int:
         """Serve the n-gram tables from numpy maps of the file at `path`; returns the bytes MLX frees."""
-        from breakaway.tables import mapped_shape, safetensors_index
+        from breakaway.tables import PageReader, mapped_shape, safetensors_index
 
         index = safetensors_index(path)
         freed = 0
@@ -1037,6 +1037,7 @@ class Qwen4(Runtime, nn.Module):
                     q.pop(f)
                 maps[f] = tabs
             object.__setattr__(e, "_maps", maps)
+            object.__setattr__(e, "_pages", PageReader([(m, i) for tabs in maps.values() for i, m in enumerate(tabs)]))
             self._host_layers.append(li)
         if len(self._host_layers) != 1:
             raise ValueError(f"host gather handles one n-gram layer; this model has {len(self._host_layers)}")
@@ -1074,6 +1075,7 @@ class Qwen4(Runtime, nn.Module):
         past = np.array(st.history).astype(np.int64)
         e = self.model.layers[li].ple.ple_embedding
         rows = e.host_rows(ids, past)
+        e._pages.read(rows)
         B, S, T = rows.shape
         out = []
         for f in ("weight", "scales", "biases"):
@@ -1118,6 +1120,7 @@ class Qwen4(Runtime, nn.Module):
             ids = np.array(tokens).astype(np.int64)
             past = np.array(history).astype(np.int64)
             rows = e.host_rows(ids, past)
+            e._pages.read(rows)
             for f, buf in zip(("weight", "scales", "biases"), bufs):
                 for i in range(rows.shape[-1]):
                     buf[i] = e._maps[f][i][rows[..., i]]

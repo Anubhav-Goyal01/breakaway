@@ -6,6 +6,7 @@ import mmap
 import os
 import struct
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import mlx.core as mx
@@ -109,3 +110,56 @@ def read_ahead(entries: list[dict], enough_memory=lambda nbytes: True, block: in
     t = threading.Thread(target=run, name="read_ahead", daemon=True)
     t.start()
     return t
+
+
+# Reads many pages at once so the SSD's queue stays full; more threads stopped reading faster.
+_READERS = ThreadPoolExecutor(32, thread_name_prefix="table-pages")
+_READ_CAP = 1 << 20
+
+
+class PageReader:
+    """Reads the file pages a row gather will touch, many at once, so the copy that follows finds them in
+    memory instead of faulting them in one at a time. Remembers the pages it has read."""
+
+    MIN_ROWS = 9  # a decode step's few rows fault in about as fast as a round of reads
+
+    def __init__(self, maps: list[tuple[np.memmap, int]]):
+        """maps: (rows x row-bytes map, the table column its rows come from), in any order."""
+        page = mmap.PAGESIZE
+        self._maps = []
+        for mm, column in maps:
+            first = mm.offset // page
+            last = (mm.offset + mm.size - 1) // page
+            self._maps.append((mm.filename, mm.offset, mm.shape[1], column, first, np.zeros(last - first + 1, bool)))
+
+    def read(self, rows: np.ndarray) -> None:
+        """Bring in every page holding the rows `rows` (..., tables) names that no earlier call read."""
+        if rows[..., 0].size < self.MIN_ROWS:
+            return
+        page, runs = mmap.PAGESIZE, []
+        for path, offset, width, column, first, seen in self._maps:
+            start = offset + rows[..., column].reshape(-1) * width
+            pages = np.concatenate([start // page, (start + width - 1) // page]) - first
+            pages = np.unique(pages[~seen[pages]])
+            if not pages.size:
+                continue
+            seen[pages] = True
+            for run in np.split(pages, np.flatnonzero(np.diff(pages) != 1) + 1):
+                for a in range(0, run.size, _READ_CAP // page):
+                    part = run[a : a + _READ_CAP // page]
+                    runs.append((path, (first + int(part[0])) * page, part.size * page))
+        if runs:
+            fds = {path: os.open(path, os.O_RDONLY) for path in {r[0] for r in runs}}
+            try:
+                # A failed read only leaves its pages to fault in during the copy.
+                list(_READERS.map(lambda r: _pread_quietly(fds[r[0]], r[2], r[1]), runs))
+            finally:
+                for fd in fds.values():
+                    os.close(fd)
+
+
+def _pread_quietly(fd: int, n: int, offset: int) -> None:
+    try:
+        os.pread(fd, n, offset)
+    except OSError:
+        pass
