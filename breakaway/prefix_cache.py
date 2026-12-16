@@ -127,9 +127,8 @@ class PrefixCache:
             }
         return out
 
-    def _evict(self) -> None:
-        """Down to `keep` snapshots in the current slot, keeping the rest evenly spread over the conversation."""
-        entries = self.slot.entries
+    def _evict(self, entries: list) -> None:
+        """Down to `keep` snapshots, evenly spread over the conversation, from lengths and pins alone."""
         while len([e for e in entries if not e.pinned]) > max(self.keep, 0):
             ends = [e for e in entries[:-1] if len(e.ids) % self.chunk and not e.pinned]
             if ends:
@@ -256,25 +255,38 @@ class PrefixCache:
         truncated = self._make_room(P + (n if reserve is None else min(reserve, n)) + 2)
         if truncated:
             self.last["truncated"] = truncated
-        # A snapshot at every chunk multiple lets prompts that share a long start reuse it
+        # Snapshots fall on chunk multiples, so prompts that share a long start can reuse one
         # even when they differ before the end.
         ends = list(range((hit // self.chunk + 1) * self.chunk, P - 1, self.chunk)) + [P - 1]
         if pin is not None and hit < pin < P - 1 and pin not in ends:
             ends = sorted(ends + [pin])
+        todo = ends if hit < P - 1 else []
+        # Snapshots cost memory while prefill runs, so only those eviction would keep are taken. It reads only
+        # lengths and pins, so it runs first on stand-ins; lengths are unique within a slot.
+        plan = [*self.entries, *(_Entry(range(b), None, None, None, pinned=b == pin) for b in todo)]
+        self._evict(plan)
+        take = {len(e.ids) for e in plan}
         a = hit
-        for b in ends if hit < P - 1 else []:
-            if cancel is not None and cancel.is_set():  # the client went away: keep the snapshots made so far
-                self._evict()
+        for b in todo:
+            if cancel is not None and cancel.is_set():  # the client went away: keep what was made, and where it stopped
+                if a > hit and a not in take:
+                    self.entries.append(
+                        _Entry(tuple(ids[:a]), self.model.snapshot(self.cache), self._head_snapshot(), pending)
+                    )
+                self._evict(self.entries)
                 return None, hit
             if self.head:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
             else:
                 prefill(self.model, x[:, a:b], self.cache, self.chunk)
-            self.entries.append(
-                _Entry(tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin)
-            )
+            if b in take:
+                self.entries.append(
+                    _Entry(
+                        tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin
+                    )
+                )
             a = b
-        self._evict()
+        self.slot.entries = [e for e in self.entries if len(e.ids) in take]
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
 
     def resume(self, position: int, tokens: list, n: int, sampling, seed: int):

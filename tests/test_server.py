@@ -1042,11 +1042,14 @@ def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatc
     assert budget(None, 0) is None
 
 
-def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
+def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head, monkeypatch):
     """When a long prompt makes more snapshots than a slot keeps, the kept ones stay spread out,
     shortest included, so a prompt sharing only its start finds one near the split."""
     from breakaway.prefix_cache import PrefixCache
 
+    taken = []
+    snapshot = qwen4.snapshot
+    monkeypatch.setattr(qwen4, "snapshot", lambda cache: taken.append(cache.position) or snapshot(cache))
     ids = eval_ids()
     engine = PrefixCache(qwen4, head, max_len=4096, snapshots=6, chunk=64, slots=1)
     s, _ = engine.start(ids[:1500], 2, None, 0)
@@ -1054,11 +1057,36 @@ def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head):
     s.close()
     lens = sorted(len(e.ids) for e in engine.entries)
     assert len(lens) == 6 and lens[0] == 64 and lens[-1] == 1499, lens
+    assert sorted(p for p in taken if p) == lens  # only the kept ones were taken (0 is the new slot's empty one)
     assert max(b - a for a, b in zip(lens, lens[1:])) <= 2 * 1499 // 5, lens  # spread, not bunched at the end
     s, hit = engine.start(ids[:700] + ids[2000:2100], 2, None, 0)
     list(s)
     s.close()
     assert 700 - hit <= 2 * 1499 // 5 and hit > 0, (hit, lens)
+
+
+def test_a_prefill_cancelled_partway_keeps_where_it_stopped(qwen4, head, monkeypatch):
+    """A prefill the client cancels after some chunks keeps a snapshot at the point it reached."""
+    from breakaway import speculative as sp
+    from breakaway.prefix_cache import PrefixCache
+
+    cancel, feed, fed = threading.Event(), sp.feed, []
+
+    def feed_three(*a, **k):
+        fed.append(1)
+        if len(fed) == 3:
+            cancel.set()
+        return feed(*a, **k)
+
+    monkeypatch.setattr(sp, "feed", feed_three)
+    ids = eval_ids()
+    engine = PrefixCache(qwen4, head, max_len=4096, snapshots=6, chunk=64, slots=1)
+    assert engine.start(ids[:1500], 2, None, 0, cancel=cancel) == (None, 0)
+    assert max(len(e.ids) for e in engine.entries) == 192
+    s, hit = engine.start(ids[:1500], 2, None, 0)  # the retry resumes there, the draft head's state included
+    assert hit == 192
+    list(s)
+    s.close()
 
 
 def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
