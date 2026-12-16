@@ -154,18 +154,18 @@ class PrefixCache:
         t0, rows = time.perf_counter(), self._rows(slot)
         pin = max((len(e.ids) for e in slot.entries if e.pinned), default=0)
         keep = max(length, pin)
-        fits = [e for e in slot.entries if len(e.ids) <= keep]
-        to = max(fits, key=lambda e: len(e.ids), default=slot.empty)
+        kept = [e for e in slot.entries if len(e.ids) <= keep]
+        to = max(kept, key=lambda e: len(e.ids), default=slot.empty)
         try:
             self.model.restore(slot.cache, to.main)
             if self.head:
                 self.head.restore(slot.head_cache, to.head)
         except ValueError:  # rewritten since: nothing of it is usable
-            to, fits = slot.empty, []
+            to, kept = slot.empty, []
             self.model.restore(slot.cache, to.main)
             if self.head:
                 self.head.restore(slot.head_cache, to.head)
-        slot.entries = [e for e in fits if len(e.ids) <= len(to.ids)]
+        slot.entries = [e for e in kept if len(e.ids) <= len(to.ids)]
         self.model.shrink(slot.cache, len(to.ids))
         if self.head:
             self.head.shrink(slot.head_cache, len(to.ids))
@@ -393,6 +393,7 @@ def load_engine(args) -> PrefixCache:
         from breakaway.models.qwen4.mtp import load_mtp
 
         head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
+    in_use = mx.get_active_memory()  # before the engine's first cache rows, which `cache` already counts
     engine = PrefixCache(
         model,
         head,
@@ -405,8 +406,8 @@ def load_engine(args) -> PrefixCache:
         held_cap=args.held_cap or None,
     )
     engine.keep_windows = args.log_divergence
-    if not fits(working_set, mx.get_active_memory(), cache):
-        # Short of memory, macOS compresses the model's buffers and every step unpacks them. Wired, each request
-        # takes about 0.2 s longer, so only then.
+    if working_set and not fits(working_set, in_use, cache):
+        # Short of memory, macOS compresses the model's buffers and every step unpacks them; wiring slows each
+        # request, so only then.
         mx.set_wired_limit(working_set)
     return engine

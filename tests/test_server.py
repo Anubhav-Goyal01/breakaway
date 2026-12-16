@@ -1582,22 +1582,64 @@ def test_draft_depth_is_two_up_to_the_band_edge_unless_set():
     assert draft_depth(DEPTH_2_UP_TO + 1, 2) == 2
 
 
-@pytest.mark.parametrize("ram_gb, fits", [(32, False), (48, False), (64, True), (96, True), (128, True)])
-def test_auto_keeps_the_tables_in_gpu_memory_only_when_everything_fits(ram_gb, fits):
+@pytest.mark.parametrize("ram_gb, resident", [(32, False), (48, False), (64, True), (96, True), (128, True)])
+def test_auto_keeps_the_tables_in_gpu_memory_only_when_everything_fits(ram_gb, resident):
     """--tables auto picks GPU memory from 64 GB up, for this model at the default cache sizes."""
-    from breakaway.prefix_cache import fits as fit
+    from breakaway.prefix_cache import fits
 
     working_set = int(ram_gb * (1 << 30) * 0.75)  # macOS recommends about 75 to 78% of RAM for the GPU
     model, cache = 34_500_000_000 + 544_000_000, 114_688 * 25_600 + 64_536_584 * 2 * 10
-    assert fit(working_set, model, cache) is fits
+    assert fits(working_set, model, cache) is resident
 
 
-@pytest.mark.parametrize("ram_gb, wired", [(32, True), (36, True), (48, False), (64, False)])
-def test_the_weights_are_wired_only_on_macs_short_of_memory(ram_gb, wired):
-    """Unwired on a 36 GB Mac, macOS compresses the weights and each step unpacks them; wired, each request
-    takes about 0.2 s longer, which a 48 GB Mac need not pay."""
-    from breakaway.prefix_cache import fits
+@pytest.mark.parametrize(
+    "working_set, in_use, wired",
+    [
+        (32 << 30, 30 << 30, True),
+        (32 << 30, 10 << 30, False),
+        (32 << 30, 26 << 30, False),  # the engine's first cache rows are in `cache` already
+        (0, 30 << 30, False),  # no working set reported, as on the CPU
+    ],
+)
+def test_the_model_is_wired_only_when_short_of_memory(monkeypatch, tmp_path, working_set, in_use, wired):
+    """Unwired on a 36 GB Mac, macOS compresses the model's buffers and each step unpacks them."""
+    from types import SimpleNamespace
 
-    working_set = int(ram_gb * (1 << 30) * 0.75)
-    in_use, cache = 23_910_000_000, 114_688 * 25_600 + 64_536_584 * 2 * 10
-    assert (not fits(working_set, in_use, cache)) is wired
+    import breakaway.load
+    import breakaway.models
+    from breakaway import prefix_cache
+
+    calls, active = [], [in_use]
+
+    def engine(*a, **kw):
+        active[0] += 3 << 30
+        return SimpleNamespace()
+
+    package = SimpleNamespace(
+        build=lambda config, options=None: SimpleNamespace(new_states=lambda n: []),
+        Config=SimpleNamespace(from_file=lambda p: None),
+        Options=lambda **kw: None,
+    )
+    monkeypatch.setattr(breakaway.models, "package_for", lambda path: package)
+    monkeypatch.setattr(breakaway.load, "load", lambda path, **kw: None)
+    monkeypatch.setattr(prefix_cache, "PrefixCache", engine)
+    monkeypatch.setattr(mx, "set_cache_limit", lambda n: 0)
+    monkeypatch.setattr(mx, "device_info", lambda *a: {"max_recommended_working_set_size": working_set})
+    monkeypatch.setattr(mx, "get_active_memory", lambda: active[0])
+    monkeypatch.setattr(mx, "set_wired_limit", calls.append)
+    args = SimpleNamespace(
+        cache_limit_gb=0.5,
+        model_dir=str(tmp_path),
+        tables="file",
+        slot_lens=None,
+        max_len=8,
+        slots=1,
+        held_cap=0,
+        snapshots=0,
+        mtp=None,
+        depth=None,
+        route_after=0,
+        log_divergence=False,
+    )
+    prefix_cache.load_engine(args)
+    assert calls == ([working_set] if wired else [])
