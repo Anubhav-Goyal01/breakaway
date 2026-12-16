@@ -220,6 +220,8 @@ def stop(args) -> None:
     with locked():
         if stop_server(args.port):
             print(f"stopped the server on port {args.port}")
+        elif (STATE / f"server-{args.port}.pid").exists():  # left only when it outlived the wait
+            print(f"the server on port {args.port} didn't stop within 30 seconds: run `breakaway stop` again")
         elif probe(args.port) == "breakaway":
             print(f"the server on port {args.port} wasn't started by `breakaway claude`: stop it where it runs")
         else:

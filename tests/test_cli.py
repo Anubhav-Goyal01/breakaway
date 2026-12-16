@@ -411,3 +411,14 @@ def test_messages_show_paths_under_home_with_a_tilde(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as e:
         cli.server_argv(tmp_path / "models" / "qwen4", True, [])
     assert e.value.code == "no model in ~/models/qwen4: run `breakaway setup` first"
+
+
+def test_stop_says_so_when_the_server_outlives_the_wait(monkeypatch, tmp_path, capsys):
+    import argparse
+
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    (tmp_path / "server-8080.pid").write_text("123")
+    monkeypatch.setattr(cli, "stop_server", lambda port: False)
+    monkeypatch.setattr(cli, "probe", lambda port: "breakaway")
+    cli.stop(argparse.Namespace(port=8080))
+    assert "didn't stop within 30 seconds" in capsys.readouterr().out
