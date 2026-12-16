@@ -97,6 +97,33 @@ def test_setup_deletes_only_a_download_it_made(monkeypatch, tmp_path, cached):
     assert deleted == ([] if cached else ["snapshot"])
 
 
+def test_setup_uses_a_cached_copy_that_lacks_only_files_it_does_not_read(monkeypatch, tmp_path):
+    """mlx-lm and oMLX skip README.md and the like; the hub then calls the snapshot incomplete."""
+    from types import SimpleNamespace
+
+    import huggingface_hub
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from breakaway import prepare
+
+    calls = []
+
+    def snapshot_download(repo, revision=None, local_files_only=False, allow_patterns=None):
+        calls.append(local_files_only)
+        if not local_files_only:
+            pytest.fail("downloaded a model that was in the cache")
+        if allow_patterns is None or "README.md" in allow_patterns:
+            raise LocalEntryNotFoundError("1 file(s) are missing (README.md)")
+        return str(tmp_path / "snapshot")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(prepare, "prepare_from", lambda src, dst: None)
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
+    monkeypatch.setattr(huggingface_hub, "scan_cache_dir", lambda: pytest.fail("deleted the cached copy"))
+    prepare.prepare(tmp_path / "out", delete_source=True)
+    assert calls == [True]
+
+
 def test_setup_that_cannot_download_says_why(monkeypatch, tmp_path):
     from types import SimpleNamespace
 

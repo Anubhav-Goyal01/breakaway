@@ -39,24 +39,29 @@ FOLD_ONE = (
     "norm_query.weight",
     "norm_conv.weight",
 )
+NEEDED = ("config.json", "model-0*.safetensors", *COPIED)
 NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 SHARD = re.compile(r"(.*\.ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases)")
 PLE_LAYER = re.compile(r"model\.layers\.(\d+)\.ple\.")
 
 
 def source_dir(source: str, local_only: bool = False) -> Path | None:
+    """The checkpoint folder; with local_only, the cached one if it has every file prepare reads, else None."""
     if Path(source).is_dir():
         return Path(source)
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
 
-    try:
-        return Path(
-            snapshot_download(source, revision=REVISION if source == REPO else None, local_files_only=local_only)
-        )
-    except LocalEntryNotFoundError as e:
-        if local_only:
+    revision = REVISION if source == REPO else None
+    if local_only:
+        # Only what prepare reads: copies made by mlx-lm or oMLX skip files like README.md and still count.
+        try:
+            return Path(snapshot_download(source, revision=revision, local_files_only=True, allow_patterns=NEEDED))
+        except LocalEntryNotFoundError:
             return None
+    try:
+        return Path(snapshot_download(source, revision=revision))
+    except LocalEntryNotFoundError as e:
         sys.exit(str(e))  # offline, or the download failed: the hub's own message says which
 
 
