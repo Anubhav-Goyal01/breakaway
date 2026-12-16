@@ -214,3 +214,26 @@ def test_page_reads_ahead_survive_a_failed_request(tmp_path, monkeypatch, capfd)
         while k not in done:
             threading.Event().wait(0.001)
     assert done == [1, 2, 3] and capfd.readouterr().err.count("reading table pages ahead failed") == 1
+
+
+def test_slow_copy_forgets_every_page_read(tmp_path, monkeypatch):
+    """A copy far slower than a warm one means pages were evicted after being read: every map's pages
+    are read again by the next gather. A warm-speed copy, or a short one, changes nothing."""
+    path = tmp_path / "t.bin"
+    path.write_bytes(bytes(64 * 4096 + 4 * 4096))
+    wide = np.memmap(path, dtype=np.uint8, mode="r", shape=(4096, 64))
+    narrow = np.memmap(path, dtype=np.uint8, mode="r", offset=64 * 4096, shape=(4096, 4))
+    reads = []
+    monkeypatch.setattr(tables, "_pread_quietly", lambda fd, n, off: reads.append(off))
+    reader = PageReader([(wide, 0), (narrow, 1)])
+    rows = np.stack([np.arange(0, 4096, 32), np.arange(0, 4096, 32)], axis=-1)[None]
+    reader.read(rows)
+    first = sorted(reads)
+    for positions, seconds in ((128, 128 * PageReader.SLOW_COPY / 2), (32, 1.0)):
+        reads.clear()
+        reader.copied(positions, seconds)
+        reader.read(rows)
+        assert reads == []
+    reader.copied(128, 128 * PageReader.SLOW_COPY * 2)
+    reader.read(rows)
+    assert sorted(reads) == first

@@ -6,6 +6,7 @@ streams, and their output is added back to every stream with its own weight.
 """
 
 import math
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -1093,11 +1094,11 @@ class Qwen4(Runtime, nn.Module):
         rows = e.host_rows(ids, past)
         e._pages.read(rows)
         B, S, T = rows.shape
-        out = []
+        out, t = [], time.perf_counter()
         for f in ("weight", "scales", "biases"):
-            g = np.stack([e._maps[f][i][rows[..., i].reshape(-1)] for i in range(T)])
-            out.append(mx.array(g.reshape(T, B, S, -1)))
-        return tuple(out)
+            out.append(np.stack([e._maps[f][i][rows[..., i].reshape(-1)] for i in range(T)]))
+        e._pages.copied(B * S, time.perf_counter() - t)
+        return tuple(mx.array(g.reshape(T, B, S, -1)) for g in out)
 
     @property
     def gathers_on_host(self) -> bool:

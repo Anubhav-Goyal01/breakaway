@@ -124,6 +124,7 @@ class PageReader:
     memory instead of faulting them in one at a time. Remembers the pages it has read."""
 
     MIN_ROWS = 9  # a decode step's few rows fault in about as fast as a round of reads
+    SLOW_COPY = 20e-6  # seconds per gathered position: many times a warm copy, far under a faulting one
 
     def __init__(self, maps: list[tuple[np.memmap, int]]):
         """maps: (rows x row-bytes map, the table column its rows come from), in any order."""
@@ -138,6 +139,13 @@ class PageReader:
         self._ahead: queue.SimpleQueue = queue.SimpleQueue()
         self._generation = 0
         self._thread = None
+
+    def copied(self, positions: int, seconds: float) -> None:
+        """After copying `positions` rows from each table: a slow copy means pages read earlier have been evicted
+        since, and as rows are scattered most others have too, so forget every page read."""
+        if positions >= 64 and seconds > positions * self.SLOW_COPY:
+            for *_, seen in self._maps:
+                seen[:] = False
 
     def read_ahead(self, blocks, cancel=None) -> None:
         """read() each of `blocks` (an iterable of row arrays, consumed on a background thread) in order. A later
