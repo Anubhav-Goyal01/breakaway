@@ -390,6 +390,19 @@ def test_doctor_gives_a_report_link_and_a_filing_command_without_the_account_nam
     assert "gh issue create --repo Anubhav-Goyal01/breakaway --title" in out
 
 
+def test_doctor_runs_on_a_machine_that_is_refused(monkeypatch, tmp_path, capsys):
+    """A refused machine is pointed at the report: doctor must not need macOS's tools there."""
+
+    def no_sysctl(*a, **k):
+        raise FileNotFoundError("sysctl")
+
+    monkeypatch.setattr(cli, "machine", lambda: ("Linux", "aarch64", 0.0))
+    monkeypatch.setattr(cli.subprocess, "run", no_sysctl)
+    cli.main(["--model-dir", str(tmp_path / "qwen4"), "doctor"])
+    out = capsys.readouterr().out
+    assert "Linux on aarch64" in out and "Apple Silicon Macs only" in out and "mac=Linux+on+aarch64" in out
+
+
 @pytest.fixture
 def signals():
     """Restores the handlers claude() installs."""

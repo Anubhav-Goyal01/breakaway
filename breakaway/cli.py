@@ -342,13 +342,17 @@ def doctor(args) -> None:
     import mlx.core as mx
 
     system, arch, memory = machine()
-    chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+    if system == "Darwin":
+        chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
+        mac = f"{chip.strip()}, {memory:.0f} GB, macOS {platform.mac_ver()[0]}"
+    else:  # doctor is what a refused machine is told to run, so it must work there too
+        mac = f"{system} on {arch}"
     disk = shutil.disk_usage(args.model_dir if args.model_dir.exists() else Path.home()).free / 1e9
     files = ["config.json", "model.safetensors.index.json", "model-mtp.safetensors", "tokenizer.json"]
     missing = [f for f in files if not (args.model_dir / f).exists()]
     facts = {
         "breakaway": __version__,
-        "Mac": f"{chip}, {memory:.0f} GB, macOS {platform.mac_ver()[0]}",
+        "Mac": mac,
         "MLX": mx.__version__,
         "Python": platform.python_version(),
         "model": f"{home_relative(args.model_dir)} ({'ready' if not missing else 'missing ' + ', '.join(missing)})",
