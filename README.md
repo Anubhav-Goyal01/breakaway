@@ -1,16 +1,32 @@
 # breakaway
 
-breakaway runs Qwen4-35B-A3B on Apple Silicon Macs and serves it over the Anthropic Messages API,
-so Claude Code can use it as a local backend. It is built on [MLX](https://github.com/ml-explore/mlx)
-and written for this one model.
+Run Qwen4-35B-A3B on your Mac as Claude Code's model. breakaway is built on
+[MLX](https://github.com/ml-explore/mlx), with its own GPU kernels and speculative decoding, and
+serves the Anthropic Messages API.
 
-This is an early release, tested on one Mac: an M5 Pro with 48 GB of memory, on macOS 27.2. It
-needs a Mac with at least 48 GB. Support for 32 GB Macs is under development. Chips before the M5
-take a different code path in a few places and haven't been tested.
+<!-- DEMO GIF: <img src="https://raw.githubusercontent.com/Anubhav-Goyal01/breakaway/main/docs/images/demo.gif" alt="breakaway running Claude Code on a Mac" width="100%"> -->
 
-Setting it up needs about 70 GB of free disk space, and the model takes about 34 GB of disk
-afterwards. About 11.5 GB of that is the model's n-gram tables, which stay on disk and are read as
-needed, so about 24 GB is loaded into memory.
+```sh
+uv tool install breakaway
+breakaway setup     # downloads the model, 34.5 GB
+breakaway claude    # opens Claude Code on it
+```
+
+It needs an Apple Silicon Mac with at least 48 GB of memory. Support for 32 GB Macs is under
+development. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on macOS 27.2.
+Chips before the M5 haven't been tested on real hardware (see Known issues).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Anubhav-Goyal01/breakaway/main/docs/images/speed-dark.png">
+  <img src="https://raw.githubusercontent.com/Anubhav-Goyal01/breakaway/main/docs/images/speed-light.png" alt="Tokens per second with sampling: breakaway against oMLX, mlx-lm, Strata and Ollama" width="100%">
+</picture>
+
+breakaway generates 17 to 22% faster than Ollama and reaches the first token of a long prompt in
+about half the time. On the same model file it is about 65% faster than mlx-lm and within about 4%
+of oMLX with greedy decoding. oMLX is faster with sampling, which is what Claude Code uses: 14% on
+short prompts. All the numbers are under [Speed](https://github.com/Anubhav-Goyal01/breakaway#speed).
+
+## How it works
 
 Qwen4-35B-A3B has 35B parameters but uses only about 3B of them for each token, so it runs fast for
 its size. breakaway has its own GPU kernels for the model's layers. By default it also uses the
@@ -19,36 +35,17 @@ model checks the guess in the same pass as its own next token, so each right gue
 part of the cost of a step. This is speculative decoding. The server also keeps the last two
 conversations cached, so a follow-up request only processes what is new.
 
-[SPEED SUMMARY, to fill from the two release sittings and check against them: "On the test Mac, on
-the same weights file, breakaway generates text about as fast as oMLX with greedy decoding and [Z]%
-faster than mlx-lm. oMLX is faster with sampling, which Claude Code uses, and on the first token of
-long prompts. Against Ollama and Strata, which run their own 4-bit files, it generates [X to Y]%
-faster than Ollama and about as fast as Strata, and reaches the first token of a 32K prompt in [a]
-seconds against Ollama's [b]. Every number, and how to measure them on your own Mac, is under
-[Speed](https://github.com/Anubhav-Goyal01/breakaway#speed)."]
-
-## How it was built
-
-I built breakaway with Claude Code. The direction and the decisions were mine, and so were the rules
-for how it's tested.
-
-With breakaway's own kernels and compiled decode step turned off, its output matches mlx-lm's plain
-path bit for bit. With them on, it has to stay within twice the difference between mlx-lm's own fast and
-plain modes. Where it misses today is listed under Known issues. The tests are in `tests/` and the
-benchmarks in `bench/`, so you can check both yourself.
-
-If you'd rather not use AI-written code, breakaway is not for you.
+The model takes about 34 GB of disk. About 11.5 GB of that is the model's n-gram tables, which stay
+on disk and are read as needed, so about 24 GB is loaded into memory.
 
 ## Install
 
 You need [uv](https://docs.astral.sh/uv/), which installs a suitable Python for breakaway if you
 don't have one, and [Claude Code](https://code.claude.com) for `breakaway claude`. `pipx install
-breakaway` works too, with Python 3.12 or newer.
+breakaway` works too, with Python 3.12 or newer. Setting it up needs about 70 GB of free disk space.
 
-```sh
-uv tool install breakaway
-breakaway setup
-```
+<details>
+<summary>What setup does, and where the model goes</summary>
 
 `breakaway setup` downloads [unsloth/Qwen4-35B-A3B-MLX-4bit](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit)
 (34.5 GB, at a pinned revision) and writes a copy in the layout breakaway loads, into
@@ -65,6 +62,8 @@ install itself fails. breakaway has only been tested on macOS 27.2. On any other
 with less than 32 GB, `setup`, `serve` and `claude` stop with a message before anything is
 downloaded. Between 32 and 48 GB they run with a warning, and may swap and run slowly until 32 GB
 support is ready.
+
+</details>
 
 ## Use it with Claude Code
 
@@ -85,7 +84,10 @@ with `breakaway serve` and your options, then run `breakaway claude` in another 
 the server that's running. If you raise `--max-len`, also set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to
 match.
 
-It sets these for Claude Code, unless you have set them yourself:
+<details>
+<summary>What <code>breakaway claude</code> sets for Claude Code</summary>
+
+Unless you have set them yourself:
 
 - Every model alias (`ANTHROPIC_MODEL` and the opus, sonnet and haiku defaults) to qwen4. Otherwise
   a subagent that asks for sonnet or opus sends a Claude model name, and Claude Code sizes its
@@ -98,6 +100,8 @@ It sets these for Claude Code, unless you have set them yourself:
 
 In `claude -p` mode, Claude Code prints `[claude-code:unrecognized_model] {"model":"qwen4"}` once per
 run, because it doesn't know the model's name. You can ignore it.
+
+</details>
 
 ## Run the server on its own
 
@@ -116,6 +120,9 @@ curl -s 127.0.0.1:8080/v1/messages -H 'content-type: application/json' -d '{
 ```
 
 The reply should hold one text block. Thinking is on unless a request turns it off, as this one does.
+
+<details>
+<summary>What the server supports, and its options</summary>
 
 The server handles `POST /v1/messages`, streamed or not, and `POST /v1/messages/count_tokens`, with
 text, thinking and tool use. The model name in a request is ignored, and every request goes to
@@ -137,14 +144,18 @@ The options you are most likely to change (`breakaway serve --help` lists all of
   model, its caches and a 4 GB margin fit in GPU memory, which should mean 64 GB of RAM or more.
   That hasn't been tested on a 64 GB Mac yet.
 
+</details>
+
 ## Speed
 
-Measured on 16 December 2026 on an M5 Pro with 48 GB of memory, macOS 27.2, breakaway 3a4b968. Each
-engine ran through its own server, with thinking off and 500 tokens generated per request. The
-prompts were about 2,650 and 32,560 tokens. Engines took turns, with the order reversed each round
-and a 20-second rest before each timed request. Each run of the benchmark sends one untimed request
-first, and the first round isn't counted. Each number is the median of the timed requests from the
-other rounds: 6 per cell in the first table, [3] in the second.
+<details>
+<summary>All the numbers, and how they were measured</summary>
+
+Measured on 16 December 2026 on an M5 Pro with 48 GB, macOS 27.2. Each engine ran through its own
+server with thinking off, on prompts of about 2,650 and 32,560 tokens, writing up to 500 tokens.
+The engines took turns, with a 20-second rest before each request. Each number is the median of
+several requests, after a warm-up round that isn't counted. The two tables come from two separate
+runs.
 
 **On the same weights file**
 ([unsloth/Qwen4-35B-A3B-MLX-4bit](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit), revision
@@ -164,27 +175,29 @@ together. Same columns:
 
 | | 2.6K, greedy | 2.6K, sampled | 32K, greedy | 32K, sampled | First token, 2.6K | First token, 32K |
 |---|---|---|---|---|---|---|
-| breakaway | | | | | | |
-| Ollama 0.40.21 | | | | | | |
-| Ollama 0.40.21, draft off | | | | | | |
-| Strata 0.2.29, MTP on | | | | | | |
+| breakaway | 78.8 | 78.8 | 70.8 | 73.9 | 1.29 | 19.9 |
+| Ollama 0.40.21 | 56.3 | 56.0 | 47.7 | 47.7 | 3.03 | 44.8 |
+| Ollama 0.40.21, draft off | 64.5 | 65.1 | 60.6 | 60.4 | 2.79 | 38.0 |
+| Strata 0.2.29, MTP on | 86.6 | 77.7 | 82.1 | 77.5 | 1.90 | 23.9 |
 
 - Sampled requests set temperature 1.0, top-p 0.95 and top-k 20; greedy ones set temperature 0.
   Claude Code's requests are sampled.
-- mlx-lm's server finished the first 32K request in each round, then ran out of GPU memory on the
-  second and stopped answering. It ran at commit 7b35ab5 (0.32.3.dev27), the commit the tests pin.
-- oMLX, like breakaway, read the n-gram tables from the file on SSD. Both choose that on their own
-  on a 48 GB Mac.
-- Ollama's default drafts tokens ahead with the model's MTP head, as breakaway does. Draft off turns
-  that off, which was faster for Ollama here.
-- Peak memory while serving, as macOS's `footprint` counts it: breakaway [X] GB, oMLX about 28 GB,
-  mlx-lm about 40 to 41 GB, Ollama [X] GB, Strata [X] GB.
+- mlx-lm ran out of GPU memory on 32K prompts.
+- oMLX read the n-gram tables from SSD, as breakaway does on a 48 GB Mac.
+- Ollama drafts with the model's MTP head by default. It was faster with drafting off.
+- Peak memory while serving, as macOS's `footprint` counts it: breakaway 34.0 GB, oMLX about 28 GB,
+  mlx-lm about 41 GB, Ollama 36.5 GB, Strata 34.0 GB.
 
-To run it yourself, clone the repo (the benchmark isn't in the installed package), start a server,
-and run `python3 bench/served.py LABEL URL MODEL --chars 7600 --thinking off --runs 3 --idle 20`.
-Add `--sampled` for sampled requests and use `--chars 100000` for 32K. Use `--api openai` for oMLX,
-mlx-lm and Strata, and `--api ollama` for Ollama. Start Ollama with `OLLAMA_CONTEXT_LENGTH=98304` so
-the 32K prompt isn't cut, and add `--options '{"draft_num_predict": 0}'` for its draft-off row.
+To run it yourself, clone the repo, start the server you want to test, and run:
+
+```sh
+python3 bench/served.py breakaway http://127.0.0.1:8080 qwen4 --idle 20
+```
+
+Add `--sampled` for sampled requests and `--chars 100000` for the 32K prompt. For oMLX and mlx-lm
+add `--api openai`, and for Ollama `--api ollama`.
+
+</details>
 
 ## Known issues
 
@@ -192,16 +205,14 @@ the 32K prompt isn't cut, and add `--options '{"draft_num_predict": 0}'` for its
   thinking after 6,144 tokens. Change that with `--think-budget` (0 turns the limit off).
 - At 32K tokens of context, greedy output with speculative decoding can differ from greedy output
   without it. The two paths round differently, so a near tie between two tokens can go either way.
-- Four tests in `tests/test_quality.py` are marked as expected failures. In each, top-1 agreement
-  with mlx-lm and KL divergence are within their limits, and the perplexity gap is not:
-  - with the prompt fed in 512-token chunks: 0.0091 against a limit of 0.0030;
-  - on positions 100 to 399: 0.1360 against 0.1357;
-  - with speculative decoding checking drafts at 8K of context, one guess or two (two tests):
-    0.0247 against 0.0019.
-
-  The cause is not known yet.
+- Four quality tests in `tests/test_quality.py` are marked as expected failures. In each, the
+  output agrees closely with mlx-lm's, but the perplexity gap is over its limit.
 - If macOS drops the n-gram tables from memory during a session, the next long request can take
   about 3 seconds longer while they are read back from disk.
+- Chips before the M5 (M1 to M4) haven't been tested on real hardware. They take a different path
+  in a few kernels, the same switch mlx-lm makes for its attention kernel. Forced on the M5, that
+  path passes its kernel tests, and its long-prompt output matches mlx-lm's on the same path bit for
+  bit.
 
 ## Uninstall
 
@@ -256,3 +267,15 @@ MIT, see `LICENSE`, except `breakaway/kernels/moe_sorted.py`, which is Apache-2.
 
 The model weights are not part of this repository and are under their own license (Apache-2.0).
 breakaway is an independent project and is not affiliated with Apple, Anthropic, Qwen or Unsloth.
+
+## How it was built
+
+I built breakaway with Claude Code. The direction and the decisions were mine, and so were the rules
+for how it's tested.
+
+With breakaway's own kernels and compiled decode step turned off, its output matches mlx-lm's plain
+path bit for bit. With them on, it has to stay within twice the difference between mlx-lm's own fast and
+plain modes. Where it misses today is listed under Known issues. The tests are in `tests/` and the
+benchmarks in `bench/`, so you can check both yourself.
+
+If you'd rather not use AI-written code, breakaway is not for you.

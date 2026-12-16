@@ -42,6 +42,9 @@ breakaway = "breakaway.cli:main"
 [tool.hatch.version]
 path = "breakaway/__init__.py"
 
+[tool.hatch.build.targets.sdist]
+exclude = ["docs/images"]
+
 [tool.uv]
 default-groups = []
 
