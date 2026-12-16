@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from breakaway import __version__
 from breakaway.api import EFFORTS, Assembler, RequestError, to_chat
 from breakaway.chat import ChatFormat
+from breakaway.cli import home_relative
 from breakaway.prefix_cache import load_engine
 
 MAX_BODY = 32 * 1024 * 1024  # the Messages API's own request size limit
@@ -593,11 +594,17 @@ def port_free(host: str, port: int) -> bool:
     return True
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def main(argv=None, from_cli: bool = False):
+    """from_cli: run by `breakaway serve`, which passes the model folder and the draft head itself."""
+    p = argparse.ArgumentParser(prog="breakaway serve" if from_cli else None, description=__doc__.split("\n\n")[0])
     p.add_argument("--version", action="version", version=f"breakaway {__version__}")
-    p.add_argument("model_dir")
-    p.add_argument("--mtp", help="the model's draft head (Qwen4: mtp.* tensors), for speculative decoding")
+    p.add_argument("model_dir", help=argparse.SUPPRESS if from_cli else None)
+    p.add_argument(
+        "--mtp",
+        help=argparse.SUPPRESS
+        if from_cli
+        else "the model's draft head (Qwen4: mtp.* tensors), for speculative decoding",
+    )
     p.add_argument(
         "--draft-lm-head-bits",
         type=int,
@@ -693,7 +700,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         sys.exit(130)
     print(
-        f"breakaway: serving {args.model_dir} on http://{args.host}:{args.port} (ready in {time.perf_counter() - t0:.1f}s)",
+        f"breakaway: serving {home_relative(args.model_dir)} on http://{args.host}:{args.port} (ready in {time.perf_counter() - t0:.1f}s)",
         flush=True,
     )
     try:

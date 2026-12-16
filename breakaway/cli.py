@@ -35,7 +35,7 @@ CLAUDE_ENV = {
 
 def server_argv(model_dir: Path, mtp: bool, rest: list[str]) -> list[str]:
     if not (model_dir / "config.json").exists():
-        sys.exit(f"no model in {model_dir}: run `breakaway setup` first")
+        sys.exit(f"no model in {home_relative(model_dir)}: run `breakaway setup` first")
     head = ["--mtp", str(model_dir / "model-mtp.safetensors")] if mtp else []
     return [str(model_dir), *head, *rest]
 
@@ -154,7 +154,9 @@ def setup(args) -> None:
 def serve(args, rest: list[str]) -> None:
     from breakaway.server import main
 
-    main(server_argv(args.model_dir, not args.no_mtp, rest))
+    if "-h" in rest or "--help" in rest:  # works before setup, and lists only what a user passes
+        main(["--help"], from_cli=True)
+    main(server_argv(args.model_dir, not args.no_mtp, rest), from_cli=True)
 
 
 def claude(args, rest: list[str]) -> None:
@@ -187,7 +189,7 @@ def claude(args, rest: list[str]) -> None:
 def start_server(args) -> None:
     log = STATE / "server.log"
     argv = server_argv(args.model_dir, not args.no_mtp, ["--port", str(args.port)])
-    print(f"starting the server (output in {log})", flush=True)
+    print(f"starting the server (output in {home_relative(log)})", flush=True)
     seen = log.stat().st_size if log.exists() else 0
     # Its own session, so a Ctrl-C meant for Claude Code doesn't stop it.
     with open(log, "a") as out:
@@ -298,7 +300,12 @@ def doctor(args) -> None:
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(prog="breakaway", description="Run Qwen4-35B-A3B on a Mac and use it from Claude Code.")
     p.add_argument("--version", action="version", version=f"breakaway {__version__}")
-    p.add_argument("--model-dir", type=Path, default=MODEL_DIR, help=f"where the model is kept (default {MODEL_DIR})")
+    p.add_argument(
+        "--model-dir",
+        type=Path,
+        default=MODEL_DIR,
+        help=f"where the model is kept (default {home_relative(MODEL_DIR)})",
+    )
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("setup", help="download and prepare the model (about 70 GB free disk while it runs)")
     s.add_argument("--keep-download", action="store_true", help="keep the downloaded files in the Hugging Face cache")

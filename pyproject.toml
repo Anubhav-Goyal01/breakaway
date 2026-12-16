@@ -20,7 +20,7 @@ dependencies = [
     "numpy>=2,<3",  # host tables are memory maps (breakaway.tables)
     "tokenizers>=0.23,<1",  # 1.0 drops Tokenizer.encode
     "jinja2>=3.1.6,<4",  # 3.1.6 closes known sandbox escapes in chat templates
-    "huggingface-hub>=1,<3",
+    "huggingface-hub>=2.7,<3",
 ]
 
 [dependency-groups]

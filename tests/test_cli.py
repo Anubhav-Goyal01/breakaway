@@ -392,3 +392,22 @@ def test_ctrl_c_while_the_model_loads_stops_the_loading_server(monkeypatch, tmp_
         assert e.code == 130
     assert stopped == ["terminate", "wait"]
     assert not (tmp_path / "server-8080.pid").exists()
+
+
+def test_serve_help_works_before_setup_and_lists_only_what_a_user_passes(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(tmp_path / "none"), "serve", "--help"])
+    out = capsys.readouterr().out
+    assert e.value.code == 0 and out.startswith("usage: breakaway serve")
+    assert "--port" in out and "model_dir" not in out and "--mtp" not in out
+
+
+def test_messages_show_paths_under_home_with_a_tilde(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    with pytest.raises(SystemExit) as e:
+        cli.server_argv(tmp_path / "models" / "qwen4", True, [])
+    assert e.value.code == "no model in ~/models/qwen4: run `breakaway setup` first"
