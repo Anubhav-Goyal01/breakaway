@@ -1,7 +1,6 @@
 """Host gather (Qwen4Options.host_gather): the n-gram rows the host computes in numpy equal the
 rows the graph computes (NGramEmbedding.rows), bit for bit, with end-of-sequence blocking in
-the new tokens and the history. CPU only, except test_host_gathered_rows_give_the_same_logits,
-which needs BREAKAWAY_QWEN4."""
+the new tokens and the history. The tests that load the model need BREAKAWAY_QWEN4."""
 
 import types
 
@@ -108,3 +107,38 @@ def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_pa
         assert run(host) == want
     finally:
         del host.__dict__["deferring"]
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+def test_deferred_gathers_change_no_plain_token(pair, qwen4_with, qwen4_path, sampled, monkeypatch):
+    """Plain decoding on a host-gather model builds each step before reading the token it needs.
+    Tokens match the in-memory pair, and a stream closed early leaves the cache as building after
+    the read does."""
+
+    from breakaway import speculative as sp
+
+    _, ours, _ = pair
+    host = _host_model(qwen4_with, qwen4_path)
+    prompt = mx.array(eval_ids()[:700])[None]
+
+    def run(model, n=None, take=None):
+        cache = model.make_cache(4096)
+        if sampled:
+            g = sp.sample_stream(model, prompt, sp.Sampling(), cache, seed=3, n=n)
+        else:
+            g = sp.greedy_stream(model, prompt, cache, n=n)
+        tokens = list(g) if take is None else [next(g) for _ in range(take)]
+        g.close()
+        return tokens, cache
+
+    assert host.gathers_on_host and not ours.gathers_on_host
+    want = run(ours, n=64)[0]
+    assert run(host, n=64)[0] == want
+    early, deferred = run(host, take=20)
+    monkeypatch.setattr(type(host), "gathers_on_host", False)
+    assert run(host, n=64)[0] == want
+    late, undeferred = run(host, take=20)
+    assert early == late == want[:20]
+    assert deferred.position == undeferred.position
+    for a, b in zip(deferred.arrays(), undeferred.arrays(), strict=True):
+        assert mx.array_equal(a, b).item()

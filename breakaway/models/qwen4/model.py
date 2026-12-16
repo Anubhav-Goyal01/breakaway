@@ -1041,6 +1041,10 @@ class Qwen4(Runtime, nn.Module):
             out.append(mx.array(g.reshape(T, B, S, -1)))
         return tuple(out)
 
+    @property
+    def gathers_on_host(self) -> bool:
+        return bool(getattr(self, "_host_layers", None))
+
     def deferring(self, build):
         """build() with host gathers deferred to placeholder rows. Returns (result, fill); fill()
         gathers and writes the rows, and must run before anything that reads them is evaluated."""
@@ -1063,13 +1067,15 @@ class Qwen4(Runtime, nn.Module):
             for f in ("weight", "scales", "biases")
         ]
         jobs.append((tokens, cache.states[li].ple.history, e, bufs))
-        return tuple(mx.from_dlpack(b) for b in bufs)
+        # A copy would leave fill() writing buffers the GPU never reads.
+        return tuple(mx.from_dlpack(b, copy=False) for b in bufs)
 
     @staticmethod
     def _fill_host_inputs(jobs):
         """Write the deferred gathers in place; the jobs keep their buffers alive as long as fill is."""
         for tokens, history, e, bufs in jobs:
-            ids = np.array(tokens.astype(mx.int32)).astype(np.int64)
+            # Converted on the host: an op on tokens would queue behind work already dispatched after it.
+            ids = np.array(tokens).astype(np.int64)
             past = np.array(history).astype(np.int64)
             rows = e.host_rows(ids, past)
             for f, buf in zip(("weight", "scales", "biases"), bufs):

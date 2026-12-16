@@ -113,6 +113,24 @@ class Stats:
     round_log: list | None = None  # when a list: (time.perf_counter(), accepted) per round
 
 
+def _step_after(model, cache, y, pick):
+    """Dispatch the step after token y; returns (y read on the host, the next token)."""
+
+    def step():
+        return pick(model.forward(y, cache)[:, -1])[:, None]
+
+    if not getattr(model, "gathers_on_host", False):
+        nxt = step()
+        mx.async_eval(nxt)
+        return y.item(), nxt
+    # Built before y is ready, so only the n-gram gather waits for it.
+    nxt, fill = model.deferring(step)
+    tok = y.item()
+    fill()
+    mx.async_eval(nxt)
+    return tok, nxt
+
+
 def greedy_stream(model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None):
     """Plain greedy decoding, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
@@ -122,11 +140,9 @@ def greedy_stream(model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUN
         if n is not None and emitted + 1 == n:  # the last token: nothing to queue
             yield y.item()
             return
-        nxt = mx.argmax(model.forward(y, cache)[:, -1], axis=-1)[:, None]
-        mx.async_eval(nxt)
-        yield y.item()
+        tok, y = _step_after(model, cache, y, lambda logits: mx.argmax(logits, axis=-1))
+        yield tok
         emitted += 1
-        y = nxt
 
 
 def greedy(model, prompt: mx.array, n: int, cache=None, chunk: int = PREFILL_CHUNK) -> list[int]:
@@ -155,11 +171,9 @@ def sample_stream(
             yield y.item()
             return
         key, k = mx.random.split(key)
-        nxt = draw_candidate(*candidates(model.forward(y, cache)[:, -1], sampling), k)[:, None]
-        mx.async_eval(nxt)
-        yield y.item()
+        tok, y = _step_after(model, cache, y, lambda logits, k=k: draw_candidate(*candidates(logits, sampling), k))
+        yield tok
         emitted += 1
-        y = nxt
 
 
 def _mark(cache):
