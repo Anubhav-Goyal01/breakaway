@@ -303,12 +303,16 @@ LOW_MEMORY = (
 )
 
 
+# By path: /usr/sbin isn't on PATH for cron jobs, env -i and some tool runners.
+SYSCTL = "/usr/sbin/sysctl"
+
+
 def machine() -> tuple[str, str, float]:
     """The OS, the CPU architecture and the memory in GB as macOS counts it (GiB); 0 off macOS."""
     system, arch = platform.system(), platform.machine()
     memory = 0.0
     if system == "Darwin":
-        memory = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30
+        memory = int(subprocess.run([SYSCTL, "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30
     return system, arch, memory
 
 
@@ -343,7 +347,7 @@ def doctor(args) -> None:
 
     system, arch, memory = machine()
     if system == "Darwin":
-        chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
+        chip = subprocess.run([SYSCTL, "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
         mac = f"{chip.strip()}, {memory:.0f} GB, macOS {platform.mac_ver()[0]}"
     else:  # doctor is what a refused machine is told to run, so it must work there too
         mac = f"{system} on {arch}"

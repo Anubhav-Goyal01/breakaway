@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 from breakaway import cli
@@ -401,6 +403,16 @@ def test_doctor_runs_on_a_machine_that_is_refused(monkeypatch, tmp_path, capsys)
     cli.main(["--model-dir", str(tmp_path / "qwen4"), "doctor"])
     out = capsys.readouterr().out
     assert "Linux on aarch64" in out and "Apple Silicon Macs only" in out and "mac=Linux+on+aarch64" in out
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads this Mac's memory")
+def test_the_machine_is_read_without_sbin_on_the_path(monkeypatch, tmp_path, capsys):
+    """cron, env -i and some tool runners leave /usr/sbin, where sysctl is, off the PATH."""
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    system, arch, memory = cli.machine()
+    assert system == "Darwin" and memory > 0
+    cli.main(["--model-dir", str(tmp_path / "qwen4"), "doctor"])
+    assert "Apple" in capsys.readouterr().out
 
 
 @pytest.fixture
