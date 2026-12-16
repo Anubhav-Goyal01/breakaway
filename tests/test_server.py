@@ -1572,6 +1572,19 @@ def test_the_logged_peak_starts_after_loading():
     assert mx.get_peak_memory() < mx.get_active_memory() + 200e6
 
 
+def test_the_loaded_model_is_held_in_ram(capsys):
+    """Unwired, macOS compresses the model's buffers under memory pressure and each step unpacks them."""
+    from breakaway.server import worker
+
+    engine = type("Loaded", (), {"mx": mx})()
+    ready = {"event": threading.Event()}
+    threading.Thread(target=worker, args=(lambda: engine, queue.Queue(), ready, set()), daemon=True).start()
+    assert ready["event"].wait(30) and "error" not in ready
+    wired = mx.device_info().get("max_recommended_working_set_size", 0)
+    assert mx.set_wired_limit(0) == wired
+    assert f"up to {wired / 1e9:.2f} GB held in RAM" in capsys.readouterr().out
+
+
 def test_draft_depth_is_two_up_to_the_band_edge_unless_set():
     """Without --depth, prompts up to DEPTH_2_UP_TO tokens chain two guesses a round, longer ones one."""
     from breakaway.prefix_cache import DEPTH_2_UP_TO, draft_depth

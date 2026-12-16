@@ -60,9 +60,13 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
         return
     mx = getattr(engine, "mx", None)
     if mx is not None:
+        # Unwired, macOS compresses the model's buffers when memory runs short, and every step unpacks them.
+        wired = mx.device_info().get("max_recommended_working_set_size", 0)
+        mx.set_wired_limit(wired)
         # Loading sets a high-water mark serving never reaches: --log's peak starts here.
         print(
-            f"breakaway: loaded, peak {mx.get_peak_memory() / 1e9:.2f} GB, in use {mx.get_active_memory() / 1e9:.2f} GB",
+            f"breakaway: loaded, peak {mx.get_peak_memory() / 1e9:.2f} GB, in use {mx.get_active_memory() / 1e9:.2f} GB, "
+            f"up to {wired / 1e9:.2f} GB held in RAM",
             flush=True,
         )
         mx.reset_peak_memory()
