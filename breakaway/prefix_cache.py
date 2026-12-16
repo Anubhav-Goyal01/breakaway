@@ -352,12 +352,12 @@ class PrefixCache:
         )
 
 
-TABLES_MARGIN = 4 << 30
+MARGIN = 4 << 30
 
 
-def tables_fit(working_set: int, model_bytes: int, cache_bytes: int) -> bool:
-    """Whether the model with its n-gram tables in GPU memory, its caches and a margin fit the working set."""
-    return model_bytes + cache_bytes + TABLES_MARGIN <= working_set
+def fits(working_set: int, model_bytes: int, cache_bytes: int) -> bool:
+    """Whether the model, its caches at full length and a margin fit the working set."""
+    return model_bytes + cache_bytes + MARGIN <= working_set
 
 
 def load_engine(args) -> PrefixCache:
@@ -371,20 +371,19 @@ def load_engine(args) -> PrefixCache:
     mx.set_cache_limit(int(args.cache_limit_gb * (1 << 30)))
     path = Path(args.model_dir)
     package = package_for(path)
-    mode = args.tables
-    resident = mode == "resident"
-    if mode == "auto":
-        # Sized on a model built without weights: arrays that are never evaluated take no memory.
-        probe = package.build(package.Config.from_file(path / "config.json"))
-        size = lambda n: sum(a.nbytes for a in Cache(n, probe.new_states(n)).arrays())
-        per_row, fixed = size(2) - size(1), 2 * size(1) - size(2)
-        lens = args.slot_lens or [args.max_len] * args.slots
-        rows = min(sum(lens), args.held_cap or sum(lens))
-        cache = rows * per_row + fixed * len(lens) * (args.snapshots + 2)
+    # Sized on a model built without weights: arrays that are never evaluated take no memory.
+    probe = package.build(package.Config.from_file(path / "config.json"))
+    one, two = (sum(a.nbytes for a in Cache(n, probe.new_states(n)).arrays()) for n in (1, 2))
+    per_row, fixed = two - one, 2 * one - two
+    del probe
+    lens = args.slot_lens or [args.max_len] * args.slots
+    rows = min(sum(lens), args.held_cap or sum(lens))
+    cache = rows * per_row + fixed * len(lens) * (args.snapshots + 2)
+    working_set = mx.device_info().get("max_recommended_working_set_size", 0)
+    resident = args.tables == "resident"
+    if args.tables == "auto":
         files = [*path.glob("model-0*.safetensors"), *([Path(args.mtp)] if args.mtp else [])]
-        working_set = mx.device_info()["max_recommended_working_set_size"]
-        resident = tables_fit(working_set, sum(f.stat().st_size for f in files), cache)
-        del probe
+        resident = fits(working_set, sum(f.stat().st_size for f in files), cache)
     if resident:
         model = load(path, options=package.Options(host_gather=False), map_host=False)
     else:
@@ -406,4 +405,8 @@ def load_engine(args) -> PrefixCache:
         held_cap=args.held_cap or None,
     )
     engine.keep_windows = args.log_divergence
+    if not fits(working_set, mx.get_active_memory(), cache):
+        # Short of memory, macOS compresses the model's buffers and every step unpacks them. Wired, each request
+        # takes about 0.2 s longer, so only then.
+        mx.set_wired_limit(working_set)
     return engine
