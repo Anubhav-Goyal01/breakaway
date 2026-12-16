@@ -28,9 +28,9 @@ sooner. On the same model file it is about 65% faster than mlx-lm, whose Qwen4 p
 model's MTP head yet. With speculative decoding off in breakaway too, the gap is 17 to 21%.
 
 oMLX is faster on the same file with sampling, which is what Claude Code sends: 14% on short
-prompts. It also reaches the first token of a long prompt about 12% sooner and uses about 6 GB less
-memory. Strata, on its own file, generates 5 to 16% faster on three of four tests, and breakaway
-reaches the first token sooner. All the numbers are under [Speed](https://github.com/Anubhav-Goyal01/breakaway#speed).
+prompts. It also reaches the first token of a long prompt about 12% sooner. Strata, on its own
+file, generates 5 to 16% faster on three of four tests, and breakaway reaches the first token
+sooner. All the numbers are under [Speed](https://github.com/Anubhav-Goyal01/breakaway#speed).
 
 ## How it works
 
@@ -43,7 +43,7 @@ conversations cached, so a follow-up request only processes what is new.
 
 The model takes about 34 GB of disk. About 11.5 GB of that is the model's n-gram tables, which stay
 on disk and are read as needed, so about 24 GB is loaded into memory. With the context cache and
-working memory, macOS counts about 34 GB for the server while it serves a 32K-token prompt.
+working memory, macOS counts about 30 GB for the server while it serves a 32K-token prompt.
 
 ## Install
 
@@ -228,6 +228,8 @@ Unsloth's UD-Q4_K_XL GGUF, MTP on). Same columns:
   about 28 GB, mlx-lm about 41 GB with its prompt cache. Against Ollama: breakaway 33.9 GB, Ollama
   32.9 GB. Strata reads its experts from its file through memory mapping, so its number isn't
   comparable.
+  breakaway 0.1.1 brings its own peak on the 32K prompt down to about 30 GB. The other engines
+  weren't measured again.
 
 To run it yourself, clone the repo, start the server you want to test, and run:
 

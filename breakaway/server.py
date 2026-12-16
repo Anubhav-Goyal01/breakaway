@@ -655,7 +655,7 @@ def main(argv=None, from_cli: bool = False):
         type=int,
         default=6144,
         help="thinking tokens after which the server closes the thinking itself and the model answers "
-        "(a request's thinking.budget_tokens overrides it; 0: no budget)",
+        "(a request's thinking.budget_tokens can lower it; 0: no budget)",
     )
     p.add_argument(
         "--route-after",
