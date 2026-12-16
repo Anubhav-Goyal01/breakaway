@@ -169,8 +169,11 @@ def own_settings(rest: list[str]) -> tuple[dict, list[str]]:
 
 
 def pinned_settings(port: int, own: dict | None = None) -> dict:
-    """The user's own --settings, if any, with what has to reach this server over its env."""
+    """Claude Code's settings for this server: the tested defaults (the shell's value where it sets one),
+    then the user's own --settings, then what has to reach this server."""
     own = own or {}
+    # Settings files outrank the shell, so a user's "ANTHROPIC_MODEL": "opus" would otherwise win over these.
+    defaults = {key: os.environ.get(key, value) for key, value in CLAUDE_ENV.items()}
     env = {
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
         "ANTHROPIC_AUTH_TOKEN": os.environ.get("BREAKAWAY_API_KEY", "local"),
@@ -178,7 +181,7 @@ def pinned_settings(port: int, own: dict | None = None) -> dict:
     }
     # Claude Code takes an empty value as unset for choosing the provider.
     pinned = {**env, **{f"CLAUDE_CODE_USE_{p}": "" for p in PROVIDERS}}
-    return {**own, "env": {**own.get("env", {}), **pinned}}
+    return {**own, "env": {**defaults, **own.get("env", {}), **pinned}}
 
 
 def servers() -> list[int]:
@@ -203,7 +206,10 @@ def setup(args) -> None:
         sys.exit(
             "a breakaway server is running: stop it first (`breakaway stop`, or Ctrl-C where `breakaway serve` runs)"
         )
-    prepare(args.model_dir, delete_source=not args.keep_download)
+    try:
+        prepare(args.model_dir, delete_source=not args.keep_download)
+    except KeyboardInterrupt:  # a re-run resumes the download, and an unfinished model is prepared again
+        sys.exit(130)
     print("next: `breakaway claude`, or `breakaway serve` for the server alone")
 
 

@@ -597,3 +597,31 @@ def test_a_users_own_settings_for_claude_are_merged_not_dropped(monkeypatch, tmp
 def test_claude_code_loads_every_tool_up_front(monkeypatch):
     monkeypatch.delenv("ENABLE_TOOL_SEARCH", raising=False)
     assert cli.claude_env(8080)["ENABLE_TOOL_SEARCH"] == "false"
+
+
+def test_claude_codes_tested_defaults_outrank_its_settings_files(monkeypatch):
+    """A settings file's "ANTHROPIC_MODEL": "opus" beats the shell; the --settings file beats it."""
+    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+    env = cli.pinned_settings(8080)["env"]
+    assert env["ANTHROPIC_MODEL"] == "qwen4" and env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == str(cli.CONTEXT)
+    monkeypatch.setenv("ANTHROPIC_MODEL", "from-shell")
+    assert cli.pinned_settings(8080)["env"]["ANTHROPIC_MODEL"] == "from-shell"
+    own = {"env": {"ANTHROPIC_MODEL": "from-own", "ANTHROPIC_BASE_URL": "https://elsewhere.example"}}
+    env = cli.pinned_settings(8080, own)["env"]
+    assert env["ANTHROPIC_MODEL"] == "from-own" and env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080"
+
+
+def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
+    from breakaway import prepare
+
+    def interrupted(dst, delete_source=False):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    monkeypatch.setattr(prepare, "prepare", interrupted)
+    try:
+        cli.main(["--model-dir", str(tmp_path / "qwen4"), "setup"])
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C ended in a traceback")
+    except SystemExit as e:
+        assert e.code == 130
