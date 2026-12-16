@@ -379,9 +379,11 @@ def test_experts_give_the_default_row_ids_once_per_shape():
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 7, 16, 64, 2048])
 @pytest.mark.parametrize("compiled", [False, True])
-def test_moe_tail_is_the_separate_ops(rows, compiled):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_moe_tail_is_the_separate_ops(rows, compiled, grouped):
     """Routed experts' weighted sum plus the gated shared expert equal MoE.__call__'s separate
-    ops bit for bit, with the gate read in place from a wider product as stacked models give it."""
+    ops bit for bit, with the gate read in place from a wider product as stacked models give it,
+    and with the routed rows read in place from a shuffled order through its inverse."""
     from breakaway.kernels.moe_tail import moe_tail
 
     mx.random.seed(60 + rows)
@@ -389,12 +391,16 @@ def test_moe_tail_is_the_separate_ops(rows, compiled):
     weights = mx.softmax(mx.random.normal((1, rows, 8)) * 2, axis=-1)
     wide = (mx.random.normal((1, rows, 1025)) * 3).astype(mx.bfloat16)
     shared = mx.random.normal((1, rows, 2048)).astype(mx.bfloat16)
+    order = mx.random.permutation(rows * 8).astype(mx.uint32)
+    shuffled, inv = routed.reshape(-1, 1, 2048)[order], mx.argsort(order)
 
     def separate(routed, weights, wide, shared):
         r = (routed * weights[..., None]).sum(axis=-2).astype(routed.dtype)
         return r + mx.sigmoid(wide[..., 1024:]) * shared
 
     def fused(routed, weights, wide, shared):
+        if grouped:
+            return moe_tail(shuffled, weights, wide, shared, 1024, inv)
         return moe_tail(routed, weights, wide, shared, 1024)
 
     if compiled:
@@ -688,6 +694,38 @@ def test_fused_moe_is_the_separate_ops(bits, rows, compiled, monkeypatch):
     separate = run(lambda x: m(x))
     assert fused.dtype == separate.dtype and fused.shape == separate.shape
     assert mx.array_equal(fused, separate).item(), (fused != separate).sum()
+
+
+@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8)])
+@pytest.mark.parametrize("rows", [127, 128, 129, 1840, 2048])
+@pytest.mark.parametrize("skewed", [False, True])
+def test_grouped_moe_is_the_separate_ops(bits, rows, skewed, monkeypatch):
+    """Prompt-sized MoE calls whose tail reads the expert-grouped rows in place equal the calls
+    that copy them back into token order, bit for bit; calls under 128 tokens keep the copy."""
+    from breakaway.models.qwen4.model import MoE
+
+    m = _moe_block(bits)
+    mx.random.seed(100 + rows)
+    x = mx.random.normal((1, rows, 2048))
+    if skewed:
+        # Most tokens near one point pick the same experts; the rest leave some with a row or two.
+        x[:, : rows * 3 // 4] = mx.random.normal((1, 1, 2048)) * 4 + x[:, : rows * 3 // 4] * 0.05
+    x = x.astype(mx.bfloat16)
+    taken, real = [], MoE.sorts_in_place
+
+    def counting(*a):
+        ok = real(*a)
+        taken.append(ok)
+        return ok
+
+    monkeypatch.setattr(MoE, "sorts_in_place", counting)
+    grouped = m(x)
+    mx.eval(grouped)
+    assert taken == [rows >= 128]
+    monkeypatch.setattr(MoE, "sorts_in_place", lambda *a: False)
+    copied = m(x)
+    assert grouped.dtype == copied.dtype and grouped.shape == copied.shape
+    assert mx.array_equal(grouped, copied).item(), (grouped != copied).sum()
 
 
 def test_fused_moe_leaves_batched_calls_alone(monkeypatch):

@@ -578,36 +578,38 @@ class Experts(nn.Module):
 
     def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
         """x: (B, S, 1, 1, d); idx: (B, S, k). Returns (B, S, k, 1, d). both: idx then idx + num_experts."""
-        sort = idx.size >= self.SORT_FROM
-        ids = idx
-        if sort:
-            # Group rows by expert so each expert's matrix is read once for all its tokens.
-            k = idx.shape[-1]
-            flat = idx.flatten()
-            order = mx.argsort(flat)
-            x, ids = x.flatten(0, -3)[order // k], flat[order]
+        if idx.size >= self.SORT_FROM:
+            out, order = self.by_expert(x, idx)
+            return mx.unflatten(out[mx.argsort(order)], 0, idx.shape)
         stacked = self.__dict__.get("_gate_up")
-        if stacked is not None and not sort:
+        if stacked is not None:
             # Up's expert e is row num_experts + e of the stacked buffer.
-            k = ids.shape[-1]
+            k = idx.shape[-1]
             both = mx.gather_qmm(
                 x,
                 *stacked,
                 lhs_indices=row_ids(tuple(x.shape[:-2])),
                 rhs_indices=both
                 if both is not None
-                else mx.concatenate([ids, ids + self.gate_proj.weight.shape[0]], axis=-1),
+                else mx.concatenate([idx, idx + self.gate_proj.weight.shape[0]], axis=-1),
                 transpose=True,
                 group_size=self.gate_proj.group_size,
                 bits=self.gate_proj.bits,
             )
             hidden = nn.silu(both[..., :k, :, :]) * both[..., k:, :, :]
         else:
-            hidden = nn.silu(self.gate_proj(x, ids, sort)) * self.up_proj(x, ids, sort)
-        out = self.down_proj(hidden, ids, sort)
-        if sort:
-            out = mx.unflatten(out[mx.argsort(order)], 0, idx.shape)
-        return out
+            hidden = nn.silu(self.gate_proj(x, idx)) * self.up_proj(x, idx)
+        return self.down_proj(hidden, idx)
+
+    def by_expert(self, x: mx.array, idx: mx.array) -> tuple[mx.array, mx.array]:
+        """The outputs (n, 1, d) for the n picks in idx grouped by expert, and the order that groups them."""
+        # Grouped, each expert's matrix is read once for all its tokens.
+        k = idx.shape[-1]
+        flat = idx.flatten()
+        order = mx.argsort(flat)
+        x, ids = x.flatten(0, -3)[order // k], flat[order]
+        hidden = nn.silu(self.gate_proj(x, ids, True)) * self.up_proj(x, ids, True)
+        return self.down_proj(hidden, ids, True), order
 
 
 class MoE(nn.Module):
@@ -661,7 +663,13 @@ class MoE(nn.Module):
             weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
 
         xe = mx.expand_dims(x, (-2, -3))
-        routed = self.switch_mlp(xe, idx, both).squeeze(-2)
+        inv = None
+        if self.use_kernels and self.sorts_in_place(x, idx, weights):
+            routed, order = self.switch_mlp.by_expert(xe, idx)
+            # The tail reads the grouped rows where they are, so nothing is copied back into token order.
+            inv = mx.put_along_axis(mx.zeros_like(order), order, mx.arange(order.size, dtype=order.dtype), axis=0)
+        else:
+            routed = self.switch_mlp(xe, idx, both).squeeze(-2)
 
         s = self.shared_expert
         sin = _stacked_product(self, "_shared_in", x, s.gate_proj)
@@ -672,10 +680,20 @@ class MoE(nn.Module):
             g, u, gate = s.gate_proj(x), s.up_proj(x), self.shared_expert_gate(x)
             gate_src, gate_at = gate, 0
         shared = s.down_proj(nn.silu(g) * u)
-        if self.use_kernels and tail_fits(routed, weights, shared):
-            return moe_tail(routed, weights, gate_src, shared, gate_at)
+        if inv is not None or (self.use_kernels and tail_fits(routed, weights, shared)):
+            return moe_tail(routed, weights, gate_src, shared, gate_at, inv)
         routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
         return routed + mx.sigmoid(gate) * shared
+
+    def sorts_in_place(self, x: mx.array, idx: mx.array, weights: mx.array) -> bool:
+        """Whether the tail reads grouped expert outputs in place: prompt-sized calls whose tail kernel fits."""
+        # The floor is MLX's own for its grouped kernel, so compiled and verify calls keep today's path.
+        return (
+            not one_row_at_a_time()
+            and idx.size // self.switch_mlp.gate_proj.weight.shape[0] >= 4
+            and weights.dtype == mx.float32
+            and x.dtype in (mx.bfloat16, mx.float16)
+        )
 
     def _fused(self):
         """The four quantized matrices kernels.moe_fused reads, or None until both stacks are built."""
