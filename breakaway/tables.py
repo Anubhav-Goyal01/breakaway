@@ -90,8 +90,7 @@ _READ_CAP = 1 << 20
 
 
 class PageReader:
-    """Reads the file pages a row gather will touch, many at once, so the copy that follows finds them in
-    memory instead of faulting them in one at a time. Remembers the pages it has read."""
+    """Reads, many at once, the pages a row gather will touch that it hasn't read, so the copy doesn't fault them in."""
 
     MIN_ROWS = 9  # a decode step's few rows fault in about as fast as a round of reads
     SLOW_COPY = 20e-6  # seconds per gathered position: many times a warm copy, far under a faulting one
@@ -113,9 +112,8 @@ class PageReader:
         self._request = None
 
     def copied(self, positions: int, seconds: float) -> None:
-        """After copying `positions` rows from each table: a slow copy means pages read earlier have been evicted
-        since, and as rows are scattered most others have too, so forget every page read. Not while reading
-        ahead: a copy then waits on pages still being read, and forgetting them would read them all again."""
+        """After copying `positions` rows per table: a slow copy means the pages read were evicted, so read them again."""
+        # Reading ahead, a copy also waits on pages still in flight; that isn't eviction.
         if positions >= 64 and seconds > positions * self.SLOW_COPY and not self._reading_ahead:
             for *_, seen in self._maps:
                 seen[:] = False
@@ -123,8 +121,7 @@ class PageReader:
                 self._queue(*self._request)
 
     def read_ahead(self, blocks, cancel=None) -> None:
-        """read() each row array `blocks()` yields, in order, on a background thread. A later call, or `cancel`
-        being set, drops the blocks not yet read; after a slow copy forgets the pages read, they start again."""
+        """read() each row array `blocks()` yields on a background thread; a later call or `cancel` drops the rest."""
         self._request = (blocks, cancel)
         self._queue(blocks, cancel)
 

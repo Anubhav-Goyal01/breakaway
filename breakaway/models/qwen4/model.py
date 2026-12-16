@@ -603,10 +603,7 @@ class Experts(nn.Module):
         return self.down_proj(hidden, idx)
 
     def by_expert(self, x: mx.array, idx: mx.array, in_place: bool = False) -> tuple[mx.array, mx.array]:
-        """The outputs (n, 1, d) for the n picks in idx grouped by expert, and the order that groups them.
-
-        in_place: where moe_sorted fits, gate and up read each token's row where it is, in one kernel.
-        """
+        """The outputs (n, 1, d) for the n picks in idx grouped by expert, and that order; in_place: moe_sorted."""
         # Grouped, each expert's matrix is read once for all its tokens.
         k = idx.shape[-1]
         flat = idx.flatten()
@@ -1077,8 +1074,7 @@ class Qwen4(Runtime, nn.Module):
         return super().finish_step(carry, tokens, cache, inputs)
 
     def read_pages_ahead(self, ids: list, start: int, block: int, cancel=None) -> None:
-        """Have the table pages that gathering ids[start:] after ids[:start] touches read in the background,
-        block by block in order, so each chunk's gather finds them read or in flight."""
+        """Read in the background, block by block, the table pages that gathering ids[start:] will touch."""
         if not getattr(self, "_host_layers", None):
             return
         (li,) = self._host_layers
