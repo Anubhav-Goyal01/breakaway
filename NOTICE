@@ -39,9 +39,35 @@ Qwen4 (https://huggingface.co/Qwen/Qwen4-35B-A3B), revision c93e56b8
   The model weights are not included and stay under Qwen's Apache License 2.0.
 
 oMLX (https://github.com/jundot/omlx), 0.8.5
-  Apache License 2.0. Ideas only, no code copied:
-  breakaway/kernels/norm_rope.py: the same fusion as oMLX's attention prep (prep_qk).
-  breakaway/kernels/moe_fused.py: grouping the verify pass's expert rows, as oMLX's verify gather does.
+  Copyright 2025 oMLX contributors. Apache License 2.0; its text is in LICENSES/Apache-2.0.txt.
+  Ported:
+  breakaway/kernels/moe_sorted.py: from omlx/patches/m5_gather_qmm_nax.py (the tile scan, the
+    double-buffered tensor-unit matmul with separate gate and up operands, and its activation
+    epilogue), trimmed to one schedule.
+  Ideas only, no code copied:
+  breakaway/kernels/moe_fused.py: the one-row MoE in three launches (qwen35_moe_routed_decode.py),
+    and grouping the verify pass's expert rows, as oMLX's verify gather does.
+  breakaway/kernels/hc_read.py: the hyper-connection read in two launches (hc_fused.py).
+  breakaway/kernels/deltanet_step.py: DeltaNet's few-token step in one launch (qwen35_gdn_prework.py).
+  breakaway/kernels/deltanet_prep.py: DeltaNet's prompt prework and its norm and gate, each in one
+    kernel (qwen35_gdn_prework.py).
+  breakaway/kernels/block_select.py: the indexer's block selection in one launch (qsa_fast.py).
+  breakaway/kernels/router.py: one simdgroup per expert for the router scores (qwen35_moe_router.py).
+  breakaway/kernels/norm_rope.py: the q/k norm and RoPE fusion of prep_qk (attn_fused.py).
+  breakaway/kernels/moe_tail.py: reading prompt expert outputs through the inverse order (moe_routes.py).
+  breakaway/tables.py: reading a prompt's missing table pages in parallel ahead of the copy.
+
+transformers (https://github.com/huggingface/transformers)
+  Copyright The HuggingFace Team. Apache License 2.0; its text is in LICENSES/Apache-2.0.txt.
+  breakaway/chat.py: _environment and _Generation reproduce the chat template environment of
+    src/transformers/utils/chat_template_utils.py (the sandbox, tojson, raise_exception,
+    loopcontrols and the generation tag).
+
+vLLM (https://github.com/vllm-project/vllm) and SGLang (https://github.com/sgl-project/sglang)
+  Apache License 2.0. Followed, no code copied:
+  breakaway/models/qwen4/mtp.py: the MTP head's layout (SGLang's qwen4_exp_mtp.py, vLLM's
+    Qwen4ExpMTP).
+  breakaway/api.py: the tool-call text format, as vLLM's qwen3_coder parser reads it.
 
 MIT License (MLX, mlx-lm):
 

@@ -1,8 +1,8 @@
 """Per-head RMS norm, then rotary embedding of the first dims, in one launch, written as
 (B, heads, S, D). Bit-identical to rms_norm + rope (MLX v0.32.5, MIT, Copyright Apple Inc.):
 rms_single_row (rms_norm.metal), then rope_single (rope.metal; non-traditional, forward) with
-rope.cpp's copy of the values past dims. The same fusion as oMLX's attention prep (mlx_vlm
-qwen4_exp attn_fused.py prep_qk, Apache-2.0).
+rope.cpp's copy of the values past dims. The same fusion as oMLX's attention prep (prep_qk in
+omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/attn_fused.py, Apache-2.0).
 """
 
 import mlx.core as mx
