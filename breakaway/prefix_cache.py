@@ -27,6 +27,9 @@ class _Slot:
     max_len: int = 0  # positions its cache holds
 
 
+DEPTH = 2  # guesses the head chains a round unless --depth says otherwise
+
+
 class PrefixCache:
     """The model, its cache slots and their prefix caches. Used only from the worker thread."""
 
@@ -41,7 +44,7 @@ class PrefixCache:
         route_after=8192,
         slot_lens=None,
         held_cap=None,
-        depth=2,
+        depth=DEPTH,
     ):
         import mlx.core as mx
 
@@ -315,7 +318,6 @@ class PrefixCache:
                 return sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n)
             return sp.greedy_stream(self.model, last, self.cache, n=n)
         self.stats = stats = sp.Stats(round_log=[])
-        depth = self.depth
         if sampling:
             return sp.speculative_sample_stream(
                 self.model,
@@ -328,7 +330,7 @@ class PrefixCache:
                 stats=stats,
                 n=n,
                 pending=pending,
-                depth=depth,
+                depth=self.depth,
             )
         return sp.speculative_greedy_stream(
             self.model,
@@ -339,7 +341,7 @@ class PrefixCache:
             stats=stats,
             n=n,
             pending=pending,
-            depth=depth,
+            depth=self.depth,
         )
 
 

@@ -25,7 +25,7 @@ from breakaway import __version__
 from breakaway.api import EFFORTS, Assembler, RequestError, to_chat
 from breakaway.chat import ChatFormat
 from breakaway.cli import home_relative
-from breakaway.prefix_cache import load_engine
+from breakaway.prefix_cache import DEPTH, load_engine
 
 MAX_BODY = 32 * 1024 * 1024  # the Messages API's own request size limit
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
@@ -636,8 +636,8 @@ def main(argv=None, from_cli: bool = False):
         "--depth",
         type=int,
         choices=[1, 2],
-        default=2,
-        help="guesses the head chains a round (default: 2)",
+        default=DEPTH,
+        help=f"guesses the head chains a round (default: {DEPTH})",
     )
     p.add_argument(
         "--log-divergence",
