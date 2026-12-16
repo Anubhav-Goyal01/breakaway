@@ -83,37 +83,6 @@ def drop_cached(entry: dict) -> None:
         _drop_cached_pages(np.memmap(entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=(nbytes,)))
 
 
-def read_ahead(entries: list[dict], enough_memory=lambda nbytes: True, block: int = 16 << 20) -> threading.Thread:
-    """Read tensors into the OS page cache on a daemon thread, skipping any where not enough_memory(nbytes)."""
-
-    def run():
-        buf = bytearray(block)
-        view = memoryview(buf)
-        for e in entries:
-            nbytes = int(np.prod(e["shape"], dtype=np.int64)) * mx.zeros((), DTYPES[e["dtype"]][1]).itemsize
-            if not enough_memory(nbytes):
-                continue
-            try:
-                fd = os.open(e["file"], os.O_RDONLY)
-            except OSError:
-                continue
-            try:
-                done = 0
-                while done < nbytes:
-                    n = os.preadv(fd, [view[: min(block, nbytes - done)]], e["offset"] + done)
-                    if n <= 0:
-                        break
-                    done += n
-            except OSError:
-                pass
-            finally:
-                os.close(fd)
-
-    t = threading.Thread(target=run, name="read_ahead", daemon=True)
-    t.start()
-    return t
-
-
 # Reads many pages at once so the SSD's queue stays full; more threads stopped reading faster.
 _READ_TASKS = 32
 _READERS = ThreadPoolExecutor(_READ_TASKS, thread_name_prefix="table-pages")

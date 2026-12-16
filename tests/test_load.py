@@ -109,35 +109,3 @@ def test_reading_in_keeps_the_mapped_tables_cached(tmp_path):
     read_in(model, tmp_path, mapped={"table"})
     assert resident("table") > 0.99  # the page it shares with "copied" goes with that
     assert resident("copied") < 0.1
-
-
-@_EVICTS
-def test_read_ahead_brings_evicted_tables_back(tmp_path):
-    """After a reboot or an eviction a mapped table is cold. read_ahead reads it into the OS
-    cache on a background thread, and skips what memory can't take."""
-    import ctypes
-    import mmap
-
-    import mlx.core as mx
-    import numpy as np
-
-    from breakaway.tables import drop_cached, read_ahead, safetensors_index
-
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), {"a": mx.ones((1024, 1024)), "b": mx.ones((1024, 1024))})
-    index = safetensors_index(tmp_path)
-
-    def resident(e):
-        mm = np.memmap(e["file"], dtype=np.uint8, mode="r", offset=e["offset"], shape=(4 << 20,))
-        start = mm.ctypes.data - mm.ctypes.data % mmap.PAGESIZE
-        n = (mm.ctypes.data + mm.nbytes - start + mmap.PAGESIZE - 1) // mmap.PAGESIZE
-        vec = (ctypes.c_char * n)()
-        ctypes.CDLL(None).mincore(ctypes.c_void_p(start), ctypes.c_size_t(n * mmap.PAGESIZE), vec)
-        return sum(b[0] & 1 for b in vec) / n
-
-    for e in index.values():
-        drop_cached(e)
-    assert resident(index["a"]) < 0.1 and resident(index["b"]) < 0.1
-    read_ahead([index["a"], index["b"]], enough_memory=lambda nbytes: nbytes < 0).join()
-    assert resident(index["a"]) < 0.1  # no memory to spare: skipped
-    read_ahead([index["a"]]).join()
-    assert resident(index["a"]) > 0.99 and resident(index["b"]) < 0.1

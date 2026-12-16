@@ -6,8 +6,7 @@ import mlx.core as mx
 from mlx.utils import tree_flatten
 
 from breakaway.models import package_for
-from breakaway.runtime import MEMORY_RESERVE, available_memory
-from breakaway.tables import DTYPES, drop_cached, map_tensor, read_ahead, safetensors_index
+from breakaway.tables import DTYPES, drop_cached, map_tensor, safetensors_index
 
 
 def read_weights(path: Path, is_host_tensor=lambda name: False, side_files=()) -> dict[str, mx.array]:
@@ -60,10 +59,6 @@ def load(
         if map_host and host and getattr(model.options, "host_gather", False):
             model.detach_host_tables(path)
             mx.clear_cache()
-            # Every prompt reads most pages of these small parts, so the first one finds them in memory.
-            index = safetensors_index(path)
-            small = [index[n] for n in host if n.endswith((".scales", ".biases"))]
-            read_ahead(small, lambda nbytes: available_memory() - MEMORY_RESERVE > nbytes)
     return model
 
 
