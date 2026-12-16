@@ -97,6 +97,24 @@ def test_setup_deletes_only_a_download_it_made(monkeypatch, tmp_path, cached):
     assert deleted == ([] if cached else ["snapshot"])
 
 
+def test_setup_that_cannot_download_says_why(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import huggingface_hub
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from breakaway import prepare
+
+    def offline(*a, **k):
+        raise LocalEntryNotFoundError("outgoing traffic is disabled")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", offline)
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
+    with pytest.raises(SystemExit) as e:
+        prepare.prepare(tmp_path / "out")
+    assert e.value.code == "outgoing traffic is disabled"
+
+
 def _running(srv):
     import threading
 

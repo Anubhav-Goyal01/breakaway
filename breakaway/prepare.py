@@ -54,8 +54,10 @@ def source_dir(source: str, local_only: bool = False) -> Path | None:
         return Path(
             snapshot_download(source, revision=REVISION if source == REPO else None, local_files_only=local_only)
         )
-    except LocalEntryNotFoundError:
-        return None
+    except LocalEntryNotFoundError as e:
+        if local_only:
+            return None
+        sys.exit(str(e))  # offline, or the download failed: the hub's own message says which
 
 
 def ple_index(config: Qwen4Config, name: str) -> int:
