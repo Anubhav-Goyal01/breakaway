@@ -728,6 +728,40 @@ def test_grouped_moe_is_the_separate_ops(bits, rows, skewed, monkeypatch):
     assert mx.array_equal(grouped, copied).item(), (grouped != copied).sum()
 
 
+@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8)])
+@pytest.mark.parametrize("rows", [128, 129, 512, 1000, 2047, 2048])
+@pytest.mark.parametrize("skewed", [False, True])
+def test_in_place_gate_up_is_the_separate_ops(bits, rows, skewed, monkeypatch):
+    """Prompt-sized MoE calls whose gate and up products run in one kernel on the tensor units
+    (kernels.moe_sorted) equal MLX's sorted products and silu(gate) * up bit for bit, also when
+    skewed routing leaves experts with no rows."""
+    from breakaway.kernels import indexed_attention, moe_sorted
+
+    if not indexed_attention.is_available("tensor_ops"):
+        pytest.skip("moe_sorted runs on the tensor units (M5 and later, macOS 26.2+)")
+    m = _moe_block(bits)
+    mx.random.seed(200 + rows)
+    x = mx.random.normal((1, rows, 2048))
+    if skewed:
+        x[:, : rows * 3 // 4] = mx.random.normal((1, 1, 2048)) * 4 + x[:, : rows * 3 // 4] * 0.05
+    x = x.astype(mx.bfloat16)
+    taken, real = [], moe_sorted.fits
+
+    def counting(*a):
+        ok = real(*a)
+        taken.append(ok)
+        return ok
+
+    monkeypatch.setattr(moe_sorted, "fits", counting)
+    fused = m(x)
+    mx.eval(fused)
+    assert taken == [True]
+    monkeypatch.setattr(moe_sorted, "fits", lambda *a: False)
+    separate = m(x)
+    assert fused.dtype == separate.dtype and fused.shape == separate.shape
+    assert mx.array_equal(fused, separate).item(), (fused != separate).sum()
+
+
 def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
     """Calls of several rows not built a row at a time keep the batched ops."""
     from breakaway.kernels import moe_fused

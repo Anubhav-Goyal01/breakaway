@@ -9,10 +9,23 @@ def block(bits: int) -> int:
     return (8 if bits == 5 else 32 // bits) * 2 * 32
 
 
+# silu(g) * u as MLX computes nn.silu(g) * u in T: its Sigmoid (unary_ops.h), then the two products.
+SILU_MUL = """
+template <typename T>
+inline T bx_silu_mul(T g, T u) {
+  auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+  T sg = T((g < 0) ? y : 1 - y);
+  T gs = T(float(g) * float(sg));
+  return T(float(gs) * float(u));
+}
+"""
+
+
 # load_vector and qdot from mlx/backend/metal/kernels/quantized.h (MLX v0.32.5, MIT,
 # Copyright Apple Inc.), for the bit widths used here (4, 5, 8), unchanged but for
 # the input vector's pointer type (device or threadgroup memory).
-HEADER = """
+HEADER = (
+    """
 template <int bits, int wsize = 8>
 inline constexpr short bx_pack_factor() {
   return (bits == 3 || bits == 5) ? 8 : (bits == 6 ? 4 : wsize / bits);
@@ -133,14 +146,6 @@ inline void bx_rows(
   }
 }
 
-template <typename T>
-inline T bx_silu_mul(T g, T u) {
-  auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
-  T sg = T((g < 0) ? y : 1 - y);
-  T gs = T(float(g) * float(sg));
-  return T(float(gs) * float(u));
-}
-
 // qmv_quad_impl's arithmetic for one row per quad (K = 64 or 128); w, scales, biases point at the row.
 template <typename T, int group_size, int bits, int K>
 inline float bx_quad_row(
@@ -157,3 +162,5 @@ inline float bx_quad_row(
   return quad_sum(r);
 }
 """
+    + SILU_MUL
+)

@@ -15,7 +15,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from breakaway.kernels import block_select, hc_read, moe_fused, router, sparse_attend, streams
+from breakaway.kernels import block_select, hc_read, moe_fused, moe_sorted, router, sparse_attend, streams
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels.deltanet_prep import deltanet_prep, norm_gate
 from breakaway.kernels.deltanet_prep import fits as prep_fits
@@ -602,14 +602,21 @@ class Experts(nn.Module):
             hidden = nn.silu(self.gate_proj(x, idx)) * self.up_proj(x, idx)
         return self.down_proj(hidden, idx)
 
-    def by_expert(self, x: mx.array, idx: mx.array) -> tuple[mx.array, mx.array]:
-        """The outputs (n, 1, d) for the n picks in idx grouped by expert, and the order that groups them."""
+    def by_expert(self, x: mx.array, idx: mx.array, in_place: bool = False) -> tuple[mx.array, mx.array]:
+        """The outputs (n, 1, d) for the n picks in idx grouped by expert, and the order that groups them.
+
+        in_place: where moe_sorted fits, gate and up read each token's row where it is, in one kernel.
+        """
         # Grouped, each expert's matrix is read once for all its tokens.
         k = idx.shape[-1]
         flat = idx.flatten()
         order = mx.argsort(flat)
-        x, ids = x.flatten(0, -3)[order // k], flat[order]
-        hidden = nn.silu(self.gate_proj(x, ids, True)) * self.up_proj(x, ids, True)
+        x, ids = x.flatten(0, -3), flat[order]
+        if in_place and moe_sorted.fits(x, ids, self.gate_proj, self.up_proj):
+            hidden = moe_sorted.gate_up(x, order // k, ids, self.gate_proj, self.up_proj)
+        else:
+            x = x[order // k]
+            hidden = nn.silu(self.gate_proj(x, ids, True)) * self.up_proj(x, ids, True)
         return self.down_proj(hidden, ids, True), order
 
 
@@ -666,7 +673,7 @@ class MoE(nn.Module):
         xe = mx.expand_dims(x, (-2, -3))
         inv = None
         if self.use_kernels and self.sorts_in_place(x, idx, weights):
-            routed, order = self.switch_mlp.by_expert(xe, idx)
+            routed, order = self.switch_mlp.by_expert(xe, idx, in_place=True)
             # The tail reads the grouped rows where they are, so nothing is copied back into token order.
             inv = mx.put_along_axis(mx.zeros_like(order), order, mx.arange(order.size, dtype=order.dtype), axis=0)
         else:
