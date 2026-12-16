@@ -634,9 +634,10 @@ def main(argv=None, from_cli: bool = False):
     p.add_argument("--verbose", action="store_true")
     p.add_argument(
         "--depth",
-        choices=["1", "2"],
-        default=None,
-        help="guesses the head chains a round (default: 2 for prompts up to 8,192 tokens, else 1)",
+        type=int,
+        choices=[1, 2],
+        default=2,
+        help="guesses the head chains a round (default: 2)",
     )
     p.add_argument(
         "--log-divergence",

@@ -1572,14 +1572,22 @@ def test_the_logged_peak_starts_after_loading():
     assert mx.get_peak_memory() < mx.get_active_memory() + 200e6
 
 
-def test_draft_depth_is_two_up_to_the_band_edge_unless_set():
-    """Without --depth, prompts up to DEPTH_2_UP_TO tokens chain two guesses a round, longer ones one."""
-    from breakaway.prefix_cache import DEPTH_2_UP_TO, draft_depth
+@pytest.mark.parametrize("sampling", [None, "sampled"])
+@pytest.mark.parametrize("kw, chained", [({}, 2), ({"depth": 1}, 1)])
+def test_long_prompts_chain_two_guesses_a_round_unless_depth_is_set(monkeypatch, sampling, kw, chained):
+    """A 20K-token prompt chains two guesses a round, as a short one does; --depth 1 keeps one."""
+    from types import SimpleNamespace
 
-    assert draft_depth(DEPTH_2_UP_TO, None) == 2
-    assert draft_depth(DEPTH_2_UP_TO + 1, None) == 1
-    assert draft_depth(0, 1) == 1
-    assert draft_depth(DEPTH_2_UP_TO + 1, 2) == 2
+    from breakaway import speculative as sp
+    from breakaway.prefix_cache import PrefixCache
+
+    stub = SimpleNamespace(make_cache=lambda n: SimpleNamespace(position=20_000), snapshot=lambda cache: None)
+    engine = PrefixCache(stub, stub, 32_768, slots=1, **kw)
+    seen = []
+    for name in ("speculative_greedy_stream", "speculative_sample_stream"):
+        monkeypatch.setattr(sp, name, lambda *a, depth, **_: seen.append(depth))
+    engine._stream(None, 8, sp.Sampling() if sampling else None, 0, None)
+    assert seen == [chained]
 
 
 @pytest.mark.parametrize("ram_gb, resident", [(32, False), (48, False), (64, True), (96, True), (128, True)])
@@ -1637,7 +1645,7 @@ def test_the_model_is_wired_only_when_short_of_memory(monkeypatch, tmp_path, wor
         held_cap=0,
         snapshots=0,
         mtp=None,
-        depth=None,
+        depth=2,
         route_after=0,
         log_divergence=False,
     )
