@@ -115,7 +115,8 @@ def read_ahead(entries: list[dict], enough_memory=lambda nbytes: True, block: in
 
 
 # Reads many pages at once so the SSD's queue stays full; more threads stopped reading faster.
-_READERS = ThreadPoolExecutor(32, thread_name_prefix="table-pages")
+_READ_TASKS = 32
+_READERS = ThreadPoolExecutor(_READ_TASKS, thread_name_prefix="table-pages")
 _READ_CAP = 1 << 20
 
 
@@ -191,15 +192,21 @@ class PageReader:
             if not pages.size:
                 continue
             seen[pages] = True
-            for run in np.split(pages, np.flatnonzero(np.diff(pages) != 1) + 1):
-                for a in range(0, run.size, _READ_CAP // page):
-                    part = run[a : a + _READ_CAP // page]
-                    runs.append((path, (first + int(part[0])) * page, part.size * page))
+            cut = np.flatnonzero(np.diff(pages) != 1) + 1
+            starts, sizes = pages[np.r_[0, cut]] + first, np.diff(np.r_[0, cut, pages.size])
+            for start, size in zip(starts.tolist(), sizes.tolist()):
+                for a in range(0, size, _READ_CAP // page):
+                    runs.append((path, (start + a) * page, min(size - a, _READ_CAP // page) * page))
         if runs:
             fds = {path: os.open(path, os.O_RDONLY) for path in {r[0] for r in runs}}
-            try:
+
+            def read_share(i):
                 # A failed read only leaves its pages to fault in during the copy.
-                list(_READERS.map(lambda r: _pread_quietly(fds[r[0]], r[2], r[1]), runs))
+                for path, offset, n in runs[i::_READ_TASKS]:
+                    _pread_quietly(fds[path], n, offset)
+
+            try:
+                list(_READERS.map(read_share, range(min(_READ_TASKS, len(runs)))))
             finally:
                 for fd in fds.values():
                     os.close(fd)
