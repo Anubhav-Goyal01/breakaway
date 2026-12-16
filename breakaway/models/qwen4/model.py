@@ -1083,7 +1083,7 @@ class Qwen4(Runtime, nn.Module):
             for a in range(0, rows.shape[1], block):
                 yield rows[:, a : a + block]
 
-        e._pages.read_ahead(blocks(), cancel)
+        e._pages.read_ahead(blocks, cancel)
 
     def _host_inputs(self, tokens, cache):
         (li,) = self._host_layers

@@ -119,7 +119,7 @@ def test_pages_read_ahead_are_the_gathers_pages(qwen4_with, qwen4_path, monkeypa
     host = _host_model(qwen4_with, qwen4_path)
     ids = eval_ids()[:700]
     asked, gathered = [], []
-    monkeypatch.setattr(PageReader, "read_ahead", lambda self, blocks, cancel: asked.extend(b.copy() for b in blocks))
+    monkeypatch.setattr(PageReader, "read_ahead", lambda self, blocks, cancel: asked.extend(b.copy() for b in blocks()))
     host.read_pages_ahead(ids, start, 256)
     assert [r.shape[1] for r in asked] == [min(256, len(ids) - start - a) for a in range(0, len(ids) - start, 256)]
     cache = host.make_cache(1024)

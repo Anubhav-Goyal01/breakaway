@@ -176,19 +176,19 @@ def test_page_reads_ahead_drop_stale_blocks(tmp_path, monkeypatch):
 
     monkeypatch.setattr(reader, "read", read)
     block = lambda k: np.array([[k]])  # noqa: E731
-    reader.read_ahead([block(1), block(2), block(3)])
+    reader.read_ahead(lambda: [block(1), block(2), block(3)])
     started.wait()
     started.clear()
-    reader.read_ahead([block(4), block(5)])
+    reader.read_ahead(lambda: [block(4), block(5)])
     release.set()
     cancel = threading.Event()
     while 5 not in done:
         threading.Event().wait(0.001)
-    reader.read_ahead([block(10), block(11)], cancel)
+    reader.read_ahead(lambda: [block(10), block(11)], cancel)
     started.wait()
     cancel.set()
     release.set()
-    reader.read_ahead([block(20)])
+    reader.read_ahead(lambda: [block(20)])
     while 20 not in done:
         threading.Event().wait(0.001)
     assert done == [1, 4, 5, 10, 20]
@@ -209,7 +209,7 @@ def test_page_reads_ahead_survive_a_failed_request(tmp_path, monkeypatch, capfd)
         yield np.array([[k]])
         raise RuntimeError("bad rows")
 
-    for k, blocks in ((1, failing(1)), (2, failing(2)), (3, iter([np.array([[3]])]))):
+    for k, blocks in ((1, lambda: failing(1)), (2, lambda: failing(2)), (3, lambda: [np.array([[3]])])):
         reader.read_ahead(blocks)  # one at a time: a queued request is dropped once a newer one arrives
         while k not in done:
             threading.Event().wait(0.001)
@@ -256,7 +256,7 @@ def test_copies_waiting_on_reads_ahead_forget_nothing(tmp_path, monkeypatch):
         yield rows
         go.wait()
 
-    reader.read_ahead(blocks())
+    reader.read_ahead(blocks)
     while not reads:
         threading.Event().wait(0.001)
     reader.copied(128, 1.0)
@@ -269,3 +269,34 @@ def test_copies_waiting_on_reads_ahead_forget_nothing(tmp_path, monkeypatch):
     reader.copied(128, 1.0)
     reader.read(rows)
     assert reads
+
+
+def test_a_slow_copy_reads_the_request_ahead_again(tmp_path, monkeypatch):
+    """Pages evicted mid-session are read ahead again, from the request's first block, unless it was cancelled."""
+    import threading
+
+    path = tmp_path / "t.bin"
+    path.write_bytes(bytes(64 * 4096))
+    reader = PageReader([(np.memmap(path, dtype=np.uint8, mode="r", shape=(4096, 64)), 0)])
+    reads = []
+    monkeypatch.setattr(tables, "_pread_quietly", lambda fd, n, off: reads.append(off))
+    rows = np.arange(0, 4096, 32)[:, None]
+
+    def settle():
+        while not reads or reader._reading_ahead:
+            threading.Event().wait(0.001)
+        threading.Event().wait(0.01)
+
+    cancel = threading.Event()
+    reader.read_ahead(lambda: [rows], cancel)
+    settle()
+    first = sorted(reads)
+    reads.clear()
+    reader.copied(128, 1.0)
+    settle()
+    assert sorted(reads) == first
+    reads.clear()
+    cancel.set()
+    reader.copied(128, 1.0)
+    threading.Event().wait(0.05)
+    assert reads == []

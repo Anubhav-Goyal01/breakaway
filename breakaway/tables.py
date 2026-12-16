@@ -110,6 +110,7 @@ class PageReader:
         self._generation = 0
         self._thread = None
         self._reading_ahead = False
+        self._request = None
 
     def copied(self, positions: int, seconds: float) -> None:
         """After copying `positions` rows from each table: a slow copy means pages read earlier have been evicted
@@ -118,10 +119,16 @@ class PageReader:
         if positions >= 64 and seconds > positions * self.SLOW_COPY and not self._reading_ahead:
             for *_, seen in self._maps:
                 seen[:] = False
+            if self._request is not None and not (self._request[1] is not None and self._request[1].is_set()):
+                self._queue(*self._request)
 
     def read_ahead(self, blocks, cancel=None) -> None:
-        """read() each of `blocks` (an iterable of row arrays, consumed on a background thread) in order. A later
-        call, or `cancel` being set, drops the blocks not yet read."""
+        """read() each row array `blocks()` yields, in order, on a background thread. A later call, or `cancel`
+        being set, drops the blocks not yet read; after a slow copy forgets the pages read, they start again."""
+        self._request = (blocks, cancel)
+        self._queue(blocks, cancel)
+
+    def _queue(self, blocks, cancel) -> None:
         self._generation += 1
         if self._thread is None:
             self._thread = threading.Thread(target=self._read_queued, name="table-pages-ahead", daemon=True)
@@ -134,7 +141,7 @@ class PageReader:
             generation, blocks, cancel = self._ahead.get()
             self._reading_ahead = True
             try:
-                for rows in blocks:
+                for rows in blocks():
                     if generation != self._generation or (cancel is not None and cancel.is_set()):
                         break
                     self.read(rows)
