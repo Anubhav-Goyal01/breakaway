@@ -139,11 +139,13 @@ class PageReader:
         self._ahead: queue.SimpleQueue = queue.SimpleQueue()
         self._generation = 0
         self._thread = None
+        self._reading_ahead = False
 
     def copied(self, positions: int, seconds: float) -> None:
         """After copying `positions` rows from each table: a slow copy means pages read earlier have been evicted
-        since, and as rows are scattered most others have too, so forget every page read."""
-        if positions >= 64 and seconds > positions * self.SLOW_COPY:
+        since, and as rows are scattered most others have too, so forget every page read. Not while reading
+        ahead: a copy then waits on pages still being read, and forgetting them would read them all again."""
+        if positions >= 64 and seconds > positions * self.SLOW_COPY and not self._reading_ahead:
             for *_, seen in self._maps:
                 seen[:] = False
 
@@ -160,6 +162,7 @@ class PageReader:
         reported = False
         while True:
             generation, blocks, cancel = self._ahead.get()
+            self._reading_ahead = True
             try:
                 for rows in blocks:
                     if generation != self._generation or (cancel is not None and cancel.is_set()):
@@ -173,6 +176,8 @@ class PageReader:
                         flush=True,
                     )
                     reported = True
+            finally:
+                self._reading_ahead = False
 
     def read(self, rows: np.ndarray) -> None:
         """Bring in every page holding the rows `rows` (..., tables) names that no earlier call read."""

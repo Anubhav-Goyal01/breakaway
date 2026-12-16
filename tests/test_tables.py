@@ -237,3 +237,35 @@ def test_slow_copy_forgets_every_page_read(tmp_path, monkeypatch):
     reader.copied(128, 128 * PageReader.SLOW_COPY * 2)
     reader.read(rows)
     assert sorted(reads) == first
+
+
+def test_copies_waiting_on_reads_ahead_forget_nothing(tmp_path, monkeypatch):
+    """A slow copy while a request is still being read ahead is waiting on those reads, not on evicted pages:
+    nothing is forgotten. Once the request's reads are done, a slow copy forgets them again."""
+    import threading
+
+    path = tmp_path / "t.bin"
+    path.write_bytes(bytes(64 * 4096))
+    reader = PageReader([(np.memmap(path, dtype=np.uint8, mode="r", shape=(4096, 64)), 0)])
+    reads = []
+    monkeypatch.setattr(tables, "_pread_quietly", lambda fd, n, off: reads.append(off))
+    rows = np.arange(0, 4096, 32)[:, None]
+    go = threading.Event()
+
+    def blocks():
+        yield rows
+        go.wait()
+
+    reader.read_ahead(blocks())
+    while not reads:
+        threading.Event().wait(0.001)
+    reader.copied(128, 1.0)
+    reads.clear()
+    reader.read(rows)
+    assert reads == []
+    go.set()
+    while reader._reading_ahead:
+        threading.Event().wait(0.001)
+    reader.copied(128, 1.0)
+    reader.read(rows)
+    assert reads
