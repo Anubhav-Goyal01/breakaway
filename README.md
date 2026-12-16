@@ -20,13 +20,17 @@ Chips before the M5 haven't been tested on real hardware (see Known issues).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Anubhav-Goyal01/breakaway/main/docs/images/speed-dark.png">
-  <img src="https://raw.githubusercontent.com/Anubhav-Goyal01/breakaway/main/docs/images/speed-light.png" alt="Tokens per second with sampling: breakaway against oMLX, mlx-lm, Strata and Ollama" width="100%">
+  <img src="https://raw.githubusercontent.com/Anubhav-Goyal01/breakaway/main/docs/images/speed-light.png" alt="Tokens per second with sampling, in three separate runs: breakaway against oMLX and mlx-lm on the same file, against Ollama, and against Strata" width="100%">
 </picture>
 
-breakaway generates 17 to 22% faster than Ollama and reaches the first token of a long prompt in
-about half the time. On the same model file it is about 65% faster than mlx-lm and within about 4%
-of oMLX with greedy decoding. oMLX is faster with sampling, which is what Claude Code uses: 14% on
-short prompts. All the numbers are under [Speed](https://github.com/Anubhav-Goyal01/breakaway#speed).
+breakaway generates 8 to 18% faster than Ollama's `qwen4` and reaches the first token 9 to 15%
+sooner. On the same model file it is about 65% faster than mlx-lm, whose Qwen4 port can't use the
+model's MTP head yet. With speculative decoding off in breakaway too, the gap is 17 to 21%.
+
+oMLX is faster on the same file with sampling, which is what Claude Code sends: 14% on short
+prompts. It also reaches the first token of a long prompt about 12% sooner and uses about 6 GB less
+memory. Strata, on its own file, generates 5 to 16% faster on three of four tests, and breakaway
+reaches the first token sooner. All the numbers are under [Speed](https://github.com/Anubhav-Goyal01/breakaway#speed).
 
 ## How it works
 
@@ -38,7 +42,8 @@ part of the cost of a step. This is speculative decoding. The server also keeps 
 conversations cached, so a follow-up request only processes what is new.
 
 The model takes about 34 GB of disk. About 11.5 GB of that is the model's n-gram tables, which stay
-on disk and are read as needed, so about 24 GB is loaded into memory.
+on disk and are read as needed, so about 24 GB is loaded into memory. With the context cache and
+working memory, macOS counts about 34 GB for the server while it serves a 32K-token prompt.
 
 ## Install
 
@@ -53,8 +58,10 @@ breakaway` works too, with Python 3.12 or newer. Setting it up needs about 70 GB
 (34.5 GB, at a pinned revision) and writes a copy in the layout breakaway loads, into
 `~/.breakaway/qwen4`. It needs the download and the copy on disk at once, then deletes the download.
 If the model was already in your Hugging Face cache, setup uses that copy and leaves it there.
-`--keep-download` keeps a new download too. Setup uses about 6 GB of memory while it runs. If you
-have a Hugging Face account, setting `HF_TOKEN` can make the download faster.
+`--keep-download` keeps a new download too. Setup uses about 6 GB of memory while it runs. If it
+stops partway, run it again and it carries on. Once the model is set up, running it again does
+nothing; `--force` prepares it again. If you have a Hugging Face account, setting `HF_TOKEN` can
+make the download faster.
 
 To put the model somewhere else, set `BREAKAWAY_MODEL_DIR` and keep it set for every command
 (`--model-dir` before the command does the same for one run). The download still lands in the
@@ -90,16 +97,20 @@ match.
 <details>
 <summary>What <code>breakaway claude</code> sets for Claude Code</summary>
 
-Unless you have set them yourself:
+Unless you set them in your shell, or with your own `--settings` for `breakaway claude`:
 
 - Every model alias (`ANTHROPIC_MODEL` and the opus, sonnet and haiku defaults) to qwen4. Otherwise
   a subagent that asks for sonnet or opus sends a Claude model name, and Claude Code sizes its
   context for that model instead of for this server.
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536`, the server's context length, and
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000`.
-- `CLAUDE_CODE_EFFORT_LEVEL=low` and `CLAUDE_CODE_SUBAGENT_EFFORT=low`. Claude Code asks for high
-  effort unless you set it. At higher effort the model thinks longer, so each turn takes longer. My
-  Claude Code sessions ran at low effort.
+- `CLAUDE_CODE_EFFORT_LEVEL=low` and `CLAUDE_CODE_SUBAGENT_EFFORT=low`. At higher effort the model
+  thinks longer, so each turn takes longer. My Claude Code sessions ran at low effort.
+- `ENABLE_TOOL_SEARCH=false`. The server reads every tool's description up front, so Claude Code's
+  tool search would only cost extra requests.
+
+Where Claude Code connects is passed with `--settings`, so a provider or address in Claude Code's
+own settings files doesn't send the session elsewhere.
 
 Claude Code shows "API Usage Billing" under the model name because it is talking to an API server.
 Every request goes to breakaway on your Mac, so nothing is billed.
@@ -146,7 +157,8 @@ The options you are most likely to change (`breakaway serve --help` lists all of
   and on a 48 GB Mac it can make macOS swap.
 - `--tables auto|file|resident` sets where the n-gram tables live. `file`, which `auto` picks on a
   48 GB Mac, reads them from disk as needed. `resident` keeps them in GPU memory, about 11.5 GB
-  more, and was 3 to 13% faster in my tests where it fit. `auto` picks `resident` only when the
+  more. It was 3 to 13% faster in engine tests with memory to spare, and slower on a 48 GB Mac at
+  the server's defaults, where memory ran short. `auto` picks `resident` only when the
   model, its caches and a 4 GB margin fit in GPU memory, which should mean 64 GB of RAM or more.
   That hasn't been tested on a 64 GB Mac yet.
 
@@ -158,10 +170,15 @@ The options you are most likely to change (`breakaway serve --help` lists all of
 <summary>All the numbers, and how they were measured</summary>
 
 Measured on 16 December 2026 on an M5 Pro with 48 GB, macOS 27.2. Each engine ran through its own
-server with thinking off, on prompts of about 2,650 and 32,560 tokens, writing up to 500 tokens.
-The engines took turns, with a 20-second rest before each request. Each number is the median of
-several requests, after a warm-up round that isn't counted. The two tables come from two separate
-runs.
+server with thinking off, on a prompt that asks for a summary of a long text, about 2,650 and 32,560
+tokens long, writing up to 500 tokens. Agent work with thinking on wasn't timed this way. The
+engines took turns, with a 20-second rest before each request, after a warm-up round that isn't
+counted.
+
+Each table comes from its own run, with its own breakaway row. Each number is the median of 6
+requests in the first table and 3 in the others. breakaway's own numbers moved by up to 8% (tokens
+per second) and 23% (first token at 32K) from one run to another, so compare engines only within a
+table, and treat gaps under about 5% as ties.
 
 **On the same weights file**
 ([unsloth/Qwen4-35B-A3B-MLX-4bit](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit), revision
@@ -173,26 +190,44 @@ ee9d210). Tokens per second while generating, then seconds to the first token wi
 | breakaway `--no-mtp` | 58.1 | 60.0 | 59.1 | 58.8 | 1.27 | 15.5 |
 | oMLX 0.8.5, MTP on | 85.9 | 91.8 | 75.3 | 79.5 | 1.22 | 14.3 |
 | oMLX 0.8.5, MTP off | 67.2 | 67.4 | 63.0 | 63.0 | 1.20 | 13.7 |
-| mlx-lm 7b35ab5 | 49.5 | 49.5 | ran out of memory | ran out of memory | 2.11 | ran out of memory |
+| mlx-lm, Qwen4 pull request | 49.5 | 49.5 | out of memory | out of memory | 2.11 | out of memory |
 
-**Against GGUF engines, each on its own 4-bit file** of the same model (Ollama:
-`qwen4:35b-a3b-q4_K_M`; Strata: Unsloth's UD-Q4_K_XL). This compares the file and the engine
-together. Same columns:
+**Against Ollama, each on its own 4-bit file** of the same model (Ollama 0.40.21, the `qwen4` tag,
+which runs an NVFP4 file on Ollama's MLX engine). This compares the file and the engine together.
+Same columns:
+
+| | 2.6K, greedy | 2.6K, sampled | 32K, greedy | 32K, sampled | First token, 2.6K | First token, 32K |
+|---|---|---|---|---|---|---|
+| breakaway | 78.3 | 74.1 | 70.4 | 70.9 | 1.33 | 19.6 |
+| Ollama 0.40.21 | 66.1 | 63.4 | 62.4 | 65.4 | 1.57 | 21.5 |
+
+**Against Strata, each on its own 4-bit file** (Strata 0.2.29 with its Mac engine 0.1.77, on
+Unsloth's UD-Q4_K_XL GGUF, MTP on). Same columns:
 
 | | 2.6K, greedy | 2.6K, sampled | 32K, greedy | 32K, sampled | First token, 2.6K | First token, 32K |
 |---|---|---|---|---|---|---|
 | breakaway | 78.8 | 78.8 | 70.8 | 73.9 | 1.29 | 19.9 |
-| Ollama 0.40.21 | 56.3 | 56.0 | 47.7 | 47.7 | 3.03 | 44.8 |
-| Ollama 0.40.21, draft off | 64.5 | 65.1 | 60.6 | 60.4 | 2.79 | 38.0 |
-| Strata 0.2.29, MTP on | 86.6 | 77.7 | 82.1 | 77.5 | 1.90 | 23.9 |
+| Strata 0.2.29 | 86.6 | 77.7 | 82.1 | 77.5 | 1.90 | 23.9 |
 
 - Sampled requests set temperature 1.0, top-p 0.95 and top-k 20; greedy ones set temperature 0.
   Claude Code's requests are sampled.
-- mlx-lm ran out of GPU memory on 32K prompts.
-- oMLX read the n-gram tables from SSD, as breakaway does on a 48 GB Mac.
-- Ollama drafts with the model's MTP head by default. It was faster with drafting off.
-- Peak memory while serving, as macOS's `footprint` counts it: breakaway 34.0 GB, oMLX about 28 GB,
-  mlx-lm about 41 GB, Ollama 36.5 GB, Strata 34.0 GB.
+- mlx-lm runs Qwen4 through an open pull request ([#2140](https://github.com/ml-explore/mlx-lm/pull/2140),
+  commit 7b35ab5), which can't use the MTP head yet. It finished one 32K request per run (about 21.5
+  seconds to the first token, 37 to 46 tokens per second), then ran out of GPU memory on the next,
+  with its default prompt cache holding 3.7 GB of earlier prompts.
+- oMLX was set to read the n-gram tables from SSD, as breakaway does on a 48 GB Mac. With them in
+  memory, it answered two requests on this Mac and then refused the rest for lack of memory.
+- Ollama ran at its default settings. Its MLX engine drafts ahead by default too.
+- Strata ran with a 128K context (breakaway: 64K) and its tuning step skipped. Its log
+  reported no free GPU memory on this Mac, and macOS swapped about 20 GB while it ran, so its
+  numbers may be low.
+- Newer versions came out before these runs and weren't tested: Ollama 0.40.22 (5 December), and
+  Strata 0.2.31 and 0.2.32 (14 and 15 December), which bring new Mac engines.
+- Peak memory while serving, as macOS's `footprint` counts it, which leaves out files read through
+  memory mapping, such as breakaway's n-gram tables. On the same file: breakaway about 34 GB, oMLX
+  about 28 GB, mlx-lm about 41 GB with its prompt cache. Against Ollama: breakaway 33.9 GB, Ollama
+  32.9 GB. Strata reads its experts from its file through memory mapping, so its number isn't
+  comparable.
 
 To run it yourself, clone the repo, start the server you want to test, and run:
 
@@ -201,7 +236,17 @@ python3 bench/served.py breakaway http://127.0.0.1:8080 qwen4 --idle 20
 ```
 
 Add `--sampled` for sampled requests and `--chars 100000` for the 32K prompt. For oMLX and mlx-lm
-add `--api openai`, and for Ollama `--api ollama`.
+add `--api openai`, and for Ollama `--api ollama`. The other engines were started like this:
+
+```sh
+omlx-cli serve --model-dir <model folder> --headless --paged-ssd-cache-dir <empty folder>
+python -m mlx_lm server --model <model folder> --chat-template-args '{"enable_thinking": false}'
+ollama serve    # then requests to the qwen4 tag
+strata launch --model-path <GGUF folder> --model ud-q4_k_xl --family qwen4-35b-a3b --context 128k --vision off --tune skip --mtp on
+```
+
+oMLX ran on a copy of the model folder without the vision weights, with MTP and SSD tables turned
+on in its model settings.
 
 </details>
 
