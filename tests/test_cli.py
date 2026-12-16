@@ -116,6 +116,7 @@ def test_setup_uses_a_cached_copy_that_lacks_only_files_it_does_not_read(monkeyp
             raise LocalEntryNotFoundError("1 file(s) are missing (README.md)")
         return str(tmp_path / "snapshot")
 
+    _cached_copy(tmp_path / "snapshot")
     monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
     monkeypatch.setattr(prepare, "prepare_from", lambda src, dst: None)
     monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
@@ -139,7 +140,124 @@ def test_setup_that_cannot_download_says_why(monkeypatch, tmp_path):
     monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
     with pytest.raises(SystemExit) as e:
         prepare.prepare(tmp_path / "out")
-    assert e.value.code == "outgoing traffic is disabled"
+    assert e.value.code == "download failed: outgoing traffic is disabled. Run `breakaway setup` again to resume."
+
+
+def _cached_copy(folder, skip=()):
+    """The files prepare reads, as the hub would cache them, less skip."""
+    import json
+
+    from breakaway.prepare import COPIED
+
+    folder.mkdir(parents=True, exist_ok=True)
+    shards = {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}
+    (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": shards}))
+    for name in ("config.json", *COPIED, *shards.values()):
+        if name not in skip:
+            (folder / name).write_text("")
+
+
+def test_a_cached_copy_missing_a_shard_is_not_used(monkeypatch, tmp_path):
+    """The hub can't see a missing shard in a copy whose file list it never fetched: setup checks."""
+    import huggingface_hub
+
+    from breakaway import prepare
+
+    _cached_copy(tmp_path / "snapshot", skip={"model-00002-of-00002.safetensors"})
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: str(tmp_path / "snapshot"))
+    assert prepare.source_dir(prepare.REPO, local_only=True) is None
+    _cached_copy(tmp_path / "snapshot")
+    assert prepare.source_dir(prepare.REPO, local_only=True) == tmp_path / "snapshot"
+
+
+def test_setup_run_again_on_a_prepared_model_does_nothing_unless_forced(monkeypatch, tmp_path, capsys):
+    from breakaway import prepare
+
+    ran = []
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    monkeypatch.setattr(cli, "servers", lambda: [])
+    monkeypatch.setattr(prepare, "prepare", lambda dst, delete_source=False: ran.append(dst))
+    model = tmp_path / "qwen4"
+    _cached_copy(model)
+    (model / prepare.PREPARED).write_text("")
+    cli.main(["--model-dir", str(model), "setup"])
+    assert ran == [] and "already set up" in capsys.readouterr().out
+    cli.main(["--model-dir", str(model), "setup", "--force"])
+    assert ran == [model]
+    (model / "model-00002-of-00002.safetensors").unlink()  # marked, but a shard is gone: prepare again
+    cli.main(["--model-dir", str(model), "setup"])
+    assert ran == [model, model]
+
+
+def test_setup_will_not_rewrite_a_model_a_running_server_reads(monkeypatch, tmp_path):
+    from breakaway import prepare
+
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    monkeypatch.setattr(cli, "servers", lambda: [4242])
+    monkeypatch.setattr(prepare, "prepare", lambda dst, delete_source=False: pytest.fail("prepared under a server"))
+    model = tmp_path / "qwen4"
+    _cached_copy(model)
+    (model / prepare.PREPARED).write_text("")
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(model), "setup", "--force"])
+    assert "a breakaway server is running" in e.value.code and "breakaway stop" in e.value.code
+
+
+def test_running_servers_are_found_by_their_command(tmp_path):
+    import subprocess
+    import sys
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "-m", "breakaway.server"])
+    try:
+        assert child.pid in cli.servers()
+    finally:
+        child.kill()
+        child.wait()
+    assert child.pid not in cli.servers()
+
+
+def test_the_prepared_mark_is_written_only_once_preparing_ends(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from breakaway import prepare
+
+    def interrupted(src, dst):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(prepare, "source_dir", lambda source, local_only=False: tmp_path / "snapshot")
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
+    monkeypatch.setattr(prepare, "prepare_from", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        prepare.prepare(tmp_path / "out")
+    assert not (tmp_path / "out" / prepare.PREPARED).exists()
+    monkeypatch.setattr(prepare, "prepare_from", lambda src, dst: None)
+    prepare.prepare(tmp_path / "out")
+    assert (tmp_path / "out" / prepare.PREPARED).exists()
+
+
+def test_a_prepared_model_that_fails_to_load_leaves_no_config(monkeypatch, tmp_path):
+    """config.json is what serve looks for: it must not mark a folder whose model doesn't load."""
+    import breakaway.load
+    from breakaway import prepare
+
+    src = tmp_path / "snapshot"
+    _cached_copy(src)
+    (src / "config.json").write_text("{}")
+    monkeypatch.setattr(prepare.Qwen4Config, "from_file", lambda path: None)
+    monkeypatch.setattr(prepare, "rewrite", lambda weights, config: {})
+    monkeypatch.setattr(prepare, "write", lambda weights, dst: None)
+    monkeypatch.setattr(prepare, "quantization", lambda raw: {})
+    monkeypatch.setattr(prepare.mx, "load", lambda path: {})
+
+    def broken(path, lazy=False):
+        raise ValueError("bad weights")
+
+    monkeypatch.setattr(breakaway.load, "load", broken)
+    dst = tmp_path / "out"
+    dst.mkdir()
+    with pytest.raises(ValueError):
+        prepare.prepare_from(src, dst)
+    assert not (dst / "config.json").exists() and (dst / "tokenizer.json").exists()
 
 
 def _running(srv):

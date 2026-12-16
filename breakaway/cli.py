@@ -181,9 +181,28 @@ def pinned_settings(port: int, own: dict | None = None) -> dict:
     return {**own, "env": {**own.get("env", {}), **pinned}}
 
 
-def setup(args) -> None:
-    from breakaway.prepare import prepare
+def servers() -> list[int]:
+    """Running breakaway servers, started by `breakaway claude` or `breakaway serve`."""
+    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    found = (line.split(None, 1) for line in out.splitlines() if line.strip())
+    return [
+        int(pid)
+        for pid, command in found
+        if int(pid) != os.getpid() and ("breakaway.server" in command or "breakaway serve" in command)
+    ]
 
+
+def setup(args) -> None:
+    from breakaway.prepare import PREPARED, complete, prepare
+
+    if (args.model_dir / PREPARED).exists() and complete(args.model_dir) and not args.force:
+        print(f"already set up in {home_relative(args.model_dir)} (pass --force to prepare it again)")
+        return
+    # A running server maps the weight files: rewriting them under it can crash it.
+    if (args.model_dir / "config.json").exists() and servers():
+        sys.exit(
+            "a breakaway server is running: stop it first (`breakaway stop`, or Ctrl-C where `breakaway serve` runs)"
+        )
     prepare(args.model_dir, delete_source=not args.keep_download)
     print("next: `breakaway claude`, or `breakaway serve` for the server alone")
 
@@ -355,6 +374,7 @@ def main(argv=None) -> None:
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("setup", help="download and prepare the model (about 70 GB free disk while it runs)")
     s.add_argument("--keep-download", action="store_true", help="keep the downloaded files in the Hugging Face cache")
+    s.add_argument("--force", action="store_true", help="prepare the model again even if it is set up")
     s = sub.add_parser(
         "serve",
         add_help=False,

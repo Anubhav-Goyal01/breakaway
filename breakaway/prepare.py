@@ -39,7 +39,8 @@ FOLD_ONE = (
     "norm_query.weight",
     "norm_conv.weight",
 )
-NEEDED = ("config.json", "model-0*.safetensors", *COPIED)
+NEEDED = ("config.json", "model.safetensors.index.json", "model-0*.safetensors", *COPIED)
+PREPARED = "prepared"  # written last: a model folder that has it was prepared to the end
 NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 SHARD = re.compile(r"(.*\.ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases)")
 PLE_LAYER = re.compile(r"model\.layers\.(\d+)\.ple\.")
@@ -50,19 +51,30 @@ def source_dir(source: str, local_only: bool = False) -> Path | None:
     if Path(source).is_dir():
         return Path(source)
     from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
+    from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 
     revision = REVISION if source == REPO else None
     if local_only:
         # Only what prepare reads: copies made by mlx-lm or oMLX skip files like README.md and still count.
         try:
-            return Path(snapshot_download(source, revision=revision, local_files_only=True, allow_patterns=NEEDED))
+            folder = Path(snapshot_download(source, revision=revision, local_files_only=True, allow_patterns=NEEDED))
         except LocalEntryNotFoundError:
             return None
+        # The hub can't tell a partial copy whose file list it never saw: check the files themselves.
+        return folder if complete(folder) else None
     try:
         return Path(snapshot_download(source, revision=revision))
-    except LocalEntryNotFoundError as e:
-        sys.exit(str(e))  # offline, or the download failed: the hub's own message says which
+    except (HfHubHTTPError, OSError) as e:  # OSError: offline, or the connection dropped
+        sys.exit(f"download failed: {e}. Run `breakaway setup` again to resume.")
+
+
+def complete(folder: Path) -> bool:
+    """Whether the folder has every file prepare reads, each weight shard its index names included."""
+    index = folder / "model.safetensors.index.json"
+    if not index.exists():
+        return False
+    shards = set(json.loads(index.read_text())["weight_map"].values())
+    return all((folder / name).exists() for name in ("config.json", *COPIED, *shards))
 
 
 def ple_index(config: Qwen4Config, name: str) -> int:
@@ -194,6 +206,7 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False) -> None:
         sys.exit(f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available")
     src = src or source_dir(source)
     prepare_from(src, dst)
+    (dst / PREPARED).write_text(f"{source} {REVISION if source == REPO else ''}".strip() + "\n")
     if delete_source and downloaded:
         from huggingface_hub import scan_cache_dir
 
@@ -213,14 +226,18 @@ def prepare_from(src: Path, dst: Path) -> None:
     del weights
     write(out, dst)
 
-    quant = quantization(raw)
-    (dst / "config.json").write_text(json.dumps({**raw, "quantization": quant, "quantization_config": quant}, indent=2))
     for name in COPIED:
         shutil.copy(src / name, dst / name)
-
+    # config.json is what marks a model folder ready to serve: it goes last, and only stays if the model loads.
+    quant = quantization(raw)
+    (dst / "config.json").write_text(json.dumps({**raw, "quantization": quant, "quantization_config": quant}, indent=2))
     from breakaway.load import load
 
-    load(dst, lazy=True)
+    try:
+        load(dst, lazy=True)
+    except BaseException:
+        (dst / "config.json").unlink()
+        raise
     print(f"prepared {dst}", flush=True)
 
 
