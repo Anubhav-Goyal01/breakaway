@@ -3,6 +3,7 @@ name: publish
 on:
   release:
     types: [published]
+  workflow_dispatch:  # builds and keeps dist/ without publishing, to check what a release would upload
 
 permissions:
   contents: read
@@ -27,6 +28,7 @@ jobs:
 
   pypi:
     needs: build
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
