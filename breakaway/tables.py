@@ -4,6 +4,7 @@ import ctypes
 import json
 import mmap
 import os
+import queue
 import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -133,6 +134,26 @@ class PageReader:
             first = mm.offset // page
             last = (mm.offset + mm.size - 1) // page
             self._maps.append((mm.filename, mm.offset, mm.shape[1], column, first, np.zeros(last - first + 1, bool)))
+        self._ahead: queue.SimpleQueue = queue.SimpleQueue()
+        self._generation = 0
+        self._thread = None
+
+    def read_ahead(self, blocks, cancel=None) -> None:
+        """read() each of `blocks` (an iterable of row arrays, consumed on a background thread) in order. A later
+        call, or `cancel` being set, drops the blocks not yet read."""
+        self._generation += 1
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._read_queued, name="table-pages-ahead", daemon=True)
+            self._thread.start()
+        self._ahead.put((self._generation, blocks, cancel))
+
+    def _read_queued(self) -> None:
+        while True:
+            generation, blocks, cancel = self._ahead.get()
+            for rows in blocks:
+                if generation != self._generation or (cancel is not None and cancel.is_set()):
+                    break
+                self.read(rows)
 
     def read(self, rows: np.ndarray) -> None:
         """Bring in every page holding the rows `rows` (..., tables) names that no earlier call read."""

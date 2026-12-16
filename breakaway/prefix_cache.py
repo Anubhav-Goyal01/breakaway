@@ -246,6 +246,8 @@ class PrefixCache:
         if start is self.empty:
             self._restore(self.empty)
         hit, pending = len(start.ids), start.pending
+        if hasattr(self.model, "read_pages_ahead"):
+            self.model.read_pages_ahead(ids, hit, self.chunk, cancel)
         # Rows from `hit` on are about to be rewritten: only snapshots of a start of this
         # prompt stay valid.
         path = tuple(ids[:hit])

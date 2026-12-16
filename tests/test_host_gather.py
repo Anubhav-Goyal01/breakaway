@@ -109,6 +109,27 @@ def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_pa
         del host.__dict__["deferring"]
 
 
+@pytest.mark.parametrize("start", [0, 1, 300])
+def test_pages_read_ahead_are_the_gathers_pages(qwen4_with, qwen4_path, monkeypatch, start):
+    """The background read-ahead asks for the rows the prompt's own gathers will ask for, from the
+    history at `start`, in order and in blocks."""
+    from breakaway.engine import prefill
+    from breakaway.tables import PageReader
+
+    host = _host_model(qwen4_with, qwen4_path)
+    ids = eval_ids()[:700]
+    asked, gathered = [], []
+    monkeypatch.setattr(PageReader, "read_ahead", lambda self, blocks, cancel: asked.extend(b.copy() for b in blocks))
+    host.read_pages_ahead(ids, start, 256)
+    assert [r.shape[1] for r in asked] == [min(256, len(ids) - start - a) for a in range(0, len(ids) - start, 256)]
+    cache = host.make_cache(1024)
+    if start:
+        prefill(host, mx.array(ids[:start])[None], cache)
+    monkeypatch.setattr(PageReader, "read", lambda self, rows: gathered.append(rows.copy()))
+    prefill(host, mx.array(ids[start:])[None], cache, 256)
+    assert np.array_equal(np.concatenate(asked, axis=1), np.concatenate(gathered, axis=1))
+
+
 @pytest.mark.parametrize("gather", [False, True])
 @pytest.mark.parametrize("P", [700, 2100])
 def test_split_step_is_the_one_step(pair, qwen4_with, qwen4_path, gather, P):

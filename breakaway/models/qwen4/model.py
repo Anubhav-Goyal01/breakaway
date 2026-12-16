@@ -1068,6 +1068,22 @@ class Qwen4(Runtime, nn.Module):
             inputs = self._host_inputs(tokens, cache) if jobs is None else self._placeholder_inputs(tokens, cache, jobs)
         return super().finish_step(carry, tokens, cache, inputs)
 
+    def read_pages_ahead(self, ids: list, start: int, block: int, cancel=None) -> None:
+        """Have the table pages that gathering ids[start:] after ids[:start] touches read in the background,
+        block by block in order, so each chunk's gather finds them read or in flight."""
+        if not getattr(self, "_host_layers", None):
+            return
+        (li,) = self._host_layers
+        e = self.model.layers[li].ple.ple_embedding
+        past = ([e.eos] * (e.n - 1) + list(ids[max(0, start - e.n + 1) : start]))[-(e.n - 1) :]
+
+        def blocks():
+            rows = e.host_rows(np.array([ids[start:]], dtype=np.int64), np.array([past], dtype=np.int64))
+            for a in range(0, rows.shape[1], block):
+                yield rows[:, a : a + block]
+
+        e._pages.read_ahead(blocks(), cancel)
+
     def _host_inputs(self, tokens, cache):
         (li,) = self._host_layers
         st = cache.states[li].ple

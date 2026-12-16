@@ -155,3 +155,40 @@ def test_page_reader_reads_each_needed_page_once(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="span more"):
         PageReader([(np.memmap(path, dtype=np.uint8, mode="r", shape=(2, page + 1)), 0)])
+
+
+def test_page_reads_ahead_drop_stale_blocks(tmp_path, monkeypatch):
+    """Blocks queued for reading ahead are read in order on one thread; a newer request, or the
+    request's cancel event, drops the ones not yet read."""
+    import threading
+
+    path = tmp_path / "t.bin"
+    path.write_bytes(bytes(64 * 64))
+    reader = PageReader([(np.memmap(path, dtype=np.uint8, mode="r", shape=(64, 64)), 0)])
+    done, started, release = [], threading.Event(), threading.Event()
+
+    def read(rows):
+        done.append(int(rows[0, 0]))
+        if rows[0, 0] in (1, 10):  # hold the first block of each request until the test moves on
+            started.set()
+            release.wait()
+            release.clear()
+
+    monkeypatch.setattr(reader, "read", read)
+    block = lambda k: np.array([[k]])  # noqa: E731
+    reader.read_ahead([block(1), block(2), block(3)])
+    started.wait()
+    started.clear()
+    reader.read_ahead([block(4), block(5)])
+    release.set()
+    cancel = threading.Event()
+    while 5 not in done:
+        threading.Event().wait(0.001)
+    reader.read_ahead([block(10), block(11)], cancel)
+    started.wait()
+    cancel.set()
+    release.set()
+    reader.read_ahead([block(20)])
+    while 20 not in done:
+        threading.Event().wait(0.001)
+    assert done == [1, 4, 5, 10, 20]
