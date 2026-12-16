@@ -260,6 +260,26 @@ def test_a_prepared_model_that_fails_to_load_leaves_no_config(monkeypatch, tmp_p
     assert not (dst / "config.json").exists() and (dst / "tokenizer.json").exists()
 
 
+def test_a_prepared_model_is_named_under_home_with_a_tilde(monkeypatch, tmp_path, capsys):
+    from pathlib import Path
+
+    import breakaway.load
+    from breakaway import prepare
+
+    src = tmp_path / "snapshot"
+    _cached_copy(src)
+    (src / "config.json").write_text("{}")
+    for name, fake in [("rewrite", lambda w, c: {}), ("write", lambda w, d: None), ("quantization", lambda r: {})]:
+        monkeypatch.setattr(prepare, name, fake)
+    monkeypatch.setattr(prepare.Qwen4Config, "from_file", lambda path: None)
+    monkeypatch.setattr(prepare.mx, "load", lambda path: {})
+    monkeypatch.setattr(breakaway.load, "load", lambda path, lazy=False: None)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (tmp_path / "qwen4").mkdir()
+    prepare.prepare_from(src, tmp_path / "qwen4")
+    assert "prepared ~/qwen4" in capsys.readouterr().out
+
+
 def _running(srv):
     import threading
 

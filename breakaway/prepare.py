@@ -238,7 +238,9 @@ def prepare_from(src: Path, dst: Path) -> None:
     except BaseException:
         (dst / "config.json").unlink()
         raise
-    print(f"prepared {dst}", flush=True)
+    from breakaway.cli import home_relative
+
+    print(f"prepared {home_relative(dst)}", flush=True)
 
 
 def main(argv=None) -> None:
