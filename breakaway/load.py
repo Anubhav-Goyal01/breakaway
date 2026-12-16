@@ -32,12 +32,10 @@ def load(
     options=None,
     map_host: bool = True,
     lazy: bool = False,
-    read_tables_ahead: bool = False,
 ):
     """Build the model named by config.json's model_type and load every tensor, strictly.
 
-    weights: loaded arrays to share. lazy: read weights on first use. read_tables_ahead: warm
-    the host tables' page cache on a thread; off by default, as macOS may swap other memory for it.
+    weights: loaded arrays to share. lazy: read weights on first use.
     """
     path = Path(path)
     package = package_for(path)
@@ -52,9 +50,6 @@ def load(
         package.check_layout(weights)
     _load_strict(model, weights, {n for n in weights if is_host(n)})
     host = [n for n in weights if is_host(n)]
-    if host and read_tables_ahead and not lazy:
-        index = safetensors_index(path)
-        read_ahead([index[n] for n in host], lambda nbytes: available_memory() - MEMORY_RESERVE > nbytes)
     if not lazy:
         mapped = {n for n in weights if is_host(n)}
         del weights  # so stacking can free each original
@@ -65,6 +60,10 @@ def load(
         if map_host and host and getattr(model.options, "host_gather", False):
             model.detach_host_tables(path)
             mx.clear_cache()
+            # Every prompt reads most pages of these small parts, so the first one finds them in memory.
+            index = safetensors_index(path)
+            small = [index[n] for n in host if n.endswith((".scales", ".biases"))]
+            read_ahead(small, lambda nbytes: available_memory() - MEMORY_RESERVE > nbytes)
     return model
 
 
