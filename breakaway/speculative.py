@@ -311,7 +311,8 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
             if not chosen:  # (greedy's keys are None either way)
                 keys = next_keys()
             last = cur.nexts[:, k : k + 1]
-            nxt = round_(last, cur.hidden[:, : k + 1], mx.concatenate([cur.d[:, :k], last], axis=1), keys)
+            ids = last if k == 0 else mx.concatenate([cur.d[:, :k], last], axis=1)
+            nxt = round_(last, cur.hidden[:, : k + 1], ids, keys)
         cur = nxt
         cur.fill()
         mx.async_eval(cur.wait)
@@ -319,13 +320,15 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
 
 def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick):
     """depth guesses, each from the head's hidden state and the guess before; their rows are dropped."""
-    q, hh = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=True)
+    chained = depth > 1  # only a chained guess reads the head's hidden state
+    q = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=chained)
+    q, hh = q if chained else (q, None)
     ds = [pick(q[:, -1], 0)]
     for i in range(1, depth):
         q, hh = head.forward(ds[-1], head_cache, inputs=(hh[:, -1:],), with_hidden=True)
         ds.append(pick(q[:, -1], i))
     _drop(head_cache, depth - 1)
-    return mx.concatenate(ds, axis=1)
+    return ds[0] if len(ds) == 1 else mx.concatenate(ds, axis=1)
 
 
 def _accepted(ok: list, depth: int) -> int:
