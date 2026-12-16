@@ -26,6 +26,9 @@ against. How to run the tests, and what each file checks, is in
   used.
 - **Tests stay as strict as they are.** If a test fails, find out why. Don't widen a limit or skip a
   test to get a change through.
+  Four quality tests are marked as expected failures, for the misses listed under Known issues in the
+  README. The mark is strict: if one starts passing, the suite fails, so the change that fixes a miss
+  also removes its mark.
 - **Credit.** Code ported from another project names the file, its version and its license where
   it is used, and gets a line in `NOTICE`.
 
