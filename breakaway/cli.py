@@ -180,11 +180,46 @@ def stop(args) -> None:
             print(f"no breakaway server on port {args.port}")
 
 
+LOW_MEMORY = (
+    "breakaway has been tested on 48 GB. Support for 32 GB Macs is under development; until then it may "
+    "swap and run slowly on this Mac."
+)
+
+
+def machine() -> tuple[str, str, float]:
+    """The OS, the CPU architecture and the memory in GB as macOS counts it (GiB); 0 off macOS."""
+    system, arch = platform.system(), platform.machine()
+    memory = 0.0
+    if system == "Darwin":
+        memory = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30
+    return system, arch, memory
+
+
+def machine_check(system: str, arch: str, memory: float) -> tuple[str | None, str | None]:
+    """(why breakaway can't run on this machine, a warning), each None when there is nothing to say."""
+    if system != "Darwin" or arch != "arm64":
+        return (
+            f"breakaway runs on Apple Silicon Macs only (this is {system} on {arch}). "
+            "It uses Apple's MLX, which needs an M-series chip."
+        ), None
+    if memory < 32:
+        return (
+            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 48 GB: "
+            "the 4-bit model alone is 22.5 GB. Support for 32 GB Macs is under development."
+        ), None
+    return None, LOW_MEMORY if memory < 48 else None
+
+
+def report(**facts) -> str:
+    query = urllib.parse.urlencode({"template": "bug.yml", "version": __version__, **facts})
+    return f"To report a problem, open {ISSUES}?{query}"
+
+
 def doctor(args) -> None:
     import mlx.core as mx
 
+    system, arch, memory = machine()
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
-    memory = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / 2**30
     disk = shutil.disk_usage(args.model_dir if args.model_dir.exists() else Path.home()).free / 1e9
     files = ["config.json", "model.safetensors.index.json", "model-mtp.safetensors", "tokenizer.json"]
     missing = [f for f in files if not (args.model_dir / f).exists()]
@@ -199,12 +234,10 @@ def doctor(args) -> None:
     }
     for name, value in facts.items():
         print(f"{name:12} {value}")
-    if memory < 32:
-        print("\nbreakaway needs at least 32 GB of memory for this model.")
-    elif memory < 48:
-        print("\nbreakaway has been tested on 48 GB. Your memory size is untested.")
-    query = urllib.parse.urlencode({"template": "bug.yml", "version": __version__, "mac": facts["Mac"]})
-    print(f"\nTo report a problem, open {ISSUES}?{query}")
+    error, warning = machine_check(system, arch, memory)
+    if error or warning:
+        print(f"\n{error or warning}")
+    print(f"\n{report(mac=facts['Mac'])}")
 
 
 def main(argv=None) -> None:
@@ -231,6 +264,12 @@ def main(argv=None) -> None:
     args, rest = p.parse_known_args(argv)
     if rest and args.command not in ("serve", "claude"):
         p.error(f"unrecognized arguments: {' '.join(rest)}")
+    if args.command in ("setup", "serve", "claude"):
+        error, warning = machine_check(*machine())
+        if error:
+            sys.exit(f"{error}\n\n{report()}")
+        if warning:
+            print(warning, file=sys.stderr)
     {
         "setup": lambda: setup(args),
         "serve": lambda: serve(args, rest),

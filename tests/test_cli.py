@@ -25,7 +25,12 @@ def test_claude_gets_the_tested_settings_under_the_users_own(monkeypatch):
     assert cli.claude_env(8123)["ANTHROPIC_AUTH_TOKEN"] == "k3y"
 
 
-def test_serving_without_a_prepared_model_says_to_run_setup(tmp_path):
+@pytest.fixture
+def a_48gb_mac(monkeypatch):
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+
+
+def test_serving_without_a_prepared_model_says_to_run_setup(tmp_path, a_48gb_mac):
     with pytest.raises(SystemExit) as e:
         cli.main(["--model-dir", str(tmp_path), "serve"])
     assert "breakaway setup" in str(e.value.code)
@@ -35,6 +40,39 @@ def test_only_serve_and_claude_pass_options_on():
     with pytest.raises(SystemExit) as e:
         cli.main(["setup", "--resume"])
     assert e.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "system, arch, memory, refused, warned",
+    [
+        ("Linux", "x86_64", 0.0, "Apple Silicon Macs only (this is Linux on x86_64)", None),
+        ("Linux", "aarch64", 0.0, "Apple Silicon Macs only", None),
+        ("Darwin", "x86_64", 64.0, "Apple Silicon Macs only (this is Darwin on x86_64)", None),
+        ("Darwin", "arm64", 16.0, "This Mac has 16 GB of memory. breakaway needs a Mac with at least 48 GB", None),
+        ("Darwin", "arm64", 24.0, "This Mac has 24 GB", None),
+        ("Darwin", "arm64", 32.0, None, "tested on 48 GB"),
+        ("Darwin", "arm64", 36.0, None, "tested on 48 GB"),
+        ("Darwin", "arm64", 48.0, None, None),
+        ("Darwin", "arm64", 128.0, None, None),
+    ],
+)
+def test_setup_serve_and_claude_refuse_machines_that_cannot_run_the_model(
+    monkeypatch, system, arch, memory, refused, warned
+):
+    """Off Apple Silicon or under 32 GB, setup, serve and claude stop before any download, with why;
+    from 32 to 48 GB they warn and go on. doctor still runs, for bug reports."""
+    error, warning = cli.machine_check(system, arch, memory)
+    assert (error is None) == (refused is None) and (refused is None or refused in error)
+    assert (warning is None) == (warned is None) and (warned is None or warned in warning)
+    monkeypatch.setattr(cli, "machine", lambda: (system, arch, memory))
+    monkeypatch.setattr(cli, "setup", lambda args: pytest.fail("setup ran"))
+    if refused:
+        with pytest.raises(SystemExit) as e:
+            cli.main(["setup"])
+        assert refused in str(e.value.code) and cli.ISSUES in str(e.value.code)
+    else:
+        with pytest.raises(pytest.fail.Exception):
+            cli.main(["setup"])  # past the check: setup is reached
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -66,7 +104,7 @@ def _running(srv):
     return srv
 
 
-def test_another_program_on_the_port_is_not_taken_for_breakaway(monkeypatch, tmp_path):
+def test_another_program_on_the_port_is_not_taken_for_breakaway(monkeypatch, tmp_path, a_48gb_mac):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     from breakaway.server import Server, ServerConfig
