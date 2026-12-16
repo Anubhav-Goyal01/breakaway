@@ -37,6 +37,28 @@ def test_only_serve_and_claude_pass_options_on():
     assert e.value.code == 2
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_setup_deletes_only_a_download_it_made(monkeypatch, tmp_path, cached):
+    """A model revision already in the Hugging Face cache (used by mlx-lm or oMLX, say) is kept."""
+    from types import SimpleNamespace
+
+    import huggingface_hub
+
+    from breakaway import prepare
+
+    src = tmp_path / "snapshot"
+    monkeypatch.setattr(
+        prepare, "source_dir", lambda source, local_only=False: None if local_only and not cached else src
+    )
+    monkeypatch.setattr(prepare, "prepare_from", lambda src, dst: None)
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
+    deleted = []
+    revisions = SimpleNamespace(delete_revisions=lambda *r: SimpleNamespace(execute=lambda: deleted.extend(r)))
+    monkeypatch.setattr(huggingface_hub, "scan_cache_dir", lambda: revisions)
+    prepare.prepare(tmp_path / "out", delete_source=True)
+    assert deleted == ([] if cached else ["snapshot"])
+
+
 def _running(srv):
     import threading
 

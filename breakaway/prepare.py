@@ -177,14 +177,25 @@ def write(weights: dict[str, mx.array], dst: Path) -> None:
 
 
 def prepare(dst: Path, source: str = REPO, delete_source: bool = False) -> None:
-    """Write the prepared model to dst, downloading the source if it isn't cached."""
+    """Write the prepared model to dst; delete_source deletes the source only if this call downloaded it."""
     dst.mkdir(parents=True, exist_ok=True)
     src = source_dir(source, local_only=True)
-    need = 34e9 if src else 68e9
+    downloaded = src is None
+    need = 68e9 if downloaded else 34e9
     free = shutil.disk_usage(dst).free
     if free < need:
         sys.exit(f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available")
     src = src or source_dir(source)
+    prepare_from(src, dst)
+    if delete_source and downloaded:
+        from huggingface_hub import scan_cache_dir
+
+        scan_cache_dir().delete_revisions(src.name).execute()
+        print(f"deleted the download of {source}")
+
+
+def prepare_from(src: Path, dst: Path) -> None:
+    """Rewrite the checkpoint in src into dst and check that it loads."""
     raw = json.loads((src / "config.json").read_text())
     config = Qwen4Config.from_file(src / "config.json")
     mx.set_cache_limit(1 << 30)
@@ -204,11 +215,6 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False) -> None:
 
     load(dst, lazy=True)
     print(f"prepared {dst}", flush=True)
-    if delete_source and not Path(source).is_dir():
-        from huggingface_hub import scan_cache_dir
-
-        scan_cache_dir().delete_revisions(src.name).execute()
-        print(f"deleted the download of {source}")
 
 
 def main(argv=None) -> None:
