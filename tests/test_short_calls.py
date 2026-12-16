@@ -314,7 +314,7 @@ def test_short_calls_are_row_by_row(exact, ids, position):
         assert mx.array_equal(together, apart).item(), S
 
 
-@pytest.mark.parametrize("depth", [2, 3])
+@pytest.mark.parametrize("depth", [1, 2, 3])
 def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, batched_head, depth):
     """Chained sampled guesses take keys from the seed in round order, so an early stop draws a
     prefix of a longer stream. Closing mid-round leaves the cache at the tokens yielded."""

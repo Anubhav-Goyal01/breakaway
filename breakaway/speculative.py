@@ -231,7 +231,6 @@ class _Round:
     hidden: mx.array  # the main model's hidden states for [t, guesses] (1, D + 1, H)
     read: object  # () -> (k accepted guesses, the k + 1 tokens the round yields) as Python values, once waited for
     fill: object = lambda: None  # deferred host gathers (Qwen4.deferring), run before the round is dispatched
-    depth: int = 0  # D
 
 
 def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n, depth):
@@ -265,7 +264,7 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
 
     D = depth
     mark = _mark(cache), _mark(head_cache)
-    cur = round_(t, pending, t, next_keys(D), D)
+    cur = round_(t, pending, t, next_keys())
     cur.fill()
     mx.async_eval(cur.wait)
     try:
@@ -277,19 +276,18 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
     while True:
         mark = nxt = keys = None
         chosen = False
-        c = cur.depth
-        if n is None or emitted + c + 1 < n:
+        if n is None or emitted + D + 1 < n:
             chosen = True
             mark = _mark(cache), _mark(head_cache)
-            keys = next_keys(D)
-            nxt = round_(cur.nexts[:, c:], cur.hidden, mx.concatenate([cur.d, cur.nexts[:, c:]], axis=1), keys, D)
+            keys = next_keys()
+            nxt = round_(cur.nexts[:, D:], cur.hidden, mx.concatenate([cur.d, cur.nexts[:, D:]], axis=1), keys)
         mx.eval(cur.wait)
         k, out = cur.read()
         if stats.round_log is not None:
             stats.round_log.append((time.perf_counter(), k))
         stats.rounds += 1
         stats.accepted += k
-        if k < c and nxt is not None:
+        if k < D and nxt is not None:
             back(mark)
             # Drop the discarded round first: MLX writes a cache array in place only when
             # nothing else holds it, otherwise the next write copies the whole buffer.
@@ -303,9 +301,7 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
                 settle(cur, j)
                 raise
             emitted += 1
-            if n is not None and emitted == n:
-                if nxt is not None:
-                    back(mark)
+            if n is not None and emitted == n:  # nxt was not built
                 settle(cur, j)
                 return
         # No rollback from here: drop the mark's references so the next round writes in place.
@@ -313,9 +309,9 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         if nxt is None:
             model.keep(cache, k + 1)
             if not chosen:  # (greedy's keys are None either way)
-                keys = next_keys(D)
+                keys = next_keys()
             last = cur.nexts[:, k : k + 1]
-            nxt = round_(last, cur.hidden[:, : k + 1], mx.concatenate([cur.d[:, :k], last], axis=1), keys, D)
+            nxt = round_(last, cur.hidden[:, : k + 1], mx.concatenate([cur.d[:, :k], last], axis=1), keys)
         cur = nxt
         cur.fill()
         mx.async_eval(cur.wait)
@@ -358,7 +354,7 @@ def speculative_greedy_stream(
     logits, pending = feed(model, head, prompt, cache, head_cache, pending, chunk)
     t = mx.argmax(logits[:, -1], axis=-1)[:, None]
 
-    def round_(t, pending_h, pending_ids, keys, depth):
+    def round_(t, pending_h, pending_ids, keys):
         """Guess depth chained tokens, then check [t, guesses] in one call: built, not evaluated."""
         d = _chained_guesses(
             head, head_cache, pending_ids, pending_h, depth, lambda scores, i: mx.argmax(scores, axis=-1)[:, None]
@@ -373,9 +369,9 @@ def speculative_greedy_stream(
             k = _accepted([a == b for a, b in zip(pv, dv)], depth)
             return k, dv[:k] + [pv[k]]
 
-        return _Round([d, picks, packet], d, picks, hidden, read, depth=depth)
+        return _Round([d, picks, packet], d, picks, hidden, read)
 
-    yield from _speculate(model, head, cache, head_cache, round_, lambda D: None, t, pending, stats, n, depth)
+    yield from _speculate(model, head, cache, head_cache, round_, lambda: None, t, pending, stats, n, depth)
 
 
 def speculative_greedy(
@@ -411,12 +407,12 @@ def speculative_sample_stream(
     t = draw_candidate(*candidates(logits[:, -1], sampling), k)[:, None]
     dense = not (sampling.top_k and sampling.top_k < logits.shape[-1])
 
-    def next_keys(depth):
+    def next_keys():
         nonlocal key
         key, k_draft, k_check, k_bonus = mx.random.split(key, 4)
         return mx.random.split(k_draft, depth), k_check, k_bonus
 
-    def round_(t, pending_h, pending_ids, keys, depth):
+    def round_(t, pending_h, pending_ids, keys):
         """Draw depth chained guesses, check [t, guesses] in one call, accept or resample each: built, not run."""
         k_draft, k_check, k_bonus = keys
         qs = []
@@ -445,7 +441,7 @@ def speculative_sample_stream(
             k = _accepted(ok, depth)
             return k, dv[:k] + [nv[k]]
 
-        return _Round([accepted, d, nexts, packet], d, nexts, hidden, read, depth=depth)
+        return _Round([accepted, d, nexts, packet], d, nexts, hidden, read)
 
     yield from _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n, depth)
 

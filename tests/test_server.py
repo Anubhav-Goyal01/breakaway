@@ -1643,3 +1643,11 @@ def test_the_model_is_wired_only_when_short_of_memory(monkeypatch, tmp_path, wor
     )
     prefix_cache.load_engine(args)
     assert calls == ([working_set] if wired else [])
+
+
+def test_round_times_count_every_round_with_an_accepted_guess_as_accepted():
+    """At depth 2 a round can accept 2 guesses: it is an accepted round too."""
+    from breakaway.server import _round_times
+
+    log = [(0.0, 2), (0.030, 0), (0.050, 1), (0.060, 2), (0.090, 0)]
+    assert _round_times(log) == {"round_after_ok_ms": 30.0, "round_after_miss_ms": 20.0}

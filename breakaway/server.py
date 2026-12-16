@@ -176,8 +176,8 @@ def _round_times(log) -> dict:
     """Median round time (ms) after an accepted and after a rejected round."""
     pairs = list(zip(log or [], (log or [])[1:]))
     out = {}
-    for key, want in (("round_after_ok_ms", True), ("round_after_miss_ms", False)):
-        ts = [t1 - t0 for (t0, prev), (t1, _) in pairs if prev == want]
+    for key, ok in (("round_after_ok_ms", True), ("round_after_miss_ms", False)):
+        ts = [t1 - t0 for (t0, prev), (t1, _) in pairs if (prev > 0) == ok]
         if ts:
             out[key] = round(statistics.median(ts) * 1e3, 2)
     return out

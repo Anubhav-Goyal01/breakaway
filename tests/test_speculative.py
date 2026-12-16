@@ -192,7 +192,8 @@ def test_the_head_has_a_row_for_every_kept_token_but_the_last(depth, n, close):
     stream = sp.speculative_greedy_stream(
         m, h, mx.array([[1, 2, 3]]), cache, head_cache, n=None if close else n, depth=depth
     )
-    tokens = [next(stream) for _ in range(n)]
+    tokens = [next(stream) for _ in range(n)] if close else list(stream)
     stream.close()
     assert tokens == [(4 + i) % 11 for i in range(n)]
+    assert cache.position == 3 + n - 1
     assert head_cache.position == cache.position - 1
