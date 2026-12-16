@@ -88,6 +88,8 @@ def leave(port: int) -> bool:
     (sessions(port) / str(os.getpid())).unlink(missing_ok=True)
     others = False
     for entry in sessions(port).iterdir():
+        if not entry.name.isdigit():
+            continue
         if alive(int(entry.name)):
             others = True
         else:
@@ -95,20 +97,42 @@ def leave(port: int) -> bool:
     return not others
 
 
+def gone(pid: int) -> bool:
+    """Whether the process has exited: reaped here if it is this process's child, and a zombie counts."""
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return True
+    except ChildProcessError:
+        pass
+    return not alive(pid) or command(pid).startswith("Z")
+
+
+def command(pid: int) -> str:
+    """The process's state and command line, as ps prints them."""
+    return subprocess.run(["ps", "-o", "stat=,command=", "-p", str(pid)], capture_output=True, text=True).stdout
+
+
 def stop_server(port: int) -> bool:
     """Stop the server a `breakaway claude` started on the port; False if there is none."""
     pid_file = STATE / f"server-{port}.pid"
-    if not pid_file.exists():
+    try:
+        pid = int(pid_file.read_text())
+    except FileNotFoundError:
         return False
-    pid = int(pid_file.read_text())
-    if alive(pid) and probe(port) == "breakaway":
-        os.kill(pid, signal.SIGTERM)
-        for _ in range(300):
-            if not alive(pid):
-                break
-            time.sleep(0.1)
-    pid_file.unlink()
-    return True
+    except ValueError:
+        pid_file.unlink()
+        return False
+    # The command line, not the port: the server may still be loading, and after a restart the pid may be reused.
+    if gone(pid) or "breakaway.server" not in command(pid):
+        pid_file.unlink()
+        return False
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(300):
+        if gone(pid):
+            pid_file.unlink()
+            return True
+        time.sleep(0.1)
+    return False
 
 
 def claude_env(port: int) -> dict:
@@ -136,14 +160,20 @@ def serve(args, rest: list[str]) -> None:
 def claude(args, rest: list[str]) -> None:
     if not shutil.which("claude"):
         sys.exit("claude not found: install Claude Code first (https://code.claude.com)")
-    # Held until the server answers, so sessions started together start one server.
-    with locked():
-        running = probe(args.port)
-        if running == "other":
-            sys.exit(in_use(args.port))
-        if running is None:
-            start_server(args)
-        (sessions(args.port) / str(os.getpid())).touch()
+    # Closing the terminal or a kill still leaves the session, and stops the server if this was the last one.
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
+    try:
+        # Held until the server answers, so sessions started together start one server.
+        with locked():
+            running = probe(args.port)
+            if running == "other":
+                sys.exit(in_use(args.port))
+            if running is None:
+                start_server(args)
+            (sessions(args.port) / str(os.getpid())).touch()
+    except KeyboardInterrupt:
+        sys.exit(130)
     try:
         signal.signal(signal.SIGINT, lambda *_: None)
         code = subprocess.call(["claude", *rest], env=claude_env(args.port))
@@ -160,20 +190,28 @@ def start_server(args) -> None:
     print(f"starting the server (output in {log})", flush=True)
     seen = log.stat().st_size if log.exists() else 0
     # Its own session, so a Ctrl-C meant for Claude Code doesn't stop it.
-    server = subprocess.Popen(
-        [sys.executable, "-m", "breakaway.server", *argv],
-        stdout=open(log, "a"),
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    with open(log, "a") as out:
+        server = subprocess.Popen(
+            [sys.executable, "-m", "breakaway.server", *argv],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
     pid_file = STATE / f"server-{args.port}.pid"
     pid_file.write_text(str(server.pid))
-    while probe(args.port) != "breakaway":
-        if server.poll() is not None:
-            pid_file.unlink()
-            said = log.read_bytes()[seen:]
-            sys.exit(in_use(args.port) if b"already in use" in said else f"the server stopped, see {log}")
-        time.sleep(1)
+    try:
+        while probe(args.port) != "breakaway":
+            if server.poll() is not None:
+                said = log.read_bytes()[seen:]
+                sys.exit(in_use(args.port) if b"already in use" in said else f"the server stopped, see {log}")
+            time.sleep(1)
+    except BaseException:
+        # Ctrl-C, a hangup or the server's own failure: nothing is left loading and no pid file is left behind.
+        if server.poll() is None:
+            server.terminate()
+            server.wait()
+        pid_file.unlink()
+        raise
 
 
 def stop(args) -> None:

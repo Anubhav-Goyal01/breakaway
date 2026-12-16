@@ -250,3 +250,145 @@ def test_doctor_gives_a_report_link_and_a_filing_command_without_the_account_nam
     assert "~/.breakaway/qwen4 (missing" in out and "~/.local/bin/claude" in out
     assert f"version={cli.__version__}" in out and "mac=Apple+M5+Pro%2C+48+GB" in out
     assert "gh issue create --repo Anubhav-Goyal01/breakaway --title" in out
+
+
+@pytest.fixture
+def signals():
+    """Restores the handlers claude() installs."""
+    import signal
+
+    saved = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)}
+    yield
+    for s, handler in saved.items():
+        signal.signal(s, handler)
+
+
+def _child(*argv):
+    import subprocess
+    import sys
+
+    return subprocess.Popen([sys.executable, *argv], stdout=subprocess.PIPE, text=True)
+
+
+def test_stopping_a_server_this_session_started_returns_once_it_exits(monkeypatch, tmp_path):
+    import time
+
+    serve = (
+        "from breakaway.server import Server, ServerConfig\n"
+        "s = Server(('127.0.0.1', 0), ServerConfig())\n"
+        "print(s.server_address[1], flush=True)\n"
+        "s.serve_forever()\n"
+    )
+    child = _child("-c", serve, "breakaway.server")
+    try:
+        port = int(child.stdout.readline())
+        monkeypatch.setattr(cli, "STATE", tmp_path)
+        (tmp_path / f"server-{port}.pid").write_text(str(child.pid))
+        start = time.monotonic()
+        assert cli.stop_server(port)
+        assert time.monotonic() - start < 3
+        assert cli.probe(port) is None
+    finally:
+        child.kill()
+
+
+def test_a_server_still_loading_is_stopped(monkeypatch, tmp_path):
+    loading = _child("-c", "import time; time.sleep(60)", "breakaway.server")
+    try:
+        monkeypatch.setattr(cli, "STATE", tmp_path)
+        (tmp_path / "server-8123.pid").write_text(str(loading.pid))
+        assert cli.stop_server(8123)
+        assert loading.poll() is not None
+    finally:
+        loading.kill()
+
+
+def test_a_pid_file_naming_another_program_stops_nothing(monkeypatch, tmp_path):
+    other = _child("-c", "import time; time.sleep(60)")
+    try:
+        monkeypatch.setattr(cli, "STATE", tmp_path)
+        (tmp_path / "server-8123.pid").write_text(str(other.pid))
+        assert not cli.stop_server(8123)
+        assert other.poll() is None
+        assert not (tmp_path / "server-8123.pid").exists()
+    finally:
+        other.kill()
+
+
+@pytest.mark.parametrize("content", ["", "not a pid\n"])
+def test_a_broken_pid_file_stops_nothing(monkeypatch, tmp_path, content):
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    (tmp_path / "server-8123.pid").write_text(content)
+    assert not cli.stop_server(8123)
+    assert not (tmp_path / "server-8123.pid").exists()
+
+
+def test_a_stray_file_among_the_sessions_is_ignored(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    (cli.sessions(8123) / ".DS_Store").touch()
+    assert cli.leave(8123)
+
+
+def _fake_session(monkeypatch, tmp_path, call):
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/true")
+    monkeypatch.setattr(cli, "probe", lambda port: "breakaway")
+    monkeypatch.setattr(cli.subprocess, "call", call)
+    stopped = []
+    monkeypatch.setattr(cli, "stop_server", lambda port: stopped.append(port) or True)
+    (tmp_path / "qwen4").mkdir()
+    (tmp_path / "qwen4" / "config.json").write_text("{}")
+    return stopped
+
+
+def test_closing_the_terminal_still_stops_the_server(monkeypatch, tmp_path, a_48gb_mac, signals):
+    import os
+    import signal
+    import time
+
+    def hang_up(argv, env):
+        os.kill(os.getpid(), signal.SIGHUP)
+        time.sleep(5)
+        return 0
+
+    signal.signal(signal.SIGHUP, lambda *a: pytest.fail("the hangup was not handled"))
+    stopped = _fake_session(monkeypatch, tmp_path, hang_up)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude"])
+    assert e.value.code == 128 + signal.SIGHUP
+    assert stopped == [8080]
+
+
+def test_ctrl_c_while_the_model_loads_stops_the_loading_server(monkeypatch, tmp_path, a_48gb_mac, signals):
+    stopped = []
+
+    class Server:
+        pid = 1 << 22
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            stopped.append("terminate")
+
+        def wait(self):
+            stopped.append("wait")
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/true")
+    monkeypatch.setattr(cli, "probe", lambda port: None)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda argv, **kw: Server())
+    monkeypatch.setattr(cli.time, "sleep", interrupt)
+    (tmp_path / "qwen4").mkdir()
+    (tmp_path / "qwen4" / "config.json").write_text("{}")
+    try:
+        cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude"])
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C ended in a traceback")
+    except SystemExit as e:
+        assert e.code == 130
+    assert stopped == ["terminate", "wait"]
+    assert not (tmp_path / "server-8080.pid").exists()
