@@ -4,7 +4,9 @@ Run Qwen4-35B-A3B on your Mac as Claude Code's model. breakaway is built on
 [MLX](https://github.com/ml-explore/mlx), with its own GPU kernels and speculative decoding, and
 serves the Anthropic Messages API.
 
-<!-- DEMO GIF: <img src="https://raw.githubusercontent.com/Anubhav-Goyal01/breakaway/main/docs/images/demo.gif" alt="breakaway running Claude Code on a Mac" width="100%"> -->
+<img src="https://raw.githubusercontent.com/Anubhav-Goyal01/breakaway/main/docs/images/demo.gif" alt="Claude Code on breakaway fixing a failing test" width="100%">
+
+Recorded at real speed, with the server already running.
 
 ```sh
 uv tool install breakaway
@@ -51,7 +53,8 @@ breakaway` works too, with Python 3.12 or newer. Setting it up needs about 70 GB
 (34.5 GB, at a pinned revision) and writes a copy in the layout breakaway loads, into
 `~/.breakaway/qwen4`. It needs the download and the copy on disk at once, then deletes the download.
 If the model was already in your Hugging Face cache, setup uses that copy and leaves it there.
-`--keep-download` keeps a new download too. Setup uses about 6 GB of memory while it runs.
+`--keep-download` keeps a new download too. Setup uses about 6 GB of memory while it runs. If you
+have a Hugging Face account, setting `HF_TOKEN` can make the download faster.
 
 To put the model somewhere else, set `BREAKAWAY_MODEL_DIR` and keep it set for every command
 (`--model-dir` before the command does the same for one run). The download still lands in the
@@ -97,6 +100,9 @@ Unless you have set them yourself:
 - `CLAUDE_CODE_EFFORT_LEVEL=low` and `CLAUDE_CODE_SUBAGENT_EFFORT=low`. Claude Code asks for high
   effort unless you set it. At higher effort the model thinks longer, so each turn takes longer. My
   Claude Code sessions ran at low effort.
+
+Claude Code shows "API Usage Billing" under the model name because it is talking to an API server.
+Every request goes to breakaway on your Mac, so nothing is billed.
 
 In `claude -p` mode, Claude Code prints `[claude-code:unrecognized_model] {"model":"qwen4"}` once per
 run, because it doesn't know the model's name. You can ignore it.
@@ -230,6 +236,9 @@ If you used `--keep-download`, or setup stopped before it finished, also delete
 Run `breakaway doctor`. It prints your Mac, the versions and the model's state, and a link that
 opens an issue with your breakaway version and Mac filled in. Paste the rest of its output, the
 command you ran and what it printed.
+
+If you use Claude Code, you can ask it to file the issue for you. It can run `breakaway doctor` and,
+if the GitHub CLI (`gh`) is signed in, open the issue with everything filled in.
 
 ## Development
 
