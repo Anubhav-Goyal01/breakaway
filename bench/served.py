@@ -3,7 +3,7 @@
 Sends the same request to an Anthropic /v1/messages or OpenAI /v1/chat/completions endpoint: the
 first --chars characters of tests/data/long_eval_text.txt, a fresh first line so no prompt cache
 helps, up to --max-tokens out, greedy or sampled, thinking set explicitly. One JSON line per run,
-then medians. usage: python bench/served.py LABEL BASE_URL MODEL [--api openai] [--sampled] [--thinking on]
+then medians. usage: python bench/served.py LABEL BASE_URL MODEL [--api openai] [--sampled] [--thinking on] [--idle 20]
 """
 
 import argparse
@@ -105,9 +105,14 @@ def main():
         "--thinking", choices=["off", "on"], default="off", help="sent explicitly, so every server does the same"
     )
     p.add_argument("--runs", type=int, default=3, help="timed runs, after one warm-up run")
+    p.add_argument(
+        "--idle", type=float, default=0, help="seconds to wait before each timed run, so every server starts it as cool"
+    )
     args = p.parse_args()
     runs = []
     for i in range(args.runs + 1):
+        if i:
+            time.sleep(args.idle)
         r = {
             "label": args.label,
             "run": i,
