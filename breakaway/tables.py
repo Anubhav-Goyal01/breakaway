@@ -128,6 +128,8 @@ class PageReader:
         page = mmap.PAGESIZE
         self._maps = []
         for mm, column in maps:
+            if mm.shape[1] > page:
+                raise ValueError(f"rows of {mm.shape[1]} bytes span more than the first and last page read")
             first = mm.offset // page
             last = (mm.offset + mm.size - 1) // page
             self._maps.append((mm.filename, mm.offset, mm.shape[1], column, first, np.zeros(last - first + 1, bool)))

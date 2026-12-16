@@ -153,3 +153,5 @@ def test_page_reader_reads_each_needed_page_once(tmp_path, monkeypatch):
     assert pages_read() == pages_of(wide, np.array([4095])) - pages_of(wide, rows[:, 0]) | (
         pages_of(narrow, np.array([1500])) - pages_of(narrow, rows[:, 1])
     )
+    with pytest.raises(ValueError, match="span more"):
+        PageReader([(np.memmap(path, dtype=np.uint8, mode="r", shape=(2, page + 1)), 0)])
