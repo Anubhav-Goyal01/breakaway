@@ -272,22 +272,23 @@ class Runtime:
         new = min(cache.max_len, -(-length // self.grow_by) * self.grow_by)
         if new <= old:
             return
-        # The old and new buffers are both alive during the copy.
-        need = sum(getattr(o, n).nbytes for o, n, _ in cache._positional) * new // old
+        # Fields grow one at a time: the growth so far, plus one field's old buffer and pad beside its new copy.
+        sizes = [getattr(o, n).nbytes for o, n, _ in cache._positional]
+        need = sum(sizes) * (new - old) // old + max(sizes) * new // old
         have = self.available_memory() - self.memory_reserve
         if need > have:
             raise MemoryError(
                 f"cache cannot grow to {new} positions: needs {need / 2**30:.1f} GiB, "
                 f"{max(have, 0) / 2**30:.1f} GiB available after the reserve"
             )
-        grown = []
         for obj, name, axis in cache._positional:
             a = getattr(obj, name)
             pad = list(a.shape)
             pad[axis] = new - old
-            setattr(obj, name, mx.concatenate([a, mx.zeros(pad, dtype=a.dtype)], axis=axis))
-            grown.append(getattr(obj, name))
-        mx.eval(grown)
+            b = mx.concatenate([a, mx.zeros(pad, dtype=a.dtype)], axis=axis)
+            mx.eval(b)
+            del a
+            setattr(obj, name, b)
         self._prune_steps()
 
     def shrink(self, cache: Cache, length: int) -> None:

@@ -176,15 +176,33 @@ def test_growth_keeps_the_steps_other_caches_use():
     assert a.capacity == 12 and {k[0] for k in model._compiled_steps} == {12}
 
 
-def test_growth_refused_without_free_memory():
-    model = _grown(4)
+@dataclass
+class WideState:
+    wide: mx.array | None = positional(axis=1)
+    a: mx.array | None = positional(axis=1)
+    b: mx.array | None = positional(axis=1)
+    c: mx.array | None = positional(axis=1)
+
+
+class ManyFields(Toy):
+    def new_states(self, capacity):
+        wide = WideState(*(mx.zeros((1, capacity, w * self.dim)) for w in (2, 1, 1, 1)))
+        return [*super().new_states(capacity), wide]
+
+
+def test_growth_needs_the_new_rows_and_the_largest_fields_copy():
+    """A grow is refused, the cache unchanged, unless the new rows and the largest field's new copy fit."""
+    model = ManyFields()
+    model.grow_by = 4
     cache = model.make_cache(32)
     model.forward(TOKENS[:, :4], cache)
-    model.available_memory = lambda: 0
+    sizes = [getattr(o, n).nbytes for o, n, _ in cache._positional]
+    need = sum(sizes) + 2 * max(sizes)  # 4 to 8 rows
+    model.available_memory = lambda: model.memory_reserve + need - 1
     with pytest.raises(MemoryError, match="cannot grow to 8 positions"):
         model.forward(TOKENS[:, 4:5], cache)
     assert (cache.position, cache.capacity) == (4, 4)
-    model.available_memory = lambda: 1 << 40
+    model.available_memory = lambda: model.memory_reserve + need
     model.forward(TOKENS[:, 4:5], cache)
     assert (cache.position, cache.capacity) == (5, 8)
 
