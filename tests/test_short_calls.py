@@ -201,7 +201,7 @@ def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed):
     while len(out) < n:
         key, k_draft, k_check, k_bonus = mx.random.split(key, 4)
         q_idx, q = candidates(head.forward(pending_ids, head_cache, inputs=(pending_h,))[:, -1], sampling)
-        d = draw_candidate(q_idx, q, k_draft)[:, None]
+        d = draw_candidate(q_idx, q, mx.random.split(k_draft, 1)[0])[:, None]
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         p_idx, p = candidates(logits, sampling)
         accepted, replacement = accept_or_resample_candidates(p_idx[:, 0], p[:, 0], q_idx, q, d[:, 0], k_check)
