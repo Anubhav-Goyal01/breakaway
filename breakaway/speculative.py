@@ -232,6 +232,10 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         if keep:
             model.keep(cache, 1)
 
+    def give_guess_row(cur):
+        """The head's row for an accepted guess, which the next round would have written."""
+        mx.eval(head.forward(cur.d, head_cache, inputs=(cur.hidden[:, :1],)))
+
     defer = getattr(model, "deferring", None)
     if defer is not None:
         # A model that gathers rows on the host defers that work to fill(), so a round
@@ -280,9 +284,11 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
                 yield b_val
             except GeneratorExit:
                 undo(mark, keep=False)
+                give_guess_row(cur)
                 raise
             emitted += 1
             if nxt is None:
+                give_guess_row(cur)
                 return
             mark = None  # no rollback: drop the second reference to every cache array
             cur = nxt

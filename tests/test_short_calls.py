@@ -249,8 +249,7 @@ def test_closing_a_speculative_stream_rolls_back_to_the_tokens_yielded(exact, mt
     stream.close()
     assert got == plain[:k]
     assert cache.position == prompt.shape[1] + k - 1
-    if depth != 1:  # every row but the pending one; depth 1 closed after a bonus can lose one
-        assert head_cache.position == cache.position - 1
+    assert head_cache.position == cache.position - 1  # every row but the pending one
     snap = exact.snapshot(cache)
     assert list(greedy_stream(exact, mx.array([[got[-1]]]), cache, n=8)) == plain[k : k + 8]
     exact.restore(cache, snap)

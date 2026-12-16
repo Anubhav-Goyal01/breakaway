@@ -146,3 +146,53 @@ def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
         m, h, mx.array([[1, 2, 3]]), 6, Sampling(1.0, 0, 1.0), m.make_cache(), h.make_cache()
     )
     assert len(tokens) == 6
+
+
+class _CountingCache:
+    max_len = 64
+
+    def __init__(self):
+        self.position, self.pending, self.restores = 0, None, []
+
+    def arrays(self):
+        return []
+
+    def set_arrays(self, arrays):
+        pass
+
+
+class _Counting:
+    """Each row picks its token + 1, so the head always guesses what the model picks."""
+
+    def make_cache(self, max_len=None):
+        return _CountingCache()
+
+    def forward(self, ids, cache, keep_steps=False, with_hidden=False, inputs=(), last_logits=False):
+        if keep_steps:
+            cache.pending = cache.position
+        cache.position += ids.shape[1]
+        logits = 10 * (((ids + 1) % 11)[..., None] == mx.arange(11)).astype(mx.float32)
+        if last_logits:
+            logits = logits[:, -1:]
+        return (logits, mx.zeros((1, ids.shape[1], 4))) if with_hidden else logits
+
+    def keep(self, cache, n):
+        cache.position, cache.pending = cache.pending + n, None
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize("n, close", [(n, False) for n in range(1, 9)] + [(n, True) for n in range(1, 9)])
+def test_the_head_has_a_row_for_every_kept_token_but_the_last(depth, n, close):
+    """Stopped after n tokens or closed after them, the head's cache is one row behind the model's: the last row
+    waits as the pending one, paired with the next token."""
+    import breakaway.speculative as sp
+
+    m, h = _Counting(), _Counting()
+    cache, head_cache = m.make_cache(), h.make_cache()
+    stream = sp.speculative_greedy_stream(
+        m, h, mx.array([[1, 2, 3]]), cache, head_cache, n=None if close else n, depth=depth
+    )
+    tokens = [next(stream) for _ in range(n)]
+    stream.close()
+    assert tokens == [(4 + i) % 11 for i in range(n)]
+    assert head_cache.position == cache.position - 1
