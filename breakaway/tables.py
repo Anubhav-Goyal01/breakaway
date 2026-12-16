@@ -6,6 +6,7 @@ import mmap
 import os
 import queue
 import struct
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -148,12 +149,22 @@ class PageReader:
         self._ahead.put((self._generation, blocks, cancel))
 
     def _read_queued(self) -> None:
+        reported = False
         while True:
             generation, blocks, cancel = self._ahead.get()
-            for rows in blocks:
-                if generation != self._generation or (cancel is not None and cancel.is_set()):
-                    break
-                self.read(rows)
+            try:
+                for rows in blocks:
+                    if generation != self._generation or (cancel is not None and cancel.is_set()):
+                        break
+                    self.read(rows)
+            except Exception as e:  # noqa: BLE001 - the gathers read what this missed; the next request still gets read ahead
+                if not reported:
+                    print(
+                        f"breakaway: reading table pages ahead failed: {type(e).__name__}: {e}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    reported = True
 
     def read(self, rows: np.ndarray) -> None:
         """Bring in every page holding the rows `rows` (..., tables) names that no earlier call read."""

@@ -192,3 +192,25 @@ def test_page_reads_ahead_drop_stale_blocks(tmp_path, monkeypatch):
     while 20 not in done:
         threading.Event().wait(0.001)
     assert done == [1, 4, 5, 10, 20]
+
+
+def test_page_reads_ahead_survive_a_failed_request(tmp_path, monkeypatch, capfd):
+    """A request whose blocks raise loses its remaining blocks, is reported once, and the next request is
+    still read ahead."""
+    import threading
+
+    path = tmp_path / "t.bin"
+    path.write_bytes(bytes(64 * 64))
+    reader = PageReader([(np.memmap(path, dtype=np.uint8, mode="r", shape=(64, 64)), 0)])
+    done = []
+    monkeypatch.setattr(reader, "read", lambda rows: done.append(int(rows[0, 0])))
+
+    def failing(k):
+        yield np.array([[k]])
+        raise RuntimeError("bad rows")
+
+    for k, blocks in ((1, failing(1)), (2, failing(2)), (3, iter([np.array([[3]])]))):
+        reader.read_ahead(blocks)  # one at a time: a queued request is dropped once a newer one arrives
+        while k not in done:
+            threading.Event().wait(0.001)
+    assert done == [1, 2, 3] and capfd.readouterr().err.count("reading table pages ahead failed") == 1
