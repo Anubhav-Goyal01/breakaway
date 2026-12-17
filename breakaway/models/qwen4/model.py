@@ -1027,12 +1027,14 @@ class Qwen4(Runtime, nn.Module):
             for f in ("weight", "scales", "biases"):
                 tabs = []
                 for i, q in enumerate(e.ngram_embedding):
-                    name = next(
-                        k
-                        for k in index
-                        if k.endswith(f".ple.ple_embedding.ngram_embedding.{i}.{f}") and f".layers.{li}." in k
-                    )
+                    suffix = f".ple.ple_embedding.ngram_embedding.{i}.{f}"
+                    name = next((k for k in index if k.endswith(suffix) and f".layers.{li}." in k), None)
+                    if name is None:
+                        raise ValueError(f"parameters missing: layers.{li}{suffix}")
                     entry = index[name]
+                    want = (*q[f].shape[:-1], q[f].shape[-1] * q[f].itemsize)
+                    if mapped_shape(entry) != want:
+                        raise ValueError(f"{name}: expected shape {want}, got {mapped_shape(entry)} ({entry['dtype']})")
                     tabs.append(
                         np.memmap(
                             entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=mapped_shape(entry)

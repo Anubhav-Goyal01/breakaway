@@ -33,6 +33,25 @@ def test_loading_never_copies_the_host_tables(qwen4_path):
     assert peak <= in_use + 1e9, f"load peak {peak / 1e9:.2f} GB against {in_use / 1e9:.2f} GB in use"
 
 
+def test_detached_tables_are_checked_against_the_model(qwen4_path, tmp_path):
+    """Detached n-gram tables skip the strict load, so detaching itself must refuse a table of the wrong shape
+    (say, quantized to other bits than config.json says) and name a missing one."""
+    import mlx.core as mx
+
+    from breakaway.models import package_for
+
+    package = package_for(qwen4_path)
+    model = package.build(package.Config.from_file(qwen4_path / "config.json"))  # no weights read
+    name = next(n for n, _ in tree_flatten(model.parameters()) if n.endswith("ngram_embedding.0.weight"))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {name: mx.zeros((4, 4), mx.uint32)})
+    with pytest.raises(ValueError, match="expected shape"):
+        model.detach_host_tables(tmp_path)
+    (tmp_path / "model.safetensors").unlink()
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {"other": mx.zeros((1,))})
+    with pytest.raises(ValueError, match="parameters missing"):
+        package.build(package.Config.from_file(qwen4_path / "config.json")).detach_host_tables(tmp_path)
+
+
 @pytest.mark.parametrize(
     "name",
     [
