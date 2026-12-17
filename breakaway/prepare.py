@@ -1,8 +1,9 @@
-"""Prepare Unsloth's Qwen4-35B-A3B-MLX-4bit for breakaway.
+"""Prepare Qwen4-35B-A3B for breakaway: Unsloth's 4-bit, or on smaller Macs Thuul's 3-bit or 2-bit DWQ.
 
 Downloads the checkpoint (or reads a local copy) and writes it in the layout breakaway loads:
 text model only, one n-gram table per head, so the tables can be memory-mapped from the file.
 The tensor rewrites follow mlx-lm's qwen4_exp/checkpoint.py (MIT License, Copyright Apple Inc.).
+Thuul's files are already in that layout and carry no MTP head: they get Unsloth's.
 """
 
 import argparse
@@ -19,6 +20,14 @@ from breakaway.models.qwen4.config import Qwen4Config
 
 REPO = "unsloth/Qwen4-35B-A3B-MLX-4bit"
 REVISION = "ee9d210744422f9c29214c69ad16ac2f13e0b115"
+# By bits: the repo and the revision prepare was checked against.
+SOURCES = {
+    4: (REPO, REVISION),
+    3: ("Thuul/Qwen4-35B-A3B-mlx-3bit-dwq", "1340543274dcdf88e1f43613c3b801619e3585b1"),
+    2: ("Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", "26caa9096a5af37db5f88fe8bf23a7b21e6b6d59"),
+}
+REVISIONS = dict(SOURCES.values())
+HEAD = ("config.json", "model-mtp.safetensors")  # what a checkpoint without an MTP head takes from Unsloth's
 SHARD_BYTES = 5e9
 COPIED = (
     "model-mtp.safetensors",
@@ -46,35 +55,42 @@ SHARD = re.compile(r"(.*\.ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases
 PLE_LAYER = re.compile(r"model\.layers\.(\d+)\.ple\.")
 
 
-def source_dir(source: str, local_only: bool = False) -> Path | None:
+def source_dir(source: str, local_only: bool = False, patterns=NEEDED) -> Path | None:
     """The checkpoint folder; with local_only, the cached one if it has every file prepare reads, else None."""
     if Path(source).is_dir():
         return Path(source)
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 
-    revision = REVISION if source == REPO else None
+    revision = REVISIONS.get(source)
+    copied = COPIED if source == REPO else COPIED[1:]
     if local_only:
         # Only what prepare reads: copies made by mlx-lm or oMLX skip files like README.md and still count.
         try:
-            folder = Path(snapshot_download(source, revision=revision, local_files_only=True, allow_patterns=NEEDED))
+            folder = Path(snapshot_download(source, revision=revision, local_files_only=True, allow_patterns=patterns))
         except LocalEntryNotFoundError:
             return None
         # The hub can't tell a partial copy whose file list it never saw: check the files themselves.
-        return folder if complete(folder) else None
+        return folder if complete(folder, copied) else None
     try:
-        return Path(snapshot_download(source, revision=revision))
+        return Path(snapshot_download(source, revision=revision, allow_patterns=patterns))
     except (HfHubHTTPError, OSError) as e:  # OSError: offline, or the connection dropped
         sys.exit(f"download failed: {e}. Run `breakaway setup` again to resume.")
 
 
-def complete(folder: Path) -> bool:
+def complete(folder: Path, copied=COPIED) -> bool:
     """Whether the folder has every file prepare reads, each weight shard its index names included."""
     index = folder / "model.safetensors.index.json"
     if not index.exists():
         return False
     shards = set(json.loads(index.read_text())["weight_map"].values())
-    return all((folder / name).exists() for name in ("config.json", *COPIED, *shards))
+    return all((folder / name).exists() for name in ("config.json", *copied, *shards))
+
+
+def converted(src: Path) -> bool:
+    """Whether the checkpoint is already in breakaway's layout (mlx-lm's conversion), as Thuul's are."""
+    names = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
+    return not any(name.startswith("language_model.") for name in names)
 
 
 def ple_index(config: Qwen4Config, name: str) -> int:
@@ -195,18 +211,24 @@ def write(weights: dict[str, mx.array], dst: Path) -> None:
     (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=1))
 
 
-def prepare(dst: Path, source: str = REPO, delete_source: bool = False) -> None:
-    """Write the prepared model to dst; delete_source deletes the source only if this call downloaded it."""
+def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Path | None = None) -> None:
+    """Write the prepared model to dst; delete_source deletes the source only if this call downloaded it.
+    head: a folder with Unsloth's config.json and model-mtp.safetensors, for a source without an MTP head
+    (default: downloaded from Unsloth's repo)."""
     dst.mkdir(parents=True, exist_ok=True)
     src = source_dir(source, local_only=True)
     downloaded = src is None
-    need = 68e9 if downloaded else 34e9
+    size = {SOURCES[3][0]: 27e9, SOURCES[2][0]: 23e9}.get(source, 34e9)
+    need = 2 * size if downloaded else size
     free = shutil.disk_usage(dst).free
     if free < need:
         sys.exit(f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available")
     src = src or source_dir(source)
-    prepare_from(src, dst)
-    (dst / PREPARED).write_text(f"{source} {REVISION if source == REPO else ''}".strip() + "\n")
+    if source in REVISIONS and source != REPO or Path(source).is_dir() and converted(src):
+        prepare_converted(src, dst, head or source_dir(REPO, patterns=HEAD))
+    else:
+        prepare_from(src, dst)
+    (dst / PREPARED).write_text(f"{source} {REVISIONS.get(source, '')}".strip() + "\n")
     if delete_source and downloaded:
         from huggingface_hub import scan_cache_dir
 
@@ -228,6 +250,36 @@ def prepare_from(src: Path, dst: Path) -> None:
 
     for name in COPIED:
         shutil.copy(src / name, dst / name)
+    write_config(raw, dst)
+
+
+def prepare_converted(src: Path, dst: Path, head: Path) -> None:
+    """Copy a checkpoint already in breakaway's layout into dst without its vision tower, with the MTP head in head."""
+    index = json.loads((src / "model.safetensors.index.json").read_text())
+    vision = {name for name in index["weight_map"] if "vision" in name}
+    rewritten = {index["weight_map"][name] for name in vision}
+    for file in sorted(set(index["weight_map"].values())):
+        if file in rewritten:
+            weights = mx.load(str(src / file))
+            kept = {name: v for name, v in weights.items() if name not in vision}
+            mx.save_safetensors(str(dst / file), kept, metadata={"format": "mlx"})
+            del weights, kept
+        else:
+            shutil.copy(src / file, dst / file)
+        print(f"wrote {file}", flush=True)
+    index["weight_map"] = {name: file for name, file in index["weight_map"].items() if name not in vision}
+    (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))
+    for name in COPIED[1:]:
+        shutil.copy(src / name, dst / name)
+    shutil.copy(head / "model-mtp.safetensors", dst / "model-mtp.safetensors")
+    raw = json.loads((src / "config.json").read_text())
+    mtp = {
+        k: v for k, v in json.loads((head / "config.json").read_text())["quantization"].items() if k.startswith("mtp.")
+    }
+    write_config({**raw, "quantization": {**raw["quantization"], **mtp}}, dst)
+
+
+def write_config(raw: dict, dst: Path) -> None:
     # config.json is what marks a model folder ready to serve: it goes last, and only stays if the model loads.
     quant = quantization(raw)
     (dst / "config.json").write_text(json.dumps({**raw, "quantization": quant, "quantization_config": quant}, indent=2))
