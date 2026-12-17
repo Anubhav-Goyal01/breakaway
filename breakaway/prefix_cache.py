@@ -121,19 +121,21 @@ class PrefixCache:
             }
         return out
 
-    def _evict(self, entries: list) -> None:
-        """Down to `keep` snapshots, evenly spread over the conversation, from lengths and pins alone."""
-        while len([e for e in entries if not e.pinned]) > max(self.keep, 0):
-            ends = [e for e in entries[:-1] if len(e.ids) % self.chunk and not e.pinned]
+    def _evict(self, snaps: list) -> set:
+        """Lengths kept of (length, pinned) snapshots: `keep` unpinned ones, evenly spread over the conversation."""
+        snaps = list(snaps)
+        while len([s for s in snaps if not s[1]]) > max(self.keep, 0):
+            ends = [s for s in snaps[:-1] if s[0] % self.chunk and not s[1]]
             if ends:
-                entries.remove(ends[0])
+                snaps.remove(ends[0])
                 continue
-            free = [i for i in range(len(entries)) if not entries[i].pinned]
+            free = [i for i, (_, pinned) in enumerate(snaps) if not pinned]
             if len(free) < 3:
-                del entries[free[0]]
+                del snaps[free[0]]
                 continue
-            i = min(free[1:-1], key=lambda i: len(entries[i + 1].ids) - len(entries[i - 1].ids))
-            del entries[i]
+            i = min(free[1:-1], key=lambda i: snaps[i + 1][0] - snaps[i - 1][0])
+            del snaps[i]
+        return {n for n, _ in snaps}
 
     def _rows(self, slot) -> int:
         """Cache rows the slot has allocated (what its memory follows)."""
@@ -255,11 +257,8 @@ class PrefixCache:
         if pin is not None and hit < pin < P - 1 and pin not in ends:
             ends = sorted(ends + [pin])
         todo = ends if hit < P - 1 else []
-        # Snapshots cost memory while prefill runs, so only those eviction would keep are taken. It reads only
-        # lengths and pins, so it runs first on stand-ins; lengths are unique within a slot.
-        plan = [*self.entries, *(_Entry(range(b), None, None, None, pinned=b == pin) for b in todo)]
-        self._evict(plan)
-        take = {len(e.ids) for e in plan}
+        # Snapshots cost memory while prefill runs, so only those eviction would keep are taken.
+        take = self._evict([(len(e.ids), e.pinned) for e in self.entries] + [(b, b == pin) for b in todo])
         a = hit
         for b in todo:
             if cancel is not None and cancel.is_set():  # the client went away: keep what was made, and where it stopped
@@ -267,7 +266,8 @@ class PrefixCache:
                     self.entries.append(
                         _Entry(tuple(ids[:a]), self.model.snapshot(self.cache), self._head_snapshot(), pending)
                     )
-                self._evict(self.entries)
+                kept = self._evict([(len(e.ids), e.pinned) for e in self.entries])
+                self.slot.entries = [e for e in self.entries if len(e.ids) in kept]
                 return None, hit
             if self.head:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)

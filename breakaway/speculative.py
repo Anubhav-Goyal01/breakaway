@@ -262,7 +262,6 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         _back(cache, mark[0])
         _back(head_cache, mark[1])
 
-    D = depth
     mark = _mark(cache), _mark(head_cache)
     cur = round_(t, pending, t, next_keys())
     cur.fill()
@@ -274,20 +273,18 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         raise
     emitted = 1
     while True:
-        mark = nxt = keys = None
-        chosen = False
-        if n is None or emitted + D + 1 < n:
-            chosen = True
+        mark = nxt = None
+        keys = next_keys()
+        if n is None or emitted + depth + 1 < n:
             mark = _mark(cache), _mark(head_cache)
-            keys = next_keys()
-            nxt = round_(cur.nexts[:, D:], cur.hidden, mx.concatenate([cur.d, cur.nexts[:, D:]], axis=1), keys)
+            nxt = round_(cur.nexts[:, depth:], cur.hidden, mx.concatenate([cur.d, cur.nexts[:, depth:]], axis=1), keys)
         mx.eval(cur.wait)
         k, out = cur.read()
         if stats.round_log is not None:
             stats.round_log.append((time.perf_counter(), k))
         stats.rounds += 1
         stats.accepted += k
-        if k < D and nxt is not None:
+        if k < depth and nxt is not None:
             back(mark)
             # Drop the discarded round first: MLX writes a cache array in place only when
             # nothing else holds it, otherwise the next write copies the whole buffer.
@@ -308,8 +305,6 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         mark = None
         if nxt is None:
             model.keep(cache, k + 1)
-            if not chosen:  # (greedy's keys are None either way)
-                keys = next_keys()
             last = cur.nexts[:, k : k + 1]
             ids = last if k == 0 else mx.concatenate([cur.d[:, :k], last], axis=1)
             nxt = round_(last, cur.hidden[:, : k + 1], ids, keys)
@@ -320,15 +315,13 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
 
 def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick):
     """depth guesses, each from the head's hidden state and the guess before; their rows are dropped."""
-    chained = depth > 1  # only a chained guess reads the head's hidden state
-    q = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=chained)
-    q, hh = q if chained else (q, None)
+    q, hh = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=True)
     ds = [pick(q[:, -1], 0)]
     for i in range(1, depth):
         q, hh = head.forward(ds[-1], head_cache, inputs=(hh[:, -1:],), with_hidden=True)
         ds.append(pick(q[:, -1], i))
     _drop(head_cache, depth - 1)
-    return ds[0] if len(ds) == 1 else mx.concatenate(ds, axis=1)
+    return mx.concatenate(ds, axis=1)
 
 
 def _accepted(ok: list, depth: int) -> int:

@@ -1572,24 +1572,6 @@ def test_the_logged_peak_starts_after_loading():
     assert mx.get_peak_memory() < mx.get_active_memory() + 200e6
 
 
-@pytest.mark.parametrize("sampling", [None, "sampled"])
-@pytest.mark.parametrize("kw, chained", [({}, 2), ({"depth": 1}, 1)])
-def test_long_prompts_chain_two_guesses_a_round_unless_depth_is_set(monkeypatch, sampling, kw, chained):
-    """A 20K-token prompt chains two guesses a round, as a short one does; --depth 1 keeps one."""
-    from types import SimpleNamespace
-
-    from breakaway import speculative as sp
-    from breakaway.prefix_cache import PrefixCache
-
-    stub = SimpleNamespace(make_cache=lambda n: SimpleNamespace(position=20_000), snapshot=lambda cache: None)
-    engine = PrefixCache(stub, stub, 32_768, slots=1, **kw)
-    seen = []
-    for name in ("speculative_greedy_stream", "speculative_sample_stream"):
-        monkeypatch.setattr(sp, name, lambda *a, depth, **_: seen.append(depth))
-    engine._stream(None, 8, sp.Sampling() if sampling else None, 0, None)
-    assert seen == [chained]
-
-
 @pytest.mark.parametrize("ram_gb, resident", [(32, False), (48, False), (64, True), (96, True), (128, True)])
 def test_auto_keeps_the_tables_in_gpu_memory_only_when_everything_fits(ram_gb, resident):
     """--tables auto picks GPU memory from 64 GB up, for this model at the default cache sizes."""

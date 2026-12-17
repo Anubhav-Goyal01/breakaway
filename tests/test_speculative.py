@@ -120,28 +120,7 @@ def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
 
     monkeypatch.setattr(sp, "accept_or_resample_candidates", refuse)
 
-    class Cache:
-        max_len = 64
-        position, pending = 0, None
-
-        def arrays(self):
-            return []
-
-        def set_arrays(self, arrays):
-            pass
-
-    class Stub:
-        def make_cache(self, max_len=None):
-            return Cache()
-
-        def forward(self, ids, cache, keep_steps=False, with_hidden=False, inputs=(), last_logits=False):
-            logits = mx.broadcast_to(mx.arange(7, dtype=mx.float32), (1, ids.shape[1], 7))
-            return (logits, mx.zeros((1, ids.shape[1], 4))) if with_hidden else logits
-
-        def keep(self, cache, n):
-            pass
-
-    m, h = Stub(), Stub()
+    m, h = _Counting(), _Counting()
     tokens, stats = sp.speculative_sample(
         m, h, mx.array([[1, 2, 3]]), 6, Sampling(1.0, 0, 1.0), m.make_cache(), h.make_cache()
     )
