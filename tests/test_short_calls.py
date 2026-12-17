@@ -268,12 +268,13 @@ def _greedy_after(model, ids, n):
     return list(greedy_stream(model, mx.array(ids[-1:])[None], cache, n=n))
 
 
+@pytest.mark.parametrize("sampled", [False, True])
 @pytest.mark.parametrize("depth", [1, 2])
-def test_server_path_keeps_the_head_aligned(exact, mtp_head, depth):
+def test_server_path_keeps_the_head_aligned(exact, mtp_head, depth, sampled):
     """The server's prompt pieces and snapshot restores give the stream functions' tokens, rounds
     and acceptances, so the head's pending row stays aligned."""
     from breakaway.prefix_cache import PrefixCache
-    from breakaway.speculative import Stats, feed, speculative_greedy_stream
+    from breakaway.speculative import Sampling, Stats, feed, speculative_greedy_stream, speculative_sample_stream
 
     ids = eval_ids()[:40]
     x = mx.array(ids)[None]
@@ -281,17 +282,18 @@ def test_server_path_keeps_the_head_aligned(exact, mtp_head, depth):
         cache, head_cache, pending = exact.make_cache(4096), mtp_head.make_cache(4096), None
         for a, b in [(0, 23), (23, 39)] if first else [(0, 39)]:
             _, pending = feed(exact, mtp_head, x[:, a:b], cache, head_cache, pending)
-        want = Stats()
-        tokens = list(
-            speculative_greedy_stream(
-                exact, mtp_head, x[:, 39:], cache, head_cache, stats=want, n=48, pending=pending, depth=depth
-            )
-        )
+        want, sampling = Stats(), Sampling() if sampled else None
+        kw = dict(stats=want, n=48, pending=pending, depth=depth)
+        if sampled:
+            stream = speculative_sample_stream(exact, mtp_head, x[:, 39:], sampling, cache, head_cache, seed=5, **kw)
+        else:
+            stream = speculative_greedy_stream(exact, mtp_head, x[:, 39:], cache, head_cache, **kw)
+        tokens = list(stream)
         engine = PrefixCache(exact, mtp_head, max_len=4096, depth=depth)
         if first:
             s, _ = engine.start(first, 32, None, 0)
             list(s)
-        s, hit = engine.start(ids, 48, None, 0)
+        s, hit = engine.start(ids, 48, sampling, 5)
         assert hit == (23 if first else 0)
         assert list(s) == tokens
         assert (engine.stats.rounds, engine.stats.accepted) == (want.rounds, want.accepted) and want.accepted > 0

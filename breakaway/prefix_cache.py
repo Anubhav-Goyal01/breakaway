@@ -126,20 +126,20 @@ class PrefixCache:
         return out
 
     def _evict(self, snaps: list) -> set:
-        """Lengths kept of (length, pinned) snapshots: `keep` unpinned ones, evenly spread over the conversation."""
-        snaps = list(snaps)
-        while len([s for s in snaps if not s[1]]) > max(self.keep, 0):
-            ends = [s for s in snaps[:-1] if s[0] % self.chunk and not s[1]]
+        """Indices kept of (length, pinned) snapshots: `keep` unpinned ones, evenly spread over the conversation."""
+        left = list(range(len(snaps)))
+        while len([i for i in left if not snaps[i][1]]) > max(self.keep, 0):
+            ends = [i for i in left[:-1] if snaps[i][0] % self.chunk and not snaps[i][1]]
             if ends:
-                snaps.remove(ends[0])
+                left.remove(ends[0])
                 continue
-            free = [i for i, (_, pinned) in enumerate(snaps) if not pinned]
+            free = [j for j, i in enumerate(left) if not snaps[i][1]]
             if len(free) < 3:
-                del snaps[free[0]]
+                del left[free[0]]
                 continue
-            i = min(free[1:-1], key=lambda i: snaps[i + 1][0] - snaps[i - 1][0])
-            del snaps[i]
-        return {n for n, _ in snaps}
+            j = min(free[1:-1], key=lambda j: snaps[left[j + 1]][0] - snaps[left[j - 1]][0])
+            del left[j]
+        return set(left)
 
     def _rows(self, slot) -> int:
         """Cache rows the slot has allocated (what its memory follows)."""
@@ -261,29 +261,31 @@ class PrefixCache:
             ends = sorted(ends + [pin])
         todo = ends if hit < P - 1 else []
         # Snapshots cost memory while prefill runs, so only those eviction would keep are taken.
+        old = len(self.entries)
         take = self._evict([(len(e.ids), e.pinned) for e in self.entries] + [(b, b == pin) for b in todo])
+        new = {todo[i - old] for i in take if i >= old}
         a = hit
         for b in todo:
             if cancel is not None and cancel.is_set():  # the client went away: keep what was made, and where it stopped
-                if a > hit and a not in take:
+                if a > hit and a not in new:
                     self.entries.append(
                         _Entry(tuple(ids[:a]), self.model.snapshot(self.cache), self._head_snapshot(), pending)
                     )
                 kept = self._evict([(len(e.ids), e.pinned) for e in self.entries])
-                self.slot.entries = [e for e in self.entries if len(e.ids) in kept]
+                self.slot.entries = [e for i, e in enumerate(self.entries) if i in kept]
                 return None, hit
             if self.head:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
             else:
                 prefill(self.model, x[:, a:b], self.cache, self.chunk)
-            if b in take:
+            if b in new:
                 self.entries.append(
                     _Entry(
                         tuple(ids[:b]), self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=b == pin
                     )
                 )
             a = b
-        self.slot.entries = [e for e in self.entries if len(e.ids) in take]
+        self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
 
     def resume(self, position: int, tokens: list, n: int, sampling, seed: int):

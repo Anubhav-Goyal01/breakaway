@@ -883,9 +883,7 @@ def test_official_client_streams_text_and_tool_use(server):
 
 @pytest.mark.parametrize("case", ["shares only the start", "leaves inside the tools"])
 def test_a_subagent_takes_the_other_slot(qwen4, head, case):
-    """A subagent takes the other slot, so the conversation stays warm: one sharing only the conversation's start, and
-    one leaving inside its tools however long the start they share. Below route_after a request that diverges late
-    stays put, and so does one past the tools: a rewind, or changed system text."""
+    """A subagent sharing only the start, or leaving inside the tools, takes the other slot; later divergences stay."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
@@ -1145,8 +1143,8 @@ def test_default_effort_applies_only_when_the_request_names_none():
 
 
 def test_a_pinned_snapshot_at_the_system_prompt_end_is_kept(qwen4, head):
-    """start(pin=...) keeps a snapshot at the end of the system prompt and tools, outside
-    eviction, so a later prompt sharing just that start restores all of it."""
+    """start(pin=...) keeps a snapshot where the tools turn ends, outside eviction, so a later
+    prompt sharing just that start restores all of it."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()

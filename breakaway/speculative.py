@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 
 from breakaway.engine import PREFILL_CHUNK, prefill
+from breakaway.prefix_cache import DEPTH
 
 BLOCK = 128
 
@@ -226,9 +227,9 @@ def _drop(cache, n: int) -> None:
 @dataclass
 class _Round:
     wait: list  # what the host waits for
-    d: mx.array  # the D chained guesses (1, D)
-    nexts: mx.array  # (1, D + 1): the token that follows when k guesses are accepted, at k
-    hidden: mx.array  # the main model's hidden states for [t, guesses] (1, D + 1, H)
+    d: mx.array  # the depth chained guesses (1, depth)
+    nexts: mx.array  # (1, depth + 1): the token that follows when k guesses are accepted, at k
+    hidden: mx.array  # the main model's hidden states for [t, guesses] (1, depth + 1, H)
     read: object  # () -> (k accepted guesses, the k + 1 tokens the round yields) as Python values, once waited for
     fill: object = lambda: None  # deferred host gathers (Qwen4.deferring), run before the round is dispatched
 
@@ -341,7 +342,7 @@ def speculative_greedy_stream(
     stats: "Stats | None" = None,
     n: int | None = None,
     pending=None,
-    depth: int = 1,
+    depth: int = DEPTH,
 ):
     """Greedy speculative decoding: the tokens after `prompt` (1, P), n of them or until closed."""
     cache = cache or model.make_cache()
@@ -371,7 +372,7 @@ def speculative_greedy_stream(
 
 
 def speculative_greedy(
-    model, head, prompt: mx.array, n: int, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK, depth: int = 1
+    model, head, prompt: mx.array, n: int, cache=None, head_cache=None, chunk: int = PREFILL_CHUNK, depth: int = DEPTH
 ):
     """n tokens after `prompt` (1, P) by greedy speculative decoding; returns (tokens, Stats)."""
     stats = Stats()
@@ -391,7 +392,7 @@ def speculative_sample_stream(
     stats: "Stats | None" = None,
     n: int | None = None,
     pending=None,
-    depth: int = 1,
+    depth: int = DEPTH,
 ):
     """Speculative sampling: tokens after `prompt` (1, P), each distributed exactly as plain sampling's."""
     cache = cache or model.make_cache()
@@ -452,7 +453,7 @@ def speculative_sample(
     head_cache=None,
     chunk: int = PREFILL_CHUNK,
     seed=0,
-    depth: int = 1,
+    depth: int = DEPTH,
 ):
     """n tokens after `prompt` (1, P) by speculative sampling. Returns (tokens, Stats)."""
     stats = Stats()
