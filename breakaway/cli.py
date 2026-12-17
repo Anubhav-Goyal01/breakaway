@@ -21,13 +21,19 @@ STATE = Path.home() / ".breakaway"
 MODEL_DIR = Path(os.environ.get("BREAKAWAY_MODEL_DIR", STATE / "qwen4"))
 REPO = "Anubhav-Goyal01/breakaway"
 ISSUES = f"https://github.com/{REPO}/issues/new"
-CONTEXT = 65536
+# By Mac size (GB as macOS counts it): the model's bits, its context length and the server's other options. Each is
+# the largest window that size held through Claude Code sessions with memory to spare.
+PLANS = (
+    (48, 4, 131072, ()),
+    (36, 4, 65536, ()),
+    (32, 3, 98304, ("--slots", "1", "--tables", "file")),
+    (24, 2, 65536, ("--slots", "1", "--tables", "file")),
+)
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen4",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen4",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "qwen4",
-    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(CONTEXT),
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "16000",
     "CLAUDE_CODE_EFFORT_LEVEL": "low",
     "CLAUDE_CODE_SUBAGENT_EFFORT": "low",
@@ -38,11 +44,32 @@ CLAUDE_ENV = {
 PROVIDERS = ("BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD")
 
 
-def server_argv(model_dir: Path, mtp: bool, rest: list[str]) -> list[str]:
+def plan(memory: float) -> tuple[int, int, tuple[str, ...]]:
+    """The bits, context length and server options for a Mac with this much memory."""
+    return next((p[1:] for p in PLANS if memory >= p[0]), PLANS[-1][1:])
+
+
+def tested_env(memory: float) -> dict:
+    return {**CLAUDE_ENV, "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(plan(memory)[1])}
+
+
+def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> list[str]:
+    """The server's arguments: this Mac's plan, except where rest sets an option itself."""
+    from breakaway.prepare import PREPARED, SOURCES
+
     if not (model_dir / "config.json").exists():
         sys.exit(f"no model in {home_relative(model_dir)}: run `breakaway setup` first")
+    bits, context, options = plan(memory)
+    marker = model_dir / PREPARED
+    if marker.exists() and (marker.read_text().split() or [SOURCES[4][0]])[0] in {
+        s for b, (s, _) in SOURCES.items() if b > bits
+    }:
+        print(f"this Mac runs the {bits}-bit model: `breakaway setup --force` sets it up", file=sys.stderr)
+    given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
+    defaults = ["--max-len", str(context), *options]
+    plan_args = [a for flag, value in zip(defaults[::2], defaults[1::2]) if flag not in given for a in (flag, value)]
     head = ["--mtp", str(model_dir / "model-mtp.safetensors")] if mtp else []
-    return [str(model_dir), *head, *rest]
+    return [str(model_dir), *head, *plan_args, *rest]
 
 
 def probe(port: int) -> str | None:
@@ -142,7 +169,7 @@ def stop_server(port: int) -> bool:
 
 def claude_env(port: int) -> dict:
     """Claude Code's environment: the tested settings, then the user's own, then this server."""
-    env = {**CLAUDE_ENV, **os.environ}
+    env = {**tested_env(machine()[2]), **os.environ}
     env.pop("ANTHROPIC_API_KEY", None)
     env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
     env["ANTHROPIC_AUTH_TOKEN"] = os.environ.get("BREAKAWAY_API_KEY", "local")
@@ -173,7 +200,7 @@ def pinned_settings(port: int, own: dict | None = None) -> dict:
     then the user's own --settings, then what has to reach this server."""
     own = own or {}
     # Settings files outrank the shell, so a user's "ANTHROPIC_MODEL": "opus" would otherwise win over these.
-    defaults = {key: os.environ.get(key, value) for key, value in CLAUDE_ENV.items()}
+    defaults = {key: os.environ.get(key, value) for key, value in tested_env(machine()[2]).items()}
     env = {
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
         "ANTHROPIC_AUTH_TOKEN": os.environ.get("BREAKAWAY_API_KEY", "local"),
@@ -196,9 +223,16 @@ def servers() -> list[int]:
 
 
 def setup(args) -> None:
-    from breakaway.prepare import PREPARED, complete, prepare
+    from breakaway.prepare import PREPARED, SOURCES, complete, prepare
 
-    if (args.model_dir / PREPARED).exists() and complete(args.model_dir) and not args.force:
+    source = SOURCES[plan(machine()[2])[0]][0]
+    marker = args.model_dir / PREPARED
+    if (
+        marker.exists()
+        and (marker.read_text().split() or [SOURCES[4][0]])[0] == source
+        and complete(args.model_dir)
+        and not args.force
+    ):
         print(f"already set up in {home_relative(args.model_dir)} (pass --force to prepare it again)")
         return
     # A running server maps the weight files: rewriting them under it can crash it.
@@ -207,7 +241,7 @@ def setup(args) -> None:
             "a breakaway server is running: stop it first (`breakaway stop`, or Ctrl-C where `breakaway serve` runs)"
         )
     try:
-        prepare(args.model_dir, delete_source=not args.keep_download)
+        prepare(args.model_dir, source, delete_source=not args.keep_download)
     except KeyboardInterrupt:  # a re-run resumes the download, and an unfinished model is prepared again
         sys.exit(130)
     print("next: `breakaway claude`, or `breakaway serve` for the server alone")
@@ -218,7 +252,7 @@ def serve(args, rest: list[str]) -> None:
 
     if "-h" in rest or "--help" in rest:  # works before setup, and lists only what a user passes
         main(["--help"], from_cli=True)
-    main(server_argv(args.model_dir, not args.no_mtp, rest), from_cli=True)
+    main(server_argv(args.model_dir, not args.no_mtp, rest, machine()[2]), from_cli=True)
 
 
 def claude(args, rest: list[str]) -> None:
@@ -257,7 +291,7 @@ def claude(args, rest: list[str]) -> None:
 
 def start_server(args) -> None:
     log = STATE / "server.log"
-    argv = server_argv(args.model_dir, not args.no_mtp, ["--port", str(args.port)])
+    argv = server_argv(args.model_dir, not args.no_mtp, ["--port", str(args.port)], machine()[2])
     print(f"starting the server (output in {home_relative(log)})", flush=True)
     seen = log.stat().st_size if log.exists() else 0
     # Its own session, so a Ctrl-C meant for Claude Code doesn't stop it.
@@ -323,10 +357,10 @@ def machine_check(system: str, arch: str, memory: float) -> tuple[str | None, st
             f"breakaway runs on Apple Silicon Macs only (this is {system} on {arch}). "
             "It uses Apple's MLX, which needs an M-series chip."
         ), None
-    if memory < 32:
+    if memory < 24:
         return (
-            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 32 GB: "
-            "the 4-bit model alone is 22.5 GB."
+            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 24 GB: "
+            "the 2-bit model alone is 13.5 GB."
         ), None
     return None, LOW_MEMORY if memory < 48 else None
 

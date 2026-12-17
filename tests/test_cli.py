@@ -45,7 +45,7 @@ def test_only_serve_and_claude_pass_options_on():
 
 
 REFUSED_16 = (
-    "This Mac has 16 GB of memory. breakaway needs a Mac with at least 32 GB: the 4-bit model alone is 22.5 GB."
+    "This Mac has 16 GB of memory. breakaway needs a Mac with at least 24 GB: the 2-bit model alone is 13.5 GB."
 )
 WARNED = (
     "breakaway has been tested on 48 GB Macs. It may run slower on this one, "
@@ -60,7 +60,8 @@ WARNED = (
         ("Linux", "aarch64", 0.0, "Apple Silicon Macs only", None),
         ("Darwin", "x86_64", 64.0, "Apple Silicon Macs only (this is Darwin on x86_64)", None),
         ("Darwin", "arm64", 16.0, REFUSED_16, None),
-        ("Darwin", "arm64", 24.0, "This Mac has 24 GB", None),
+        ("Darwin", "arm64", 22.0, "This Mac has 22 GB", None),
+        ("Darwin", "arm64", 24.0, None, WARNED),
         ("Darwin", "arm64", 32.0, None, WARNED),
         ("Darwin", "arm64", 36.0, None, WARNED),
         ("Darwin", "arm64", 48.0, None, None),
@@ -70,8 +71,8 @@ WARNED = (
 def test_setup_serve_and_claude_refuse_machines_that_cannot_run_the_model(
     monkeypatch, system, arch, memory, refused, warned
 ):
-    """Off Apple Silicon or under 32 GB, setup, serve and claude stop before any download, with why;
-    from 32 to 48 GB they warn and go on. doctor still runs, for bug reports."""
+    """Off Apple Silicon or under 24 GB, setup, serve and claude stop before any download, with why;
+    from 24 to 48 GB they warn and go on. doctor still runs, for bug reports."""
     error, warning = cli.machine_check(system, arch, memory)
     assert (error is None) == (refused is None) and (refused is None or refused in error)
     assert (warning is None) == (warned is None) and (warned is None or warned in warning)
@@ -187,7 +188,7 @@ def test_setup_run_again_on_a_prepared_model_does_nothing_unless_forced(monkeypa
     ran = []
     monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
     monkeypatch.setattr(cli, "servers", lambda: [])
-    monkeypatch.setattr(prepare, "prepare", lambda dst, delete_source=False: ran.append(dst))
+    monkeypatch.setattr(prepare, "prepare", lambda dst, source, delete_source=False: ran.append(dst))
     model = tmp_path / "qwen4"
     _cached_copy(model)
     (model / prepare.PREPARED).write_text("")
@@ -205,7 +206,9 @@ def test_setup_will_not_rewrite_a_model_a_running_server_reads(monkeypatch, tmp_
 
     monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
     monkeypatch.setattr(cli, "servers", lambda: [4242])
-    monkeypatch.setattr(prepare, "prepare", lambda dst, delete_source=False: pytest.fail("prepared under a server"))
+    monkeypatch.setattr(
+        prepare, "prepare", lambda dst, source, delete_source=False: pytest.fail("prepared under a server")
+    )
     model = tmp_path / "qwen4"
     _cached_copy(model)
     (model / prepare.PREPARED).write_text("")
@@ -581,7 +584,7 @@ def test_messages_show_paths_under_home_with_a_tilde(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     with pytest.raises(SystemExit) as e:
-        cli.server_argv(tmp_path / "models" / "qwen4", True, [])
+        cli.server_argv(tmp_path / "models" / "qwen4", True, [], 48.0)
     assert e.value.code == "no model in ~/models/qwen4: run `breakaway setup` first"
 
 
@@ -656,8 +659,9 @@ def test_claude_code_loads_every_tool_up_front(monkeypatch):
 def test_claude_codes_tested_defaults_outrank_its_settings_files(monkeypatch):
     """A settings file's "ANTHROPIC_MODEL": "opus" beats the shell; the --settings file beats it."""
     monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
     env = cli.pinned_settings(8080)["env"]
-    assert env["ANTHROPIC_MODEL"] == "qwen4" and env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == str(cli.CONTEXT)
+    assert env["ANTHROPIC_MODEL"] == "qwen4" and env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "131072"
     monkeypatch.setenv("ANTHROPIC_MODEL", "from-shell")
     assert cli.pinned_settings(8080)["env"]["ANTHROPIC_MODEL"] == "from-shell"
     own = {"env": {"ANTHROPIC_MODEL": "from-own", "ANTHROPIC_BASE_URL": "https://elsewhere.example"}}
@@ -668,7 +672,7 @@ def test_claude_codes_tested_defaults_outrank_its_settings_files(monkeypatch):
 def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
     from breakaway import prepare
 
-    def interrupted(dst, delete_source=False):
+    def interrupted(dst, source, delete_source=False):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
@@ -679,3 +683,96 @@ def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
         pytest.fail("Ctrl-C ended in a traceback")
     except SystemExit as e:
         assert e.code == 130
+
+
+@pytest.mark.parametrize(
+    "memory, source, window, extra",
+    [
+        (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, ["--slots", "1", "--tables", "file"]),
+        (32.0, "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq", 98304, ["--slots", "1", "--tables", "file"]),
+        (36.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 65536, []),
+        (48.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, []),
+        (128.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, []),
+    ],
+)
+def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, memory, source, window, extra):
+    """setup fetches the file the Mac's memory holds; the server and Claude Code get the window it held."""
+    from breakaway import prepare
+
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", memory))
+    monkeypatch.setattr(cli, "servers", lambda: [])
+    got = []
+    monkeypatch.setattr(prepare, "prepare", lambda dst, source, delete_source=False: got.append(source))
+    model = tmp_path / "qwen4"
+    cli.main(["--model-dir", str(model), "setup"])
+    assert got == [source]
+    _cached_copy(model)
+    argv = cli.server_argv(model, False, ["--port", "8081"], memory)
+    assert argv == [str(model), "--max-len", str(window), *extra, "--port", "8081"]
+    assert cli.pinned_settings(8081)["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == str(window)
+    # What the user passes wins over the plan.
+    argv = cli.server_argv(model, False, ["--max-len=32768", "--slots", "3"], memory)
+    assert "--slots" not in argv[1:-2] and argv.count("--max-len=32768") == 1 and "--max-len" not in argv
+
+
+def test_a_model_set_up_for_a_bigger_mac_is_set_up_again(monkeypatch, tmp_path, capsys):
+    """The 4-bit set up on a 32 GB Mac doesn't fit there: setup replaces it, and serve says how."""
+    from breakaway import prepare
+
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 32.0))
+    monkeypatch.setattr(cli, "servers", lambda: [])
+    got = []
+    monkeypatch.setattr(prepare, "prepare", lambda dst, source, delete_source=False: got.append(source))
+    model = tmp_path / "qwen4"
+    _cached_copy(model)
+    (model / prepare.PREPARED).write_text(f"{prepare.REPO} {prepare.REVISION}\n")
+    cli.server_argv(model, True, [], 32.0)
+    assert "`breakaway setup --force`" in capsys.readouterr().err
+    cli.main(["--model-dir", str(model), "setup"])
+    assert got == ["Thuul/Qwen4-35B-A3B-mlx-3bit-dwq"]
+    (model / prepare.PREPARED).write_text("")  # marked before sources were recorded: that was the 4-bit
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    cli.main(["--model-dir", str(model), "setup"])
+    assert got == ["Thuul/Qwen4-35B-A3B-mlx-3bit-dwq"] and "already set up" in capsys.readouterr().out
+
+
+def test_a_converted_checkpoint_is_copied_without_vision_and_with_the_mtp_head(monkeypatch, tmp_path):
+    """Thuul's files are already in breakaway's layout and carry no MTP head: prepare copies them, drops the
+    vision tower, and adds Unsloth's head with its quantization."""
+    import json
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from breakaway import load, prepare
+
+    src, head = tmp_path / "thuul", tmp_path / "head"
+    src.mkdir(), head.mkdir()
+    first, second = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+    mx.save_safetensors(str(src / first), {"model.layers.0.w": mx.ones((2,)), "vision_tower.x": mx.ones((3,))})
+    mx.save_safetensors(str(src / second), {"model.layers.1.w": mx.zeros((2,))})
+    weight_map = {"model.layers.0.w": first, "vision_tower.x": first, "model.layers.1.w": second}
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    quant = {"group_size": 64, "bits": 2, "mode": "affine", "vision_tower.x": {"bits": 8, "group_size": 64}}
+    (src / "config.json").write_text(json.dumps({"quantization": quant}))
+    for name in prepare.COPIED[1:]:
+        (src / name).write_text(name)
+    mtp = {"mtp.fc": {"bits": 8, "group_size": 64, "mode": "affine"}}
+    (head / "config.json").write_text(json.dumps({"quantization": {"bits": 4, "group_size": 64, **mtp}}))
+    (head / "model-mtp.safetensors").write_text("head")
+    monkeypatch.setattr(load, "load", lambda path, lazy=False: None)
+    monkeypatch.setattr(prepare, "source_dir", lambda source, local_only=False, patterns=None: src)
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
+    dst = tmp_path / "out"
+    prepare.prepare(dst, prepare.SOURCES[2][0], head=head)
+
+    assert set(json.loads((dst / "model.safetensors.index.json").read_text())["weight_map"]) == {
+        "model.layers.0.w",
+        "model.layers.1.w",
+    }
+    assert set(mx.load(str(dst / first))) == {"model.layers.0.w"}
+    assert (dst / second).read_bytes() == (src / second).read_bytes()
+    config = json.loads((dst / "config.json").read_text())
+    assert config["quantization"]["mtp.fc"] == mtp["mtp.fc"] and "vision_tower.x" not in config["quantization"]
+    assert (dst / "model-mtp.safetensors").read_text() == "head" and (dst / "tokenizer.json").read_text()
+    assert (dst / prepare.PREPARED).read_text().split() == list(prepare.SOURCES[2])
