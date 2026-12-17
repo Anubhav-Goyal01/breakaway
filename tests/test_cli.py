@@ -716,7 +716,8 @@ def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, me
 
 
 def test_a_model_set_up_for_a_bigger_mac_is_set_up_again(monkeypatch, tmp_path, capsys):
-    """The 4-bit set up on a 32 GB Mac doesn't fit there: setup replaces it, and serve says how."""
+    """The 4-bit set up on a 32 GB Mac doesn't fit its plan: serve says how to replace it and runs it as tested
+    meanwhile, and setup replaces it. A model from the user's own folder is left alone."""
     from breakaway import prepare
 
     monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 32.0))
@@ -726,19 +727,26 @@ def test_a_model_set_up_for_a_bigger_mac_is_set_up_again(monkeypatch, tmp_path, 
     model = tmp_path / "qwen4"
     _cached_copy(model)
     (model / prepare.PREPARED).write_text(f"{prepare.REPO} {prepare.REVISION}\n")
-    cli.server_argv(model, True, [], 32.0)
-    assert "`breakaway setup --force`" in capsys.readouterr().err
+    argv = cli.server_argv(model, True, [], 32.0)
+    assert "`breakaway setup` sets it up" in capsys.readouterr().err
+    # Until then it runs as tested on the smallest Mac for the 4-bit, and Claude Code's window matches.
+    assert argv[3:5] == ["--max-len", "65536"] and "--tables" not in argv
+    assert cli.pinned_settings(8080, model_dir=model)["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
     cli.main(["--model-dir", str(model), "setup"])
     assert got == ["Thuul/Qwen4-35B-A3B-mlx-3bit-dwq"]
     (model / prepare.PREPARED).write_text("")  # marked before sources were recorded: that was the 4-bit
     monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
     cli.main(["--model-dir", str(model), "setup"])
     assert got == ["Thuul/Qwen4-35B-A3B-mlx-3bit-dwq"] and "already set up" in capsys.readouterr().out
+    (model / prepare.PREPARED).write_text("/Users/me/my-qwen4\n")  # prepared from a folder of the user's own
+    cli.main(["--model-dir", str(model), "setup"])
+    assert len(got) == 1 and "already set up" in capsys.readouterr().out
 
 
 def test_a_converted_checkpoint_is_copied_without_vision_and_with_the_mtp_head(monkeypatch, tmp_path):
     """Thuul's files are already in breakaway's layout and carry no MTP head: prepare copies them, drops the
-    vision tower, and adds Unsloth's head with its quantization."""
+    vision tower, and adds Unsloth's head with its quantization. Another source's shards in the folder go first:
+    every shard there is loaded."""
     import json
     from types import SimpleNamespace
 
@@ -752,7 +760,8 @@ def test_a_converted_checkpoint_is_copied_without_vision_and_with_the_mtp_head(m
     mx.save_safetensors(str(src / first), {"model.layers.0.w": mx.ones((2,)), "vision_tower.x": mx.ones((3,))})
     mx.save_safetensors(str(src / second), {"model.layers.1.w": mx.zeros((2,))})
     weight_map = {"model.layers.0.w": first, "vision_tower.x": first, "model.layers.1.w": second}
-    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    index = {"metadata": {"total_size": 4 * 7}, "weight_map": weight_map}  # float32: 2 + 3 + 2 values
+    (src / "model.safetensors.index.json").write_text(json.dumps(index))
     quant = {"group_size": 64, "bits": 2, "mode": "affine", "vision_tower.x": {"bits": 8, "group_size": 64}}
     (src / "config.json").write_text(json.dumps({"quantization": quant}))
     for name in prepare.COPIED[1:]:
@@ -764,12 +773,16 @@ def test_a_converted_checkpoint_is_copied_without_vision_and_with_the_mtp_head(m
     monkeypatch.setattr(prepare, "source_dir", lambda source, local_only=False, patterns=None: src)
     monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
     dst = tmp_path / "out"
+    dst.mkdir()
+    stale = [dst / f"model-0000{i}-of-00007.safetensors" for i in range(1, 8)]  # the 4-bit's, on a Mac now 24 GB
+    for f in stale:
+        f.write_text("")
     prepare.prepare(dst, prepare.SOURCES[2][0], head=head)
 
-    assert set(json.loads((dst / "model.safetensors.index.json").read_text())["weight_map"]) == {
-        "model.layers.0.w",
-        "model.layers.1.w",
-    }
+    assert not any(f.exists() for f in stale)
+    index = json.loads((dst / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"]) == {"model.layers.0.w", "model.layers.1.w"}
+    assert index["metadata"]["total_size"] == 4 * 4
     assert set(mx.load(str(dst / first))) == {"model.layers.0.w"}
     assert (dst / second).read_bytes() == (src / second).read_bytes()
     config = json.loads((dst / "config.json").read_text())

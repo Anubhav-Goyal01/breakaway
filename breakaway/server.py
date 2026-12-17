@@ -621,7 +621,10 @@ def main(argv=None, from_cli: bool = False):
     )
     p.add_argument("--port", type=int, default=8080)
     p.add_argument(
-        "--max-len", type=int, default=65536, help="context length, in tokens (the quality bar checks to 64K)"
+        "--max-len",
+        type=int,
+        default=65536,
+        help="context length, in tokens (breakaway serve sets it for this Mac's memory)",
     )
     # 8 snapshots per slot keep two slots under MLX's memory limit on a 48 GB Mac.
     p.add_argument(

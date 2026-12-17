@@ -218,12 +218,16 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
     dst.mkdir(parents=True, exist_ok=True)
     src = source_dir(source, local_only=True)
     downloaded = src is None
-    size = {SOURCES[3][0]: 27e9, SOURCES[2][0]: 23e9}.get(source, 34e9)
+    size = {SOURCES[3][0]: 30e9, SOURCES[2][0]: 26e9}.get(source, 34e9)  # with Unsloth's MTP head for Thuul's
     need = 2 * size if downloaded else size
     free = shutil.disk_usage(dst).free
     if free < need:
         sys.exit(f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available")
     src = src or source_dir(source)
+    # Another source's shards are named and counted differently: left beside these, they would all be loaded.
+    for old in [*dst.glob("model-0*.safetensors"), dst / "model.safetensors.index.json", dst / "config.json"]:
+        old.unlink(missing_ok=True)
+    (dst / PREPARED).unlink(missing_ok=True)
     if source in REVISIONS and source != REPO or Path(source).is_dir() and converted(src):
         prepare_converted(src, dst, head or source_dir(REPO, patterns=HEAD))
     else:
@@ -262,6 +266,7 @@ def prepare_converted(src: Path, dst: Path, head: Path) -> None:
         if file in rewritten:
             weights = mx.load(str(src / file))
             kept = {name: v for name, v in weights.items() if name not in vision}
+            index["metadata"]["total_size"] -= sum(v.nbytes for name, v in weights.items() if name in vision)
             mx.save_safetensors(str(dst / file), kept, metadata={"format": "mlx"})
             del weights, kept
         else:

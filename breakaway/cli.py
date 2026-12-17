@@ -44,27 +44,38 @@ CLAUDE_ENV = {
 PROVIDERS = ("BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD")
 
 
-def plan(memory: float) -> tuple[int, int, tuple[str, ...]]:
-    """The bits, context length and server options for a Mac with this much memory."""
-    return next((p[1:] for p in PLANS if memory >= p[0]), PLANS[-1][1:])
+def prepared_bits(model_dir: Path | None) -> int | None:
+    """The bits of the model set up in model_dir; None when there is none, or it came from a folder of the user's."""
+    from breakaway.prepare import PREPARED, SOURCES
+
+    marker = model_dir / PREPARED if model_dir else None
+    if not marker or not marker.exists():
+        return None
+    source = (marker.read_text().split() or [SOURCES[4][0]])[0]  # marked before sources were recorded: the 4-bit
+    return next((bits for bits, (repo, _) in SOURCES.items() if repo == source), None)
 
 
-def tested_env(memory: float) -> dict:
-    return {**CLAUDE_ENV, "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(plan(memory)[1])}
+def plan(memory: float, model_dir: Path | None = None) -> tuple[int, int, tuple[str, ...]]:
+    """The bits, context length and server options for a Mac with this much memory. A model set up for a bigger
+    Mac gets the plan of the smallest Mac its file was tested on."""
+    mine = next((p for p in PLANS if memory >= p[0]), PLANS[-1])
+    on_disk = prepared_bits(model_dir)
+    if on_disk and on_disk > mine[1]:
+        mine = next(p for p in reversed(PLANS) if p[1] == on_disk)
+    return mine[1:]
+
+
+def tested_env(memory: float, model_dir: Path | None = None) -> dict:
+    return {**CLAUDE_ENV, "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(plan(memory, model_dir)[1])}
 
 
 def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> list[str]:
     """The server's arguments: this Mac's plan, except where rest sets an option itself."""
-    from breakaway.prepare import PREPARED, SOURCES
-
     if not (model_dir / "config.json").exists():
         sys.exit(f"no model in {home_relative(model_dir)}: run `breakaway setup` first")
-    bits, context, options = plan(memory)
-    marker = model_dir / PREPARED
-    if marker.exists() and (marker.read_text().split() or [SOURCES[4][0]])[0] in {
-        s for b, (s, _) in SOURCES.items() if b > bits
-    }:
-        print(f"this Mac runs the {bits}-bit model: `breakaway setup --force` sets it up", file=sys.stderr)
+    bits, context, options = plan(memory, model_dir)
+    if bits > plan(memory)[0]:
+        print(f"this Mac runs the {plan(memory)[0]}-bit model: `breakaway setup` sets it up", file=sys.stderr)
     given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
     defaults = ["--max-len", str(context), *options]
     plan_args = [a for flag, value in zip(defaults[::2], defaults[1::2]) if flag not in given for a in (flag, value)]
@@ -167,9 +178,9 @@ def stop_server(port: int) -> bool:
     return False
 
 
-def claude_env(port: int) -> dict:
+def claude_env(port: int, model_dir: Path | None = None) -> dict:
     """Claude Code's environment: the tested settings, then the user's own, then this server."""
-    env = {**tested_env(machine()[2]), **os.environ}
+    env = {**tested_env(machine()[2], model_dir), **os.environ}
     env.pop("ANTHROPIC_API_KEY", None)
     env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
     env["ANTHROPIC_AUTH_TOKEN"] = os.environ.get("BREAKAWAY_API_KEY", "local")
@@ -195,12 +206,12 @@ def own_settings(rest: list[str]) -> tuple[dict, list[str]]:
     return {}, rest
 
 
-def pinned_settings(port: int, own: dict | None = None) -> dict:
+def pinned_settings(port: int, own: dict | None = None, model_dir: Path | None = None) -> dict:
     """Claude Code's settings for this server: the tested defaults (the shell's value where it sets one),
     then the user's own --settings, then what has to reach this server."""
     own = own or {}
     # Settings files outrank the shell, so a user's "ANTHROPIC_MODEL": "opus" would otherwise win over these.
-    defaults = {key: os.environ.get(key, value) for key, value in tested_env(machine()[2]).items()}
+    defaults = {key: os.environ.get(key, value) for key, value in tested_env(machine()[2], model_dir).items()}
     env = {
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
         "ANTHROPIC_AUTH_TOKEN": os.environ.get("BREAKAWAY_API_KEY", "local"),
@@ -225,14 +236,10 @@ def servers() -> list[int]:
 def setup(args) -> None:
     from breakaway.prepare import PREPARED, SOURCES, complete, prepare
 
-    source = SOURCES[plan(machine()[2])[0]][0]
-    marker = args.model_dir / PREPARED
-    if (
-        marker.exists()
-        and (marker.read_text().split() or [SOURCES[4][0]])[0] == source
-        and complete(args.model_dir)
-        and not args.force
-    ):
+    bits = plan(machine()[2])[0]
+    on_disk = prepared_bits(args.model_dir)  # None from a folder of the user's own: theirs to keep
+    set_up = (args.model_dir / PREPARED).exists() and on_disk in (None, bits) and complete(args.model_dir)
+    if set_up and not args.force:
         print(f"already set up in {home_relative(args.model_dir)} (pass --force to prepare it again)")
         return
     # A running server maps the weight files: rewriting them under it can crash it.
@@ -241,7 +248,7 @@ def setup(args) -> None:
             "a breakaway server is running: stop it first (`breakaway stop`, or Ctrl-C where `breakaway serve` runs)"
         )
     try:
-        prepare(args.model_dir, source, delete_source=not args.keep_download)
+        prepare(args.model_dir, SOURCES[bits][0], delete_source=not args.keep_download)
     except KeyboardInterrupt:  # a re-run resumes the download, and an unfinished model is prepared again
         sys.exit(130)
     print("next: `breakaway claude`, or `breakaway serve` for the server alone")
@@ -279,8 +286,10 @@ def claude(args, rest: list[str]) -> None:
     try:
         signal.signal(signal.SIGINT, lambda *_: None)
         with os.fdopen(os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump(pinned_settings(args.port, own), f)
-        code = subprocess.call(["claude", "--settings", str(settings), *rest], env=claude_env(args.port))
+            json.dump(pinned_settings(args.port, own, args.model_dir), f)
+        code = subprocess.call(
+            ["claude", "--settings", str(settings), *rest], env=claude_env(args.port, args.model_dir)
+        )
     finally:
         settings.unlink(missing_ok=True)
         with locked():
