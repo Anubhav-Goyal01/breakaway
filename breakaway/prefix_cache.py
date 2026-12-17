@@ -100,7 +100,10 @@ class PrefixCache:
         # Otherwise the shortest slot that fits, then the least recently used, so an unrelated
         # request leaves the conversation's slot warm.
         lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
-        if best[0] == 0 or (-best[1] > self.route_after and best[0] - lru[0] <= self.route_after):
+        pin = max((len(e.ids) for e in best[3].entries if e.pinned), default=0)
+        # Leaving the slot inside its system prompt and tools means another agent, such as a subagent with
+        # its own tools: it would cut the conversation back for a start that is cheap to read again.
+        if best[0] == 0 or (-best[1] > self.route_after and (best[0] - lru[0] <= self.route_after or best[0] < pin)):
             best = lru
         return best[3]
 

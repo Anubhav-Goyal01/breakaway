@@ -899,6 +899,27 @@ def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
         assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
 
 
+def test_a_subagent_leaving_the_system_prompt_takes_the_other_slot(qwen4, head):
+    """A subagent that leaves the conversation inside its system prompt and tools takes the other slot,
+    however long the start they share; a rewind past them stays put."""
+    from breakaway.prefix_cache import PrefixCache
+
+    ids = eval_ids()
+    other = ids[::-1]
+    engine = PrefixCache(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=32)
+    pin = 640  # the end of the conversation's system prompt and tools
+    for prompt, p, want_hit, want_slot in (
+        (ids[:1200], pin, 0, 0),
+        (ids[:500] + other[:300], None, 0, 1),  # shares 448 cached tokens, more than route_after
+        (ids[:1210], pin, 1199, 0),
+        (ids[:768] + other[:100], pin, 768, 0),
+    ):
+        s, hit = engine.start(prompt, 4, None, 0, pin=p)
+        list(s)
+        s.close()
+        assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
+
+
 def test_thinking_budget_closes_the_thinking_and_answers_from_there(server, chat):
     """Once thinking reaches budget_tokens the server closes it itself and the model answers.
     Which answer is not pinned, since the first token after the close is a near-tie."""
