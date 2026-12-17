@@ -881,39 +881,34 @@ def test_official_client_streams_text_and_tool_use(server):
     assert msg.stop_reason == "tool_use" and calls[0].name == "get_weather" and calls[0].input == {"city": "Paris"}
 
 
-def test_a_subagent_sharing_the_system_prompt_takes_the_other_slot(qwen4, head):
-    """A subagent sharing only the conversation's start takes the other slot, so the conversation
-    stays warm. Below route_after, a request that diverges late stays put."""
-    from breakaway.prefix_cache import PrefixCache
-
-    ids = eval_ids()
-    engine = PrefixCache(
-        qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=16
-    )  # routing, not eviction: keep every chunk snapshot
-    main, sub = ids[:900], ids[:128] + ids[1500:1700]
-    late = ids[:960] + ids[2000:2100]  # leaves the conversation at 960 (a chunk multiple): loses 39 cached tokens
-    for prompt, want_hit, want_slot in ((main, 0, 0), (sub, 0, 1), (ids[:1000], 899, 0), (late, 960, 0)):
-        s, hit = engine.start(prompt, 4, None, 0)
-        list(s)
-        s.close()
-        assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
-
-
-def test_a_subagent_leaving_the_system_prompt_takes_the_other_slot(qwen4, head):
-    """A subagent that leaves the conversation inside its system prompt and tools takes the other slot,
-    however long the start they share; a rewind past them stays put."""
+@pytest.mark.parametrize("case", ["shares only the start", "leaves inside the tools"])
+def test_a_subagent_takes_the_other_slot(qwen4, head, case):
+    """A subagent takes the other slot, so the conversation stays warm: one sharing only the conversation's start, and
+    one leaving inside its system prompt and tools however long the start they share. Below route_after a request
+    that diverges late stays put, and so does a rewind past the system prompt and tools."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
     other = ids[::-1]
-    engine = PrefixCache(qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=32)
     pin = 640  # the end of the conversation's system prompt and tools
-    for prompt, p, want_hit, want_slot in (
-        (ids[:1200], pin, 0, 0),
-        (ids[:500] + other[:300], None, 0, 1),  # shares 448 cached tokens, more than route_after
-        (ids[:1210], pin, 1199, 0),
-        (ids[:768] + other[:100], pin, 768, 0),
-    ):
+    steps = {
+        "shares only the start": [
+            (ids[:900], None, 0, 0),
+            (ids[:128] + ids[1500:1700], None, 0, 1),
+            (ids[:1000], None, 899, 0),
+            (ids[:960] + ids[2000:2100], None, 960, 0),  # leaves at 960 (a chunk multiple): loses 39 cached tokens
+        ],
+        "leaves inside the tools": [
+            (ids[:1200], pin, 0, 0),
+            (ids[:500] + other[:300], None, 0, 1),  # shares 448 cached tokens, more than route_after
+            (ids[:1210], pin, 1199, 0),
+            (ids[:768] + other[:100], pin, 768, 0),  # a rewind past the pin: loses 441
+        ],
+    }[case]
+    engine = PrefixCache(
+        qwen4, head, max_len=4096, chunk=64, route_after=256, snapshots=32
+    )  # keep every chunk snapshot
+    for prompt, p, want_hit, want_slot in steps:
         s, hit = engine.start(prompt, 4, None, 0, pin=p)
         list(s)
         s.close()

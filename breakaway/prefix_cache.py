@@ -25,6 +25,8 @@ class _Slot:
     entries: list = field(default_factory=list)
     used: int = 0  # when it last served a request (PrefixCache.clock)
     max_len: int = 0  # positions its cache holds
+    # The end of its system prompt and tools, 0 before one is taken.
+    pin = property(lambda self: max((len(e.ids) for e in self.entries if e.pinned), default=0))
 
 
 DEPTH = 2  # guesses the head chains a round unless --depth says otherwise
@@ -95,17 +97,16 @@ class PrefixCache:
                 continue
             m = match(slot)
             held = max((len(e.ids) for e in slot.entries), default=0)
-            scored.append((m, -(held - m), slot.used, slot))
-        best = max(scored, key=lambda x: x[:3])
+            scored.append((m, held - m, slot.used, slot))
+        hit, stale, _, slot = max(scored, key=lambda x: (x[0], -x[1], x[2]))
         # Otherwise the shortest slot that fits, then the least recently used, so an unrelated
         # request leaves the conversation's slot warm.
-        lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
-        pin = max((len(e.ids) for e in best[3].entries if e.pinned), default=0)
+        lru_hit, _, _, lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
         # Leaving the slot inside its system prompt and tools means another agent, such as a subagent with
         # its own tools: it would cut the conversation back for a start that is cheap to read again.
-        if best[0] == 0 or (-best[1] > self.route_after and (best[0] - lru[0] <= self.route_after or best[0] < pin)):
-            best = lru
-        return best[3]
+        if hit == 0 or (stale > self.route_after and (hit - lru_hit <= self.route_after or hit < slot.pin)):
+            return lru
+        return slot
 
     def _divergence(self, ids: list) -> dict:
         """Where ids leave the longest prompt the chosen slot has held, and with keep_windows the tokens around it."""
@@ -151,8 +152,7 @@ class PrefixCache:
     def _truncate(self, slot, length: int) -> dict:
         """Cut a slot back to its longest snapshot of at most `length` tokens, its pinned one kept."""
         t0, rows = time.perf_counter(), self._rows(slot)
-        pin = max((len(e.ids) for e in slot.entries if e.pinned), default=0)
-        keep = max(length, pin)
+        keep = max(length, slot.pin)
         kept = [e for e in slot.entries if len(e.ids) <= keep]
         to = max(kept, key=lambda e: len(e.ids), default=slot.empty)
         try:
