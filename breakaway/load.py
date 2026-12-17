@@ -41,24 +41,27 @@ def load(
     model = package.build(package.Config.from_file(path / "config.json"), options)
     is_host = getattr(package, "is_host_tensor", lambda name: False) if map_host else (lambda name: False)
     shared = weights is not None
+    # Gathered on the host, the tables are read from numpy maps of the file and never enter MLX memory.
+    detach = map_host and not lazy and getattr(model.options, "host_gather", False)
     if weights is None:
-        weights = read_weights(path, is_host, getattr(package, "SIDE_FILES", ()))
-    else:
+        weights = read_weights(path, (lambda name: False) if detach else is_host, getattr(package, "SIDE_FILES", ()))
+    elif not detach:
         weights = map_host_tables(path, weights, is_host)
     if hasattr(package, "check_layout"):
         package.check_layout(weights)
-    _load_strict(model, weights, {n for n in weights if is_host(n)})
-    host = [n for n in weights if is_host(n)]
+    host = {n for n in weights if is_host(n)}
+    if detach and host:
+        model.detach_host_tables(path)
+        weights = {n: w for n, w in weights.items() if n not in host}
+    mapped = set() if detach else host
+    _load_strict(model, weights, mapped)
     if not lazy:
-        mapped = {n for n in weights if is_host(n)}
         del weights  # so stacking can free each original
         read_in(model, path, mapped=mapped)
         # Stacking copies: shared weights would be held twice.
         if not shared and hasattr(model, "stack"):
             model.stack()
-        if map_host and host and getattr(model.options, "host_gather", False):
-            model.detach_host_tables(path)
-            mx.clear_cache()
+        mx.clear_cache()
     return model
 
 
