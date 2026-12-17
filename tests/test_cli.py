@@ -44,16 +44,25 @@ def test_only_serve_and_claude_pass_options_on():
     assert e.value.code == 2
 
 
+REFUSED_16 = (
+    "This Mac has 16 GB of memory. breakaway needs a Mac with at least 32 GB: the 4-bit model alone is 22.5 GB."
+)
+WARNED = (
+    "breakaway has been tested on 48 GB Macs. It may run slower on this one, "
+    "and the first reply can take a minute or more to start."
+)
+
+
 @pytest.mark.parametrize(
     "system, arch, memory, refused, warned",
     [
         ("Linux", "x86_64", 0.0, "Apple Silicon Macs only (this is Linux on x86_64)", None),
         ("Linux", "aarch64", 0.0, "Apple Silicon Macs only", None),
         ("Darwin", "x86_64", 64.0, "Apple Silicon Macs only (this is Darwin on x86_64)", None),
-        ("Darwin", "arm64", 16.0, "needs a Mac with at least 32 GB: the 4-bit model alone is 22.5 GB.", None),
+        ("Darwin", "arm64", 16.0, REFUSED_16, None),
         ("Darwin", "arm64", 24.0, "This Mac has 24 GB", None),
-        ("Darwin", "arm64", 32.0, None, "tested on 48 GB Macs. It may run slower on this one"),
-        ("Darwin", "arm64", 36.0, None, "the first reply can take a minute or more to start."),
+        ("Darwin", "arm64", 32.0, None, WARNED),
+        ("Darwin", "arm64", 36.0, None, WARNED),
         ("Darwin", "arm64", 48.0, None, None),
         ("Darwin", "arm64", 128.0, None, None),
     ],
