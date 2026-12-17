@@ -42,7 +42,7 @@ def load(
     is_host = getattr(package, "is_host_tensor", lambda name: False) if map_host else (lambda name: False)
     shared = weights is not None
     # Gathered on the host, the tables are read from numpy maps of the file and never enter MLX memory.
-    detach = map_host and not lazy and getattr(model.options, "host_gather", False)
+    detach = map_host and not lazy and getattr(getattr(model, "options", None), "host_gather", False)
     if weights is None:
         weights = read_weights(path, (lambda name: False) if detach else is_host, getattr(package, "SIDE_FILES", ()))
     elif not detach:
@@ -51,6 +51,8 @@ def load(
         package.check_layout(weights)
     host = {n for n in weights if is_host(n)}
     if detach and host:
+        if extra := host - dict(tree_flatten(model.parameters())).keys():
+            raise ValueError(f"{len(extra)} tensors not in the model: {sorted(extra)[:5]}")
         model.detach_host_tables(path)
         weights = {n: w for n, w in weights.items() if n not in host}
     mapped = set() if detach else host
