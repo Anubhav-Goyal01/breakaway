@@ -70,8 +70,8 @@ Hugging Face cache in your home folder first, so that disk needs the 34.5 GB too
 MLX needs an Apple Silicon Mac with macOS 14 or later, so on an Intel Mac or an older macOS the
 install itself fails. breakaway has only been tested on macOS 27.2. On any other machine, or a Mac
 with less than 32 GB, `setup`, `serve` and `claude` stop with a message before anything is
-downloaded. Between 32 and 48 GB they run with a warning, and may swap and run slowly until 32 GB
-support is ready.
+downloaded. Between 32 and 48 GB they run with a warning: they may run slower, and the first reply
+can take a minute or more to start.
 
 </details>
 

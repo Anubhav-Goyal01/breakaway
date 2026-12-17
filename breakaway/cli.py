@@ -298,8 +298,8 @@ def stop(args) -> None:
 
 
 LOW_MEMORY = (
-    "breakaway has been tested on 48 GB. Support for 32 GB Macs is under development; until then it may "
-    "swap and run slowly on this Mac."
+    "breakaway has been tested on 48 GB Macs. It may run slower on this one, "
+    "and the first reply can take a minute or more to start."
 )
 
 
@@ -325,8 +325,8 @@ def machine_check(system: str, arch: str, memory: float) -> tuple[str | None, st
         ), None
     if memory < 32:
         return (
-            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 48 GB: "
-            "the 4-bit model alone is 22.5 GB. Support for 32 GB Macs is under development."
+            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 32 GB: "
+            "the 4-bit model alone is 22.5 GB."
         ), None
     return None, LOW_MEMORY if memory < 48 else None
 
