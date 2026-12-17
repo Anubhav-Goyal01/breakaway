@@ -228,7 +228,15 @@ def test_pipelined_speculative_sample_draws_the_same_tokens(pair, batched_head, 
     prompt = mx.array(eval_ids()[:2116])[None]
     want = _sample_one_round_at_a_time(ours, batched_head, prompt, 64, Sampling(), seed)
     got, stats = speculative_sample(
-        ours, batched_head, prompt, 64, Sampling(), ours.make_cache(8192), batched_head.make_cache(8192), seed=seed
+        ours,
+        batched_head,
+        prompt,
+        64,
+        Sampling(),
+        ours.make_cache(8192),
+        batched_head.make_cache(8192),
+        seed=seed,
+        depth=1,  # the reference guesses one token a round
     )
     assert stats.rounds > stats.accepted > 0  # both kinds of round happened
     assert got == want
