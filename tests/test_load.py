@@ -18,6 +18,21 @@ def test_strict_load(qwen4_path):
     assert len(params) == 2271
 
 
+def test_loading_never_copies_the_host_tables(qwen4_path):
+    """The n-gram tables (about 10 GB) are served from file maps, so loading must not copy them into MLX memory
+    first: that transient peak alone pushes a 24 or 32 GB Mac into swap at startup."""
+    import mlx.core as mx
+
+    mx.clear_cache()
+    base = mx.get_active_memory()
+    mx.reset_peak_memory()
+    model = load(qwen4_path)
+    assert model.gathers_on_host
+    in_use = mx.get_active_memory() - base
+    peak = mx.get_peak_memory() - base
+    assert peak <= in_use + 1e9, f"load peak {peak / 1e9:.2f} GB against {in_use / 1e9:.2f} GB in use"
+
+
 @pytest.mark.parametrize(
     "name",
     [

@@ -1013,7 +1013,7 @@ class Qwen4(Runtime, nn.Module):
         return self.lm_head(cut(out))
 
     def detach_host_tables(self, path) -> int:
-        """Serve the n-gram tables from numpy maps of the file at `path`; returns the bytes MLX frees."""
+        """Serve the n-gram tables from numpy maps of the file at `path`; returns the bytes kept out of MLX."""
         from breakaway.tables import PageReader, mapped_shape, safetensors_index
 
         index = safetensors_index(path)
