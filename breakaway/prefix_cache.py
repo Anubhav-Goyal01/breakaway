@@ -12,7 +12,7 @@ class _Entry:
     main: object
     head: object
     pending: object
-    pinned: bool = False  # the end of the system prompt and tools: never evicted
+    pinned: bool = False  # the end of the first turn (the tools): never evicted
 
 
 @dataclass(eq=False)  # compared by identity (its fields hold arrays)
@@ -25,7 +25,7 @@ class _Slot:
     entries: list = field(default_factory=list)
     used: int = 0  # when it last served a request (PrefixCache.clock)
     max_len: int = 0  # positions its cache holds
-    # The end of its system prompt and tools, 0 before one is taken.
+    # The end of its first turn (the tools), 0 before one is taken.
     pin = property(lambda self: max((len(e.ids) for e in self.entries if e.pinned), default=0))
 
 
@@ -102,8 +102,8 @@ class PrefixCache:
         # Otherwise the shortest slot that fits, then the least recently used, so an unrelated
         # request leaves the conversation's slot warm.
         lru_hit, _, _, lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
-        # Leaving the slot inside its system prompt and tools means another agent, such as a subagent with
-        # its own tools: it would cut the conversation back for a start that is cheap to read again.
+        # Leaving the slot inside its first turn, the tools, means another agent, such as a subagent with its
+        # own tools: it would cut the conversation back for a start that is cheap to read again.
         if hit == 0 or (stale > self.route_after and (hit - lru_hit <= self.route_after or hit < slot.pin)):
             return lru
         return slot

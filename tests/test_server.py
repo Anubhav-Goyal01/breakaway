@@ -884,13 +884,13 @@ def test_official_client_streams_text_and_tool_use(server):
 @pytest.mark.parametrize("case", ["shares only the start", "leaves inside the tools"])
 def test_a_subagent_takes_the_other_slot(qwen4, head, case):
     """A subagent takes the other slot, so the conversation stays warm: one sharing only the conversation's start, and
-    one leaving inside its system prompt and tools however long the start they share. Below route_after a request
-    that diverges late stays put, and so does a rewind past the system prompt and tools."""
+    one leaving inside its tools however long the start they share. Below route_after a request that diverges late
+    stays put, and so does one past the tools: a rewind, or changed system text."""
     from breakaway.prefix_cache import PrefixCache
 
     ids = eval_ids()
     other = ids[::-1]
-    pin = 640  # the end of the conversation's system prompt and tools
+    pin = 1000  # where the conversation's tools end and its system text starts
     steps = {
         "shares only the start": [
             (ids[:900], None, 0, 0),
@@ -899,10 +899,11 @@ def test_a_subagent_takes_the_other_slot(qwen4, head, case):
             (ids[:960] + ids[2000:2100], None, 960, 0),  # leaves at 960 (a chunk multiple): loses 39 cached tokens
         ],
         "leaves inside the tools": [
-            (ids[:1200], pin, 0, 0),
+            (ids[:1600], pin, 0, 0),
             (ids[:500] + other[:300], None, 0, 1),  # shares 448 cached tokens, more than route_after
-            (ids[:1210], pin, 1199, 0),
-            (ids[:768] + other[:100], pin, 768, 0),  # a rewind past the pin: loses 441
+            (ids[:1610], pin, 1599, 0),
+            (ids[:1280] + other[:100], pin, 1280, 0),  # a rewind past the pin: loses 329
+            (ids[:1010] + other[:200], pin, pin, 0),  # system text changed after the tools: loses 379
         ],
     }[case]
     engine = PrefixCache(

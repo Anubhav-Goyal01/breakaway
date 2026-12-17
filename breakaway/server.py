@@ -45,7 +45,7 @@ class Job:
     think_budget: int | None = None
     think_end: int | None = None
     think_close: tuple = ()
-    pin: int | None = None  # PrefixCache.start's pin: where the system prompt and tools end
+    pin: int | None = None  # PrefixCache.start's pin: where the first turn ends
     events: queue.Queue = field(default_factory=queue.Queue)
     cancel: threading.Event = field(default_factory=threading.Event)
 
@@ -364,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
         budget = self._think_budget(budget)
         sampling = Sampling(temperature, top_k, top_p) if temperature > 0 else None
         job = Job(ids, n, sampling, secrets.randbits(31))
-        # The system prompt and tools end where the second turn starts.
+        # The first turn, the effort line and any tools, ends where the second starts; the system text comes next.
         starts = [i for i, t in enumerate(ids[:65536]) if t == chat_format.special.get("<|im_start|>")][:2]
         job.pin = starts[1] if len(starts) == 2 else None
         if thinking and budget:
