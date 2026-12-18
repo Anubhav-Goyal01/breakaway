@@ -4,6 +4,7 @@ import pytest
 
 from breakaway import cli
 from breakaway.cli import SMALL
+from breakaway.cli import gpu_limit as REAL_GPU_LIMIT
 
 
 @pytest.fixture(autouse=True)
@@ -409,6 +410,7 @@ def test_doctor_gives_a_report_link_and_a_filing_command_without_the_account_nam
     assert "~/.breakaway/qwen4 (missing" in out and "~/.local/bin/claude" in out
     assert f"version={cli.__version__}" in out and "mac=Apple+M5+Pro%2C+48+GB" in out
     assert "gh issue create --repo Anubhav-Goyal01/breakaway --title" in out
+    assert "GPU memory   not reported" in out and "plan         4-bit model, 128K tokens" in out
 
 
 def test_doctor_runs_on_a_machine_that_is_refused(monkeypatch, tmp_path, capsys):
@@ -422,6 +424,7 @@ def test_doctor_runs_on_a_machine_that_is_refused(monkeypatch, tmp_path, capsys)
     cli.main(["--model-dir", str(tmp_path / "qwen4"), "doctor"])
     out = capsys.readouterr().out
     assert "Linux on aarch64" in out and "Apple Silicon Macs only" in out and "mac=Linux+on+aarch64" in out
+    assert "GPU memory" not in out
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="reads this Mac's memory")
@@ -732,6 +735,7 @@ def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, me
         (24.0, 12.0, 49152),  # below every measured peak: the smallest window
         (32.0, 24.0, 65536),
         (32.0, 20.5, 49152),
+        (32.0, 20.0, 49152),  # below the 3-bit's 48K peak too
         (48.0, 12.0, 131072),  # the 4-bit plans keep their window
         (24.0, None, 65536),  # no limit reported: the table's window
     ],
@@ -817,3 +821,43 @@ def test_a_converted_checkpoint_is_copied_without_vision_and_with_the_mtp_head(m
     assert config["quantization"]["mtp.fc"] == mtp["mtp.fc"] and "vision_tower.x" not in config["quantization"]
     assert (dst / "model-mtp.safetensors").read_text() == "head" and (dst / "tokenizer.json").read_text()
     assert (dst / prepare.PREPARED).read_text().split() == list(prepare.SOURCES[2])
+
+
+def test_a_window_below_every_tested_one_is_said_once(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "gpu_limit", lambda: 12 * 2**30)
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    cli.server_argv(model, False, [], 24.0)
+    assert capsys.readouterr().err.count("macOS lets the GPU use 12.0 GiB") == 1
+    monkeypatch.setattr(cli, "gpu_limit", lambda: int(17.76 * 2**30))
+    cli.server_argv(model, False, [], 24.0)
+    assert "macOS lets the GPU use" not in capsys.readouterr().err
+
+
+def test_the_4_bit_plans_never_ask_for_the_gpu_limit(monkeypatch):
+    def unreachable():
+        raise AssertionError("asked")
+
+    monkeypatch.setattr(cli, "gpu_limit", unreachable)
+    assert cli.plan(48.0)[1] == 131072 and cli.plan(36.0)[1] == 65536
+
+
+@pytest.mark.parametrize(
+    "info, limit",
+    [
+        (lambda: {"max_recommended_working_set_size": 40 * 2**30}, 40 * 2**30),
+        (lambda: {"max_recommended_working_set_size": 0}, None),
+        (lambda: {}, None),
+        (lambda: (_ for _ in ()).throw(RuntimeError("no GPU")), None),
+    ],
+)
+def test_the_gpu_limit_is_what_mlx_reports(monkeypatch, info, limit):
+    import mlx.core as mx
+
+    monkeypatch.setattr(mx, "device_info", info)
+    REAL_GPU_LIMIT.cache_clear()
+    try:
+        assert REAL_GPU_LIMIT() == limit
+    finally:
+        REAL_GPU_LIMIT.cache_clear()

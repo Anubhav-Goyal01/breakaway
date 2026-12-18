@@ -35,7 +35,8 @@ PLANS = (
 )
 # Small Macs' windows by the GPU memory macOS lets MLX use: MLX's measured peak (GiB) on a prompt filling each window,
 # largest first. A window is used when that limit is a GiB above its peak; below every one, the smallest window.
-WINDOW_PEAKS = {3: ((65536, 19.87),), 2: ((65536, 16.10), (57344, 15.70), (49152, 15.27))}
+# The 3-bit's 48K is its 64K peak less the cache's 25,600 bytes a row: the 2-bit's measured peaks fall faster.
+WINDOW_PEAKS = {3: ((65536, 19.87), (49152, 19.48)), 2: ((65536, 16.10), (57344, 15.70), (49152, 15.27))}
 SMALLEST_WINDOW = 49152
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",
@@ -71,10 +72,14 @@ def plan(memory: float, model_dir: Path | None = None) -> tuple[int, int, tuple[
     if on_disk and on_disk > mine[1]:
         mine = next(p for p in reversed(PLANS) if p[1] == on_disk)
     bits, context, options = mine[1:]
-    limit = gpu_limit()
-    if bits in WINDOW_PEAKS and limit:
-        context = next((w for w, peak in WINDOW_PEAKS[bits] if limit >= (peak + 1) * 2**30), SMALLEST_WINDOW)
+    if bits in WINDOW_PEAKS and (limit := gpu_limit()):
+        context = measured_window(bits, limit) or SMALLEST_WINDOW
     return bits, context, options
+
+
+def measured_window(bits: int, limit: int) -> int | None:
+    """The largest window whose measured peak is a GiB under limit; None when none is."""
+    return next((w for w, peak in WINDOW_PEAKS[bits] if limit >= (peak + 1) * 2**30), None)
 
 
 @functools.cache
@@ -102,6 +107,12 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
     bits, context, options = plan(memory, model_dir)
     if bits > plan(memory)[0]:
         print(f"this Mac runs the {plan(memory)[0]}-bit model: `breakaway setup` sets it up", file=sys.stderr)
+    if bits in WINDOW_PEAKS and (limit := gpu_limit()) and not measured_window(bits, limit):
+        print(
+            f"macOS lets the GPU use {limit / 2**30:.1f} GiB, less than any window was tested with: "
+            f"serving {context // 1024}K tokens",
+            file=sys.stderr,
+        )
     given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
     defaults = ["--max-len", str(context), *options]
     plan_args = [a for flag, value in zip(defaults[::2], defaults[1::2]) if flag not in given for a in (flag, value)]
@@ -432,6 +443,11 @@ def doctor(args) -> None:
         "free disk": f"{disk:.0f} GB",
         "Claude Code": home_relative(shutil.which("claude") or "not found"),
     }
+    if system == "Darwin":
+        bits, context, _ = plan(memory, args.model_dir)
+        limit = gpu_limit()
+        facts["GPU memory"] = f"{limit / 2**30:.1f} GiB for MLX" if limit else "not reported"
+        facts["plan"] = f"{bits}-bit model, {context // 1024}K tokens"
     for name, value in facts.items():
         print(f"{name:12} {value}")
     error, warning = machine_check(system, arch, memory)
