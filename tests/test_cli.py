@@ -916,3 +916,30 @@ def test_a_model_from_the_users_own_folder_is_sized_by_its_config(monkeypatch, t
             cli.server_argv(model, False, [], memory)
     else:
         cli.server_argv(model, False, [], memory)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        [],  # not an object
+        {"quantization": True},
+        {"quantization": {"bits": 4, "group_size": 64, "model.layers.0.mlp.down_proj": {"bits": 2, "group_size": 64}}},
+        {"quantization_config": {"quant_method": "mxfp4"}},
+    ],
+)
+def test_a_folder_whose_bits_are_not_certain_is_not_refused(monkeypatch, tmp_path, config):
+    import json
+
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps(config))
+    assert cli.config_bits(model) is None
+    assert not cli.too_big(24.0, model)
+    cli.server_argv(model, False, [], 24.0)
+
+
+def test_a_folder_sized_by_quantization_config_alone(tmp_path):
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / "config.json").write_text('{"quantization_config": {"bits": 4, "group_size": 64}}')
+    assert cli.too_big(32.0, model)

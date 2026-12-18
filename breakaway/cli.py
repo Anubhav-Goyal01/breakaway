@@ -65,13 +65,21 @@ def prepared_bits(model_dir: Path | None) -> int | None:
 
 
 def config_bits(model_dir: Path) -> int | None:
-    """The bits its config.json gives the model in model_dir (16 when it isn't quantized); None without one."""
+    """The bits its config.json gives every layer of the model in model_dir (16 when it isn't quantized); None when
+    that isn't known: no readable config, per-layer bits, or a quantization given by method alone."""
     try:
         config = json.loads((model_dir / "config.json").read_text())
     except (OSError, ValueError):
         return None
-    quantization = config.get("quantization") or config.get("quantization_config") or {}
-    return quantization.get("bits", 16)
+    if not isinstance(config, dict):
+        return None
+    quantization = config.get("quantization") or config.get("quantization_config")
+    if quantization is None:
+        return 16
+    if not isinstance(quantization, dict) or any(isinstance(v, dict) for v in quantization.values()):
+        return None
+    bits = quantization.get("bits")
+    return bits if isinstance(bits, int) and not isinstance(bits, bool) else None
 
 
 def too_big(memory: float, model_dir: Path) -> bool:
