@@ -35,8 +35,8 @@ PLANS = (
 )
 # Small Macs' windows by the GPU memory macOS lets MLX use: MLX's measured peak (GiB) on a prompt filling each window,
 # largest first. A window is used when that limit is a GiB above its peak; below every one, the smallest window.
-# The 3-bit's 48K is its 64K peak less the cache's 25,600 bytes a row: the 2-bit's measured peaks fall faster.
-WINDOW_PEAKS = {3: ((65536, 19.87), (49152, 19.48)), 2: ((65536, 16.10), (57344, 15.70), (49152, 15.27))}
+# The 48K rows are the 64K peak less the cache's 25,600 bytes a row; measured peaks fell faster than that.
+WINDOW_PEAKS = {3: ((65536, 19.03), (49152, 18.64)), 2: ((65536, 15.27), (49152, 14.88))}
 SMALLEST_WINDOW = 49152
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",

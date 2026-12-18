@@ -730,12 +730,13 @@ def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, me
     "memory, limit_gib, window",
     [
         (24.0, 17.76, 65536),  # a 24 GB M4 Pro's reported limit
-        (24.0, 17.0, 57344),
-        (24.0, 16.5, 49152),
-        (24.0, 12.0, 49152),  # below every measured peak: the smallest window
+        (24.0, 16.3, 65536),
+        (24.0, 16.0, 49152),
+        (24.0, 12.0, 49152),  # below every peak: the smallest window
         (32.0, 24.0, 65536),
-        (32.0, 20.5, 49152),
-        (32.0, 20.0, 49152),  # below the 3-bit's 48K peak too
+        (32.0, 20.1, 65536),
+        (32.0, 19.8, 49152),
+        (32.0, 19.0, 49152),  # below the 3-bit's 48K peak too
         (48.0, 12.0, 131072),  # the 4-bit plans keep their window
         (24.0, None, 65536),  # no limit reported: the table's window
     ],
