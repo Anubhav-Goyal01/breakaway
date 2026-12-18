@@ -392,10 +392,10 @@ def machine_check(system: str, arch: str, memory: float) -> tuple[str | None, st
             f"breakaway runs on Apple Silicon Macs only (this is {system} on {arch}). "
             "It uses Apple's MLX, which needs an M-series chip."
         ), None
-    if memory < 24:
+    if memory < 32:
         return (
-            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 24 GB: "
-            "the 2-bit model alone is 13.5 GB."
+            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 32 GB: "
+            "the 3-bit model alone is 17.3 GB."
         ), None
     return None, LOW_MEMORY if memory < 48 else None
 

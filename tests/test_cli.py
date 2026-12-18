@@ -52,7 +52,7 @@ def test_only_serve_and_claude_pass_options_on():
 
 
 REFUSED_16 = (
-    "This Mac has 16 GB of memory. breakaway needs a Mac with at least 24 GB: the 2-bit model alone is 13.5 GB."
+    "This Mac has 16 GB of memory. breakaway needs a Mac with at least 32 GB: the 3-bit model alone is 17.3 GB."
 )
 WARNED = (
     "breakaway has been tested on 48 GB Macs. It may run slower on this one, "
@@ -68,7 +68,7 @@ WARNED = (
         ("Darwin", "x86_64", 64.0, "Apple Silicon Macs only (this is Darwin on x86_64)", None),
         ("Darwin", "arm64", 16.0, REFUSED_16, None),
         ("Darwin", "arm64", 22.0, "This Mac has 22 GB", None),
-        ("Darwin", "arm64", 24.0, None, WARNED),
+        ("Darwin", "arm64", 24.0, "This Mac has 24 GB", None),
         ("Darwin", "arm64", 32.0, None, WARNED),
         ("Darwin", "arm64", 36.0, None, WARNED),
         ("Darwin", "arm64", 48.0, None, None),
@@ -78,8 +78,8 @@ WARNED = (
 def test_setup_serve_and_claude_refuse_machines_that_cannot_run_the_model(
     monkeypatch, system, arch, memory, refused, warned
 ):
-    """Off Apple Silicon or under 24 GB, setup, serve and claude stop before any download, with why;
-    from 24 to 48 GB they warn and go on. doctor still runs, for bug reports."""
+    """Off Apple Silicon or under 32 GB, setup, serve and claude stop before any download, with why;
+    from 32 to 48 GB they warn and go on. doctor still runs, for bug reports."""
     error, warning = cli.machine_check(system, arch, memory)
     assert (error is None) == (refused is None) and (refused is None or refused in error)
     assert (warning is None) == (warned is None) and (warned is None or warned in warning)
@@ -695,7 +695,6 @@ def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "memory, source, window, output, extra",
     [
-        (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, 8000, list(SMALL)),
         (32.0, "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq", 65536, 8000, list(SMALL)),
         (36.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 65536, 8000, []),
         (48.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, 16000, []),
