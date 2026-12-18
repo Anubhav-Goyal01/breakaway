@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import functools
 import http.client
 import json
 import os
@@ -21,16 +22,21 @@ STATE = Path.home() / ".breakaway"
 MODEL_DIR = Path(os.environ.get("BREAKAWAY_MODEL_DIR", STATE / "qwen4"))
 REPO = "Anubhav-Goyal01/breakaway"
 ISSUES = f"https://github.com/{REPO}/issues/new"
-# Small Macs: one conversation at a time, the n-gram tables read from the file.
-SMALL = ("--slots", "1", "--tables", "file")
+# Small Macs: one conversation at a time, the n-gram tables read from the file, two prompt snapshots, the draft head
+# on the main lm_head and few freed buffers kept.
+SMALL = ("--slots", "1", "--tables", "file", "--snapshots", "2", "--draft-lm-head-bits", "0", "--cache-limit-gb", "0.1")
 # By Mac size (GB as macOS counts it): the model's bits, its context length and the server's other options. Each is
 # the largest window that size held through Claude Code sessions with memory to spare.
 PLANS = (
     (48, 4, 131072, ()),
     (36, 4, 65536, ()),
-    (32, 3, 65536, (*SMALL, "--snapshots", "2", "--draft-lm-head-bits", "0", "--cache-limit-gb", "0.1")),
+    (32, 3, 65536, SMALL),
     (24, 2, 65536, SMALL),
 )
+# Small Macs' windows by the GPU memory macOS lets MLX use: MLX's measured peak (GiB) on a prompt filling each window,
+# largest first. A window is used when that limit is a GiB above its peak; below every one, the smallest window.
+WINDOW_PEAKS = {3: ((65536, 19.87),), 2: ((65536, 16.10), (57344, 15.70), (49152, 15.27))}
+SMALLEST_WINDOW = 49152
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen4",
@@ -64,7 +70,22 @@ def plan(memory: float, model_dir: Path | None = None) -> tuple[int, int, tuple[
     on_disk = prepared_bits(model_dir)
     if on_disk and on_disk > mine[1]:
         mine = next(p for p in reversed(PLANS) if p[1] == on_disk)
-    return mine[1:]
+    bits, context, options = mine[1:]
+    limit = gpu_limit()
+    if bits in WINDOW_PEAKS and limit:
+        context = next((w for w, peak in WINDOW_PEAKS[bits] if limit >= (peak + 1) * 2**30), SMALLEST_WINDOW)
+    return bits, context, options
+
+
+@functools.cache
+def gpu_limit() -> int | None:
+    """The GPU memory macOS lets MLX use, in bytes; None where MLX doesn't report it."""
+    try:
+        import mlx.core as mx
+
+        return mx.device_info().get("max_recommended_working_set_size") or None
+    except (ImportError, RuntimeError):
+        return None
 
 
 def tested_env(memory: float, model_dir: Path | None = None) -> dict:

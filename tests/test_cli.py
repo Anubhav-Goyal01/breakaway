@@ -3,6 +3,13 @@ import sys
 import pytest
 
 from breakaway import cli
+from breakaway.cli import SMALL
+
+
+@pytest.fixture(autouse=True)
+def no_gpu_limit(monkeypatch):
+    """Plans as the table has them, whatever GPU this machine has."""
+    monkeypatch.setattr(cli, "gpu_limit", lambda: None)
 
 
 def test_claude_gets_the_tested_settings_under_the_users_own(monkeypatch):
@@ -688,25 +695,8 @@ def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "memory, source, window, output, extra",
     [
-        (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, 8000, ["--slots", "1", "--tables", "file"]),
-        (
-            32.0,
-            "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq",
-            65536,
-            8000,
-            [
-                "--slots",
-                "1",
-                "--tables",
-                "file",
-                "--snapshots",
-                "2",
-                "--draft-lm-head-bits",
-                "0",
-                "--cache-limit-gb",
-                "0.1",
-            ],
-        ),
+        (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, 8000, list(SMALL)),
+        (32.0, "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq", 65536, 8000, list(SMALL)),
         (36.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 65536, 8000, []),
         (48.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, 16000, []),
         (128.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, 16000, []),
@@ -731,6 +721,26 @@ def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, me
     # What the user passes wins over the plan.
     argv = cli.server_argv(model, False, ["--max-len=32768", "--slots", "3"], memory)
     assert "--slots" not in argv[1:-2] and argv.count("--max-len=32768") == 1 and "--max-len" not in argv
+
+
+@pytest.mark.parametrize(
+    "memory, limit_gib, window",
+    [
+        (24.0, 17.76, 65536),  # a 24 GB M4 Pro's reported limit
+        (24.0, 17.0, 57344),
+        (24.0, 16.5, 49152),
+        (24.0, 12.0, 49152),  # below every measured peak: the smallest window
+        (32.0, 24.0, 65536),
+        (32.0, 20.5, 49152),
+        (48.0, 12.0, 131072),  # the 4-bit plans keep their window
+        (24.0, None, 65536),  # no limit reported: the table's window
+    ],
+)
+def test_a_small_macs_window_follows_the_gpu_memory_mlx_may_use(monkeypatch, memory, limit_gib, window):
+    """A window is used only when MLX's limit is a GiB above the model's measured peak at that window."""
+    monkeypatch.setattr(cli, "gpu_limit", lambda: limit_gib and int(limit_gib * 2**30))
+    assert cli.plan(memory)[1] == window
+    assert cli.tested_env(memory)["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == str(window)
 
 
 def test_a_model_set_up_for_a_bigger_mac_is_set_up_again(monkeypatch, tmp_path, capsys):
