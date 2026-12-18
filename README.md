@@ -107,8 +107,9 @@ Unless you set them in your shell, or with your own `--settings` for `breakaway 
   a subagent that asks for sonnet or opus sends a Claude model name, and Claude Code sizes its
   context for that model instead of for this server.
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, the server's context length: 128K tokens on 48 GB and up, 64K
-  below that, or 48K when macOS gives the GPU less memory. `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is 16000
-  with 128K and 8000 with 64K, so Claude Code doesn't compact too early.
+  below that, or 48K when macOS gives the GPU less memory than these Macs usually get.
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is 16000 with 128K and 8000 below that, so Claude Code
+  doesn't compact too early.
 - `CLAUDE_CODE_EFFORT_LEVEL=low` and `CLAUDE_CODE_SUBAGENT_EFFORT=low`. At higher effort the model
   thinks longer, so each turn takes longer. My Claude Code sessions ran at low effort.
 - `ENABLE_TOOL_SEARCH=false`. The server reads every tool's description up front, so Claude Code's
