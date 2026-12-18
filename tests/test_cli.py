@@ -689,7 +689,7 @@ def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
     "memory, source, window, extra",
     [
         (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, ["--slots", "1", "--tables", "file"]),
-        (32.0, "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq", 98304, ["--slots", "1", "--tables", "file"]),
+        (32.0, "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq", 98304, ["--slots", "1", "--tables", "file", "--snapshots", "2"]),
         (36.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 65536, []),
         (48.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, []),
         (128.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, []),

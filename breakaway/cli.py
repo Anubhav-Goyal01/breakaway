@@ -26,7 +26,7 @@ ISSUES = f"https://github.com/{REPO}/issues/new"
 PLANS = (
     (48, 4, 131072, ()),
     (36, 4, 65536, ()),
-    (32, 3, 98304, ("--slots", "1", "--tables", "file")),
+    (32, 3, 98304, ("--slots", "1", "--tables", "file", "--snapshots", "2")),
     (24, 2, 65536, ("--slots", "1", "--tables", "file")),
 )
 CLAUDE_ENV = {
