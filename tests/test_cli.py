@@ -686,16 +686,33 @@ def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "memory, source, window, extra",
+    "memory, source, window, output, extra",
     [
-        (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, ["--slots", "1", "--tables", "file"]),
-        (32.0, "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq", 98304, ["--slots", "1", "--tables", "file", "--snapshots", "2"]),
-        (36.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 65536, []),
-        (48.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, []),
-        (128.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, []),
+        (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, 8000, ["--slots", "1", "--tables", "file"]),
+        (
+            32.0,
+            "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq",
+            65536,
+            8000,
+            [
+                "--slots",
+                "1",
+                "--tables",
+                "file",
+                "--snapshots",
+                "2",
+                "--draft-lm-head-bits",
+                "0",
+                "--cache-limit-gb",
+                "0.1",
+            ],
+        ),
+        (36.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 65536, 8000, []),
+        (48.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, 16000, []),
+        (128.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, 16000, []),
     ],
 )
-def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, memory, source, window, extra):
+def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, memory, source, window, output, extra):
     """setup fetches the file the Mac's memory holds; the server and Claude Code get the window it held."""
     from breakaway import prepare
 
@@ -709,7 +726,8 @@ def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, me
     _cached_copy(model)
     argv = cli.server_argv(model, False, ["--port", "8081"], memory)
     assert argv == [str(model), "--max-len", str(window), *extra, "--port", "8081"]
-    assert cli.pinned_settings(8081)["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == str(window)
+    env = cli.pinned_settings(8081)["env"]
+    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == str(window) and env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == str(output)
     # What the user passes wins over the plan.
     argv = cli.server_argv(model, False, ["--max-len=32768", "--slots", "3"], memory)
     assert "--slots" not in argv[1:-2] and argv.count("--max-len=32768") == 1 and "--max-len" not in argv

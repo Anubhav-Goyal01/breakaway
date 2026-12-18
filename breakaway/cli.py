@@ -21,13 +21,15 @@ STATE = Path.home() / ".breakaway"
 MODEL_DIR = Path(os.environ.get("BREAKAWAY_MODEL_DIR", STATE / "qwen4"))
 REPO = "Anubhav-Goyal01/breakaway"
 ISSUES = f"https://github.com/{REPO}/issues/new"
+# Small Macs: one conversation at a time, the n-gram tables read from the file.
+SMALL = ("--slots", "1", "--tables", "file")
 # By Mac size (GB as macOS counts it): the model's bits, its context length and the server's other options. Each is
 # the largest window that size held through Claude Code sessions with memory to spare.
 PLANS = (
     (48, 4, 131072, ()),
     (36, 4, 65536, ()),
-    (32, 3, 98304, ("--slots", "1", "--tables", "file", "--snapshots", "2")),
-    (24, 2, 65536, ("--slots", "1", "--tables", "file")),
+    (32, 3, 65536, (*SMALL, "--snapshots", "2", "--draft-lm-head-bits", "0", "--cache-limit-gb", "0.1")),
+    (24, 2, 65536, SMALL),
 )
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",
@@ -66,7 +68,10 @@ def plan(memory: float, model_dir: Path | None = None) -> tuple[int, int, tuple[
 
 
 def tested_env(memory: float, model_dir: Path | None = None) -> dict:
-    return {**CLAUDE_ENV, "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(plan(memory, model_dir)[1])}
+    context = plan(memory, model_dir)[1]
+    # In a 64K window, 16,000 tokens kept for the reply would start compaction near 46K.
+    output = CLAUDE_ENV["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] if context > 65536 else "8000"
+    return {**CLAUDE_ENV, "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(context), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": output}
 
 
 def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> list[str]:
