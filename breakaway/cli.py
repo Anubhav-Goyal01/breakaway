@@ -106,7 +106,7 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
         sys.exit(f"no model in {home_relative(model_dir)}: run `breakaway setup` first")
     bits, context, options = plan(memory, model_dir)
     if bits > plan(memory)[0]:
-        print(f"this Mac runs the {plan(memory)[0]}-bit model: `breakaway setup` sets it up", file=sys.stderr)
+        sys.exit("This model is too big for this Mac. Run `breakaway setup` to get the one for your Mac.")
     if bits in WINDOW_PEAKS and (limit := gpu_limit()) and not measured_window(bits, limit):
         print(
             f"macOS lets the GPU use {limit / 2**30:.1f} GiB, less than any window was tested with: "

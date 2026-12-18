@@ -749,8 +749,8 @@ def test_a_small_macs_window_follows_the_gpu_memory_mlx_may_use(monkeypatch, mem
 
 
 def test_a_model_set_up_for_a_bigger_mac_is_set_up_again(monkeypatch, tmp_path, capsys):
-    """The 4-bit set up on a 32 GB Mac doesn't fit its plan: serve says how to replace it and runs it as tested
-    meanwhile, and setup replaces it. A model from the user's own folder is left alone."""
+    """The 4-bit set up on a 32 GB Mac doesn't fit its GPU memory at any window: serve refuses it and says how to
+    replace it, and setup replaces it. A model from the user's own folder is left alone."""
     from breakaway import prepare
 
     monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 32.0))
@@ -760,11 +760,10 @@ def test_a_model_set_up_for_a_bigger_mac_is_set_up_again(monkeypatch, tmp_path, 
     model = tmp_path / "qwen4"
     _cached_copy(model)
     (model / prepare.PREPARED).write_text(f"{prepare.REPO} {prepare.REVISION}\n")
-    argv = cli.server_argv(model, True, [], 32.0)
-    assert "`breakaway setup` sets it up" in capsys.readouterr().err
-    # Until then it runs as tested on the smallest Mac for the 4-bit, and Claude Code's window matches.
-    assert argv[3:5] == ["--max-len", "65536"] and "--tables" not in argv
-    assert cli.pinned_settings(8080, model_dir=model)["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
+    for memory in (24.0, 32.0):
+        with pytest.raises(SystemExit, match="too big for this Mac. Run `breakaway setup`"):
+            cli.server_argv(model, True, [], memory)
+    assert cli.server_argv(model, True, [], 36.0)[3:5] == ["--max-len", "65536"]
     cli.main(["--model-dir", str(model), "setup"])
     assert got == ["Thuul/Qwen4-35B-A3B-mlx-3bit-dwq"]
     (model / prepare.PREPARED).write_text("")  # marked before sources were recorded: that was the 4-bit
