@@ -17,8 +17,9 @@ breakaway claude    # opens Claude Code on it
 It needs an Apple Silicon Mac with at least 24 GB of memory. `setup` picks the model for your Mac:
 the 4-bit on 36 GB and up, a 3-bit on 32 GB, a 2-bit on 24 GB. The smaller files were tested on a
 48 GB Mac: their memory was measured against what a 24 or 32 GB Mac lets the GPU use, and each was
-run in a Claude Code session. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on
-macOS 27.2.
+run in a Claude Code session. On a 24 GB Mac the 2-bit model is slower and writes longer replies,
+so turns that use subagents take a while. This is an early release, tested on one Mac: an M5 Pro
+with 48 GB, on macOS 27.2.
 Chips before the M5 haven't been tested on real hardware (see Known issues).
 
 <picture>
