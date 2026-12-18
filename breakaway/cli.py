@@ -107,13 +107,18 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
     bits, context, options = plan(memory, model_dir)
     if bits > plan(memory)[0]:
         sys.exit("This model is too big for this Mac. Run `breakaway setup` to get the one for your Mac.")
-    if bits in WINDOW_PEAKS and (limit := gpu_limit()) and not measured_window(bits, limit):
+    given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
+    if (
+        "--max-len" not in given
+        and bits in WINDOW_PEAKS
+        and (limit := gpu_limit())
+        and not measured_window(bits, limit)
+    ):
         print(
             f"macOS lets the GPU use {limit / 2**30:.1f} GiB, less than any window was tested with: "
             f"serving {context // 1024}K tokens",
             file=sys.stderr,
         )
-    given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
     defaults = ["--max-len", str(context), *options]
     plan_args = [a for flag, value in zip(defaults[::2], defaults[1::2]) if flag not in given for a in (flag, value)]
     head = ["--mtp", str(model_dir / "model-mtp.safetensors")] if mtp else []
@@ -443,14 +448,17 @@ def doctor(args) -> None:
         "free disk": f"{disk:.0f} GB",
         "Claude Code": home_relative(shutil.which("claude") or "not found"),
     }
-    if system == "Darwin":
+    error, warning = machine_check(system, arch, memory)
+    if not error:
         bits, context, _ = plan(memory, args.model_dir)
         limit = gpu_limit()
         facts["GPU memory"] = f"{limit / 2**30:.1f} GiB for MLX" if limit else "not reported"
-        facts["plan"] = f"{bits}-bit model, {context // 1024}K tokens"
+        too_big = bits > plan(memory)[0]
+        facts["plan"] = (
+            "the model is too big for this Mac" if too_big else f"{bits}-bit model, {context // 1024}K tokens"
+        )
     for name, value in facts.items():
         print(f"{name:12} {value}")
-    error, warning = machine_check(system, arch, memory)
     if error or warning:
         print(f"\n{error or warning}")
     print(f"\n{report(mac=facts['Mac'])}")

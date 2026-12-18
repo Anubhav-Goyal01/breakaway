@@ -861,3 +861,29 @@ def test_the_gpu_limit_is_what_mlx_reports(monkeypatch, info, limit):
         assert REAL_GPU_LIMIT() == limit
     finally:
         REAL_GPU_LIMIT.cache_clear()
+
+
+def test_doctor_gives_no_plan_where_serve_would_not_run_it(monkeypatch, tmp_path, capsys):
+    import types
+
+    from breakaway import prepare
+
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="Apple M4"))
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 16.0))
+    cli.main(["--model-dir", str(tmp_path / "none"), "doctor"])
+    assert "plan " not in capsys.readouterr().out
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / prepare.PREPARED).write_text(f"{prepare.REPO} {prepare.REVISION}\n")
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 32.0))
+    cli.main(["--model-dir", str(model), "doctor"])
+    assert "plan         the model is too big for this Mac" in capsys.readouterr().out
+
+
+def test_the_window_notice_is_left_out_when_the_user_sets_the_window(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "gpu_limit", lambda: 12 * 2**30)
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    cli.server_argv(model, False, ["--max-len", "16384"], 24.0)
+    assert "macOS lets the GPU use" not in capsys.readouterr().err
