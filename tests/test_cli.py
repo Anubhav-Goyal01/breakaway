@@ -827,7 +827,7 @@ def test_a_window_below_every_tested_one_is_said_once(monkeypatch, tmp_path, cap
     monkeypatch.setattr(cli, "gpu_limit", lambda: 12 * 2**30)
     model = tmp_path / "qwen4"
     model.mkdir()
-    (model / "config.json").write_text("{}")
+    (model / "config.json").write_text('{"quantization": {"bits": 2, "group_size": 64}}')
     cli.server_argv(model, False, [], 24.0)
     assert capsys.readouterr().err.count("macOS lets the GPU use 12.0 GiB") == 1
     monkeypatch.setattr(cli, "gpu_limit", lambda: int(17.76 * 2**30))
@@ -884,6 +884,35 @@ def test_the_window_notice_is_left_out_when_the_user_sets_the_window(monkeypatch
     monkeypatch.setattr(cli, "gpu_limit", lambda: 12 * 2**30)
     model = tmp_path / "qwen4"
     model.mkdir()
-    (model / "config.json").write_text("{}")
+    (model / "config.json").write_text('{"quantization": {"bits": 2, "group_size": 64}}')
     cli.server_argv(model, False, ["--max-len", "16384"], 24.0)
     assert "macOS lets the GPU use" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "quantization, memory, refused",
+    [
+        ({"bits": 4, "group_size": 64}, 32.0, True),
+        ({"bits": 4, "group_size": 64}, 24.0, True),
+        ({"bits": 4, "group_size": 64}, 36.0, False),
+        ({"bits": 3, "group_size": 64}, 32.0, False),
+        ({"bits": 3, "group_size": 64}, 24.0, True),
+        ({"bits": 2, "group_size": 64}, 24.0, False),
+        ({"bits": 8, "group_size": 64}, 128.0, False),  # big Macs run what they're given
+        (None, 32.0, True),  # not quantized
+    ],
+)
+def test_a_model_from_the_users_own_folder_is_sized_by_its_config(monkeypatch, tmp_path, quantization, memory, refused):
+    import json
+
+    from breakaway import prepare
+
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"quantization": quantization} if quantization else {}))
+    (model / prepare.PREPARED).write_text("/Users/me/my-qwen4\n")
+    if refused:
+        with pytest.raises(SystemExit, match="too big for this Mac"):
+            cli.server_argv(model, False, [], memory)
+    else:
+        cli.server_argv(model, False, [], memory)

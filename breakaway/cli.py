@@ -64,6 +64,22 @@ def prepared_bits(model_dir: Path | None) -> int | None:
     return next((bits for bits, (repo, _) in SOURCES.items() if repo == source), None)
 
 
+def config_bits(model_dir: Path) -> int | None:
+    """The bits its config.json gives the model in model_dir (16 when it isn't quantized); None without one."""
+    try:
+        config = json.loads((model_dir / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    quantization = config.get("quantization") or config.get("quantization_config") or {}
+    return quantization.get("bits", 16)
+
+
+def too_big(memory: float, model_dir: Path) -> bool:
+    """Whether the model in model_dir has more bits than a Mac this small runs: setup's mark, else its config."""
+    on_disk = prepared_bits(model_dir) or config_bits(model_dir) or 0
+    return memory < PLANS[0][0] and on_disk > plan(memory)[0]
+
+
 def plan(memory: float, model_dir: Path | None = None) -> tuple[int, int, tuple[str, ...]]:
     """The bits, context length and server options for a Mac with this much memory. A model set up for a bigger
     Mac gets the plan of the smallest Mac its file was tested on."""
@@ -105,7 +121,7 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
     if not (model_dir / "config.json").exists():
         sys.exit(f"no model in {home_relative(model_dir)}: run `breakaway setup` first")
     bits, context, options = plan(memory, model_dir)
-    if bits > plan(memory)[0]:
+    if too_big(memory, model_dir):
         sys.exit("This model is too big for this Mac. Run `breakaway setup` to get the one for your Mac.")
     given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
     if (
@@ -453,9 +469,10 @@ def doctor(args) -> None:
         bits, context, _ = plan(memory, args.model_dir)
         limit = gpu_limit()
         facts["GPU memory"] = f"{limit / 2**30:.1f} GiB for MLX" if limit else "not reported"
-        too_big = bits > plan(memory)[0]
         facts["plan"] = (
-            "the model is too big for this Mac" if too_big else f"{bits}-bit model, {context // 1024}K tokens"
+            "the model is too big for this Mac"
+            if too_big(memory, args.model_dir)
+            else f"{bits}-bit model, {context // 1024}K tokens"
         )
     for name, value in facts.items():
         print(f"{name:12} {value}")
