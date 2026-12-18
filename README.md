@@ -10,14 +10,15 @@ Recorded at real speed, with the server already running.
 
 ```sh
 uv tool install breakaway
-breakaway setup     # downloads the model, 29 to 34.5 GB by Mac size
+breakaway setup     # downloads the model, 25 to 34.5 GB by Mac size
 breakaway claude    # opens Claude Code on it
 ```
 
-It needs an Apple Silicon Mac with at least 32 GB of memory. `setup` picks the model for your Mac:
-the 4-bit on 36 GB and up, a 3-bit on 32 GB. The 3-bit was tested on a 48 GB Mac: its memory was
-measured against what a 32 GB Mac lets the GPU use, and it ran a full Claude Code session. This is
-an early release, tested on one Mac: an M5 Pro with 48 GB, on macOS 27.2.
+It needs an Apple Silicon Mac with at least 24 GB of memory. `setup` picks the model for your Mac:
+the 4-bit on 36 GB and up, a 3-bit on 32 GB, a 2-bit on 24 GB. The smaller files were tested on a
+48 GB Mac: their memory was measured against what a 24 or 32 GB Mac lets the GPU use, and each was
+run in a Claude Code session. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on
+macOS 27.2.
 Chips before the M5 haven't been tested on real hardware (see Known issues).
 
 <picture>
@@ -71,7 +72,7 @@ Hugging Face cache in your home folder first, so that disk needs the 34.5 GB too
 
 MLX needs an Apple Silicon Mac with macOS 14 or later, so on an Intel Mac or an older macOS the
 install itself fails. breakaway has only been tested on macOS 27.2. On any other machine, or a Mac
-with less than 32 GB, `setup`, `serve` and `claude` stop with a message before anything is
+with less than 24 GB, `setup`, `serve` and `claude` stop with a message before anything is
 downloaded. Under 48 GB they run with a warning: they may run slower, and the first reply can take
 a minute or more to start.
 
