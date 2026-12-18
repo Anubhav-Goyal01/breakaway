@@ -176,3 +176,29 @@ def test_the_head_has_a_row_for_every_kept_token_but_the_last(depth, n, close):
     assert tokens == [(4 + i) % 11 for i in range(n)]
     assert cache.position == 3 + n - 1
     assert head_cache.position == cache.position - 1
+
+
+def test_the_first_round_runs_without_copying_the_cache():
+    """A rollback mark holds the cache's arrays, and MLX copies an array it writes while another reference holds
+    it. The first round must not run while one is held: at 64K rows that copy was 1.6 GiB."""
+    import breakaway.speculative as sp
+    from breakaway.models.qwen4 import Options, build
+    from breakaway.models.qwen4.config import Qwen4Config
+    from breakaway.models.qwen4.mtp import Qwen4MTP
+
+    from .test_ngram import _TINY_DEFAULTS
+
+    c = Qwen4Config(**{**_TINY_DEFAULTS, "layer_types": ("full_attention",) * 2, "ple_layer_ids": ()})
+    m = build(c, Options(use_kernels=False))
+    h = Qwen4MTP(m)
+    cache, head_cache = m.make_cache(65536), h.make_cache(65536)
+    m.grow(cache, 65536)
+    prompt = mx.random.randint(0, c.vocab_size, (1, 256))
+    _, pending = sp.feed(m, h, prompt[:, :-1], cache, head_cache)
+    mx.eval(pending, cache.arrays(), head_cache.arrays())
+    size = sum(a.nbytes for a in cache.arrays())
+    mx.reset_peak_memory()
+    before = mx.get_active_memory()
+    stream = sp.speculative_greedy_stream(m, h, prompt[:, -1:], cache, head_cache, n=8, pending=pending)
+    assert len(list(stream)) == 8
+    assert mx.get_peak_memory() - before < size / 2

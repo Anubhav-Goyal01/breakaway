@@ -263,15 +263,12 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         _back(cache, mark[0])
         _back(head_cache, mark[1])
 
-    mark = _mark(cache), _mark(head_cache)
+    # t goes out before the first round is built: a rollback mark held while that round ran would make its first
+    # write copy every cache array.
+    yield t.item()
     cur = round_(t, pending, t, next_keys())
     cur.fill()
     mx.async_eval(cur.wait)
-    try:
-        yield t.item()
-    except GeneratorExit:
-        back(mark)
-        raise
     emitted = 1
     while True:
         mark = nxt = None
