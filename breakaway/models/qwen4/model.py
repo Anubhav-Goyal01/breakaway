@@ -64,6 +64,8 @@ class Qwen4Options:
 # Up to this many rows a stacked product equals the separate products bit for bit. Past it MLX
 # picks another kernel for the wider product.
 _STACKED_ROWS = 3
+# Prompt rows the indexer scores at once: its float32 scores take 16 bytes a row for every 4 past tokens.
+SCORE_ROWS = 256
 
 
 def _stacked_product(module, name: str, x: mx.array, like):
@@ -293,11 +295,21 @@ class Indexer(nn.Module):
 
         n_complete = mx.broadcast_to((offset + 1 + mx.arange(S)) // r, (B, S))
         all_visible = offset + 1 >= n_blocks * r
-        scores = self._block_scores(q, block_keys)
         cols = mx.arange(n_blocks)
-        if not all_visible:
-            scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
-        return self._select(scores, cols, n_complete, kv_len - S + mx.arange(S)[:, None], kv_len - 1)
+        # The scores are heads x rows x blocks in float32, so a long prompt scores a few rows at a time.
+        picks = []
+        for i in range(0, S, SCORE_ROWS):
+            j = min(i + SCORE_ROWS, S)
+            scores = self._block_scores(q[:, :, i:j], block_keys)
+            if not all_visible:
+                scores = mx.where(cols < n_complete[:, i:j, None], scores, -mx.inf)
+            last_visible = kv_len - S + mx.arange(i, j)[:, None]
+            picks.append(self._select(scores, cols, n_complete[:, i:j], last_visible, kv_len - 1))
+            if S > SCORE_ROWS:
+                mx.eval(picks[-1])  # one part's scores at a time: left lazy, every part's would be alive at once
+        if len(picks) == 1:
+            return picks[0]
+        return tuple(mx.concatenate(part, axis=1) for part in zip(*picks))
 
     def _select(self, scores, cols, n_complete, last_visible, last_row):
         """Top budget / r blocks, then the query's own unfinished block, as token positions."""
