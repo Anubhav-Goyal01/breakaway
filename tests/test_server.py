@@ -434,7 +434,7 @@ def server(qwen4, head, qwen4_path):
         snapshots=8,
         verbose=False,
         think_budget=0,
-        think_budget_after_tool=0,
+        after_tool_think_budget=0,
         default_effort=None,
         api_key=None,
         log=None,
@@ -1077,7 +1077,7 @@ def test_a_request_answering_tool_calls_gets_the_after_tool_budget():
 
     def budget(req, after_tool, cap, after_cap):
         h = Handler.__new__(Handler)
-        h.server = SimpleNamespace(config=ServerConfig(think_budget=cap, think_budget_after_tool=after_cap))
+        h.server = SimpleNamespace(config=ServerConfig(think_budget=cap, after_tool_think_budget=after_cap))
         return h._think_budget(req, after_tool)
 
     assert budget(None, True, 2048, 512) == 512
@@ -1306,7 +1306,7 @@ def _fake_server(qwen4_path, engine):
         snapshots=8,
         verbose=False,
         think_budget=0,
-        think_budget_after_tool=0,
+        after_tool_think_budget=0,
         default_effort=None,
         api_key=None,
         log=None,
@@ -1364,6 +1364,62 @@ def _status(srv, headers, body=b"{}"):
     conn = http.client.HTTPConnection(*srv.server_address, timeout=10)
     conn.request("POST", "/v1/none", body, {"content-type": "application/json", **headers})
     return conn.getresponse().status
+
+
+def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch):
+    """From serve()'s options to the job the engine gets, which is asked to hold room for the thinking."""
+    from types import SimpleNamespace
+
+    from breakaway import server
+
+    special = {"<think>": 1, "</think>": 2, "<|im_start|>": 3}
+    chat = SimpleNamespace(
+        special=special, eos={0}, defaults={}, think_close=[2], encode=lambda messages, **options: [3, 1]
+    )
+    reserved = []
+
+    class Engine:
+        def start(self, ids, n, sampling, seed, pin, reserve, cancel):
+            reserved.append(reserve)
+            raise RuntimeError("no model here")
+
+    monkeypatch.setattr(server, "ChatFormat", lambda path: chat)
+    args = argparse.Namespace(
+        model_dir="none",
+        host="127.0.0.1",
+        port=0,
+        max_len=8192,
+        verbose=False,
+        think_budget=2048,
+        after_tool_think_budget=512,
+        default_effort=None,
+        api_key=None,
+        log=None,
+    )
+    srv = server.serve(args, make_engine=Engine)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ask = {"role": "user", "content": "look at a.py"}
+    call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}
+    result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x = 1"}]}
+    try:
+        for messages in ([ask], [ask, call, result]):
+            body = json.dumps({"model": "m", "max_tokens": 4096, "messages": messages}).encode()
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1/messages"
+            request = urllib.request.Request(url, body, {"content-type": "application/json"})
+            with pytest.raises(urllib.error.HTTPError):
+                urllib.request.urlopen(request, timeout=10)
+    finally:
+        server.stop(srv)
+    assert [r - 2048 for r in reserved] == [2048, 512]
+
+
+@pytest.mark.parametrize("flag", ["--think-budget", "--after-tool-think-budget"])
+def test_a_negative_thinking_budget_is_refused(flag, capsys):
+    from breakaway.server import main
+
+    with pytest.raises(SystemExit) as e:
+        main(["models/none", f"{flag}=-1"])
+    assert e.value.code == 2 and "expected 0 or more" in capsys.readouterr().err
 
 
 def test_a_web_page_reaching_the_server_by_another_name_is_refused():

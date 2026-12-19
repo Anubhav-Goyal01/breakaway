@@ -321,9 +321,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _think_budget(self, requested, after_tool: bool = False):
         """Thinking tokens before the server closes the thinking: the request's budget or the server's
-        (--think-budget-after-tool when the request answers tool calls and that is set, else --think-budget)."""
+        (--after-tool-think-budget when the request answers tool calls and that is set, else --think-budget)."""
         config = self.server.config
-        cap = (after_tool and config.think_budget_after_tool) or config.think_budget or None
+        cap = (after_tool and config.after_tool_think_budget) or config.think_budget or None
         given = [b for b in (requested, cap) if b]
         return min(given) if given else None
 
@@ -556,7 +556,7 @@ class ServerConfig:
     think_budget: int = 0  # 0: no budget
     default_effort: str | None = None
     api_key: str | None = None
-    think_budget_after_tool: int = 0  # 0: think_budget
+    after_tool_think_budget: int = 0  # 0: think_budget
 
 
 class Server(ThreadingHTTPServer):
@@ -587,7 +587,7 @@ def serve(args, make_engine=None) -> Server:
         args.think_budget,
         args.default_effort,
         args.api_key,
-        args.think_budget_after_tool,
+        args.after_tool_think_budget,
     )
     return Server((args.host, args.port), config, chat, jobs, thread, open(args.log, "a") if args.log else None)
 
@@ -616,6 +616,12 @@ def port_free(host: str, port: int) -> bool:
                 return False
             raise
     return True
+
+
+def at_least_zero(text: str) -> int:
+    if (n := int(text)) < 0:
+        raise argparse.ArgumentTypeError(f"expected 0 or more, not {n}")
+    return n
 
 
 def main(argv=None, from_cli: bool = False):
@@ -680,14 +686,14 @@ def main(argv=None, from_cli: bool = False):
     )
     p.add_argument(
         "--think-budget",
-        type=int,
+        type=at_least_zero,
         default=6144,
         help="thinking tokens after which the server closes the thinking itself and the model answers "
         "(a request's thinking.budget_tokens can lower it; 0: no budget)",
     )
     p.add_argument(
-        "--think-budget-after-tool",
-        type=int,
+        "--after-tool-think-budget",
+        type=at_least_zero,
         default=0,
         help="the thinking budget for requests whose last user message is tool results alone "
         "(0: --think-budget for those too)",
