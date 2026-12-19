@@ -261,7 +261,8 @@ on in its model settings.
 ## Known issues
 
 - On agent tasks the model sometimes thinks for 10,000 tokens or more. By default the server ends
-  thinking after 6,144 tokens. Change that with `--think-budget` (0 turns the limit off).
+  thinking after 6,144 tokens, or 2,048 on 24 GB Macs. Change that with `--think-budget` (0 turns
+  the limit off).
 - At 32K tokens of context, greedy output with speculative decoding can differ from greedy output
   without it. The two paths round differently, so a near tie between two tokens can go either way.
 - Four quality tests in `tests/test_quality.py` are marked as expected failures. In each, the
