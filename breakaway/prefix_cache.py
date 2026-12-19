@@ -358,12 +358,22 @@ def fits(working_set: int, model_bytes: int, cache_bytes: int) -> bool:
     return model_bytes + cache_bytes + MARGIN <= working_set
 
 
+def cache_bytes(model, slots: int, rows: int, snapshots: int) -> int:
+    """What `slots` slots take with `rows` cache rows in all, for a model or draft head built without weights."""
+    from breakaway.runtime import Cache
+
+    one, two = (sum(a.nbytes for a in Cache(n, model.new_states(n)).arrays()) for n in (1, 2))
+    per_row, fixed = two - one, 2 * one - two
+    # A slot keeps its live state, the empty one, the pinned one and the snapshots.
+    return rows * per_row + fixed * slots * (snapshots + 3)
+
+
 def load_engine(args) -> PrefixCache:
     import mlx.core as mx
 
     from breakaway.load import load
     from breakaway.models import package_for
-    from breakaway.runtime import Cache
+    from breakaway.models.qwen4.mtp import Qwen4MTP, load_mtp
 
     # Unlimited, MLX keeps gigabytes of freed buffers the rest of the machine cannot use.
     mx.set_cache_limit(int(args.cache_limit_gb * (1 << 30)))
@@ -371,12 +381,11 @@ def load_engine(args) -> PrefixCache:
     package = package_for(path)
     # Sized on a model built without weights: arrays that are never evaluated take no memory.
     probe = package.build(package.Config.from_file(path / "config.json"))
-    one, two = (sum(a.nbytes for a in Cache(n, probe.new_states(n)).arrays()) for n in (1, 2))
-    per_row, fixed = two - one, 2 * one - two
-    del probe
     lens = args.slot_lens or [args.max_len] * args.slots
     rows = min(sum(lens), args.held_cap or sum(lens))
-    cache = rows * per_row + fixed * len(lens) * (args.snapshots + 2)
+    parts = [probe, Qwen4MTP(probe)] if args.mtp else [probe]
+    cache = sum(cache_bytes(part, len(lens), rows, args.snapshots) for part in parts)
+    del probe, parts
     working_set = mx.device_info().get("max_recommended_working_set_size", 0)
     resident = args.tables == "resident"
     if args.tables == "auto":
@@ -388,8 +397,6 @@ def load_engine(args) -> PrefixCache:
         model = load(path)
     head = None
     if args.mtp:
-        from breakaway.models.qwen4.mtp import load_mtp
-
         head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
     in_use = mx.get_active_memory()  # before the engine's first cache rows, which `cache` already counts
     engine = PrefixCache(
