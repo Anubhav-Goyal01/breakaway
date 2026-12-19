@@ -25,6 +25,7 @@ class _Slot:
     empty: _Entry
     entries: list = field(default_factory=list)
     used: int = 0  # when it last served a request (PrefixCache.clock)
+    reread_at: int = 0  # PrefixCache.reread when it was last used
     max_len: int = 0  # positions its cache holds
     # The end of its first turn (the tools), 0 before one is taken.
     pin = property(lambda self: max((len(e.ids) for e in self.entries if e.pinned), default=0))
@@ -69,7 +70,8 @@ class PrefixCache:
         # back, least recently used first.
         self.held_cap = held_cap
         self.slot, self.clock, self.last = self.slots[0], 0, {}
-        self.pushed_out = deque(maxlen=8)  # (length, hash, last used) of conversations others took the slot from
+        self.pushed_out = deque(maxlen=8)  # (length, hash) of conversations that were cut back
+        self.reread = 0  # tokens such conversations had to read again when they came back
 
     def _new_slot(self, n: int) -> _Slot:
         cache = self.model.make_cache(n)
@@ -103,12 +105,15 @@ class PrefixCache:
         hit, stale, _, slot = max(scored, key=lambda x: (x[0], -x[1], x[2]))
         # Otherwise the shortest slot that fits, then the least recently used, so an unrelated
         # request leaves the conversation's slot warm.
-        lru_hit, _, _, lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
-        back = [used for n, h, used in self.pushed_out if hit < n < P and hash(tuple(ids[:n])) == h]
+        lru_hit, idle, _, lru = min(scored, key=lambda x: (x[3].max_len, x[2]))
+        back = [n for n, h in self.pushed_out if hit < n < P and hash(tuple(ids[:n])) == h]
         if back and stale > self.route_after:
-            # Agents are taking turns. This one gets the slot that was idle for longer than it was; with none, the one
-            # used last, so the others keep theirs.
-            return lru if lru.used < back[-1] else max(scored, key=lambda x: x[2])[3]
+            # Agents take turns in one slot. Moving this one costs the idle slot's conversation and the start the agents
+            # share, so it waits until the reading since that slot was used has cost twice as much.
+            self.reread += back[-1] - hit
+            if self.reread - lru.reread_at > 2 * (idle + hit - lru_hit):
+                return lru
+            return max((x for x in scored if x[0] == hit), key=lambda x: x[2])[3]
         # Leaving the slot inside its first turn, the tools, means another agent, such as a subagent with its
         # own tools: it would cut the conversation back for a start that is cheap to read again.
         if hit == 0 or (stale > self.route_after and (hit - lru_hit <= self.route_after or hit < slot.pin)):
@@ -234,9 +239,9 @@ class PrefixCache:
         mx, P = self.mx, len(ids)
         x = mx.array(ids)[None]
         self.slot = self._choose(ids, P + n + 2)  # a speculative round may feed two tokens past the last
-        used, longest = self.slot.used, max((e.ids for e in self.entries), key=len, default=())
+        longest = max((e.ids for e in self.entries), key=len, default=())
         self.clock += 1
-        self.slot.used = self.clock
+        self.slot.used, self.slot.reread_at = self.clock, self.reread
         held = len(longest)
         div = self._divergence(ids)  # before this slot's snapshots past the match go
         start = self.empty
@@ -260,7 +265,7 @@ class PrefixCache:
         self.slot.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
         self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": held - hit, **div}
         if held - hit > self.route_after:
-            self.pushed_out.append((held, hash(longest), used))
+            self.pushed_out.append((held, hash(longest)))
         truncated = self._make_room(P + (n if reserve is None else min(reserve, n)) + 2)
         if truncated:
             self.last["truncated"] = truncated
