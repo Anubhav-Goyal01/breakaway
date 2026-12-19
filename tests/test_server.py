@@ -1593,8 +1593,63 @@ def test_auto_keeps_the_tables_in_gpu_memory_only_when_everything_fits(ram_gb, r
     from breakaway.prefix_cache import fits
 
     working_set = int(ram_gb * (1 << 30) * 0.75)  # macOS recommends about 75 to 78% of RAM for the GPU
-    model, cache = 34_500_000_000 + 544_000_000, 114_688 * 25_600 + 64_536_584 * 2 * 10
+    model, cache = 34_500_000_000 + 544_000_000, 114_688 * (25_600 + 2_560) + 64_536_584 * 2 * 11
     assert fits(working_set, model, cache) is resident
+
+
+def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeypatch, tmp_path):
+    """load_engine's estimate against the arrays real slots hold: full length, all snapshots and the pinned one."""
+    from types import SimpleNamespace
+
+    import breakaway.load
+    import breakaway.models
+    from breakaway import prefix_cache
+    from breakaway.models.qwen4 import Options, build, mtp
+    from breakaway.models.qwen4.config import Qwen4Config
+
+    from .test_ngram import _TINY_DEFAULTS
+
+    model = build(Qwen4Config(**_TINY_DEFAULTS), Options(use_kernels=False))
+    head = mtp.Qwen4MTP(model)
+    package = SimpleNamespace(
+        build=lambda config: model, Config=SimpleNamespace(from_file=lambda p: None), Options=lambda **kw: None
+    )
+    estimates = []
+    monkeypatch.setattr(breakaway.models, "package_for", lambda path: package)
+    monkeypatch.setattr(breakaway.load, "load", lambda path, **kw: model)
+    monkeypatch.setattr(mtp, "load_mtp", lambda *a, **kw: head)
+    monkeypatch.setattr(prefix_cache, "fits", lambda working_set, used, cache: estimates.append(cache) or True)
+    monkeypatch.setattr(mx, "set_cache_limit", lambda n: 0)
+    monkeypatch.setattr(mx, "device_info", lambda *a: {"max_recommended_working_set_size": 1 << 40})
+    rows, slots, snapshots = model.grow_by, 2, 3
+    args = SimpleNamespace(
+        cache_limit_gb=0.5,
+        model_dir=str(tmp_path),
+        tables="file",
+        slot_lens=None,
+        max_len=rows,
+        slots=slots,
+        held_cap=0,
+        snapshots=snapshots,
+        mtp="head",
+        draft_lm_head_bits=0,
+        depth=2,
+        route_after=0,
+        log_divergence=False,
+    )
+    engine = prefix_cache.load_engine(args)
+    engine.chunk = 16
+    for first in (1, 2):  # a conversation in each slot, with more chunk ends than snapshots to keep
+        ids = [first] + [5 + i % 50 for i in range(100)]
+        stream, _ = engine.start(ids, 4, None, 0, pin=20)
+        assert len(list(stream)) == 4
+    held = 0
+    for slot in engine.slots:
+        assert slot.cache.capacity == slot.head_cache.capacity == rows
+        assert len(slot.entries) == snapshots + 1 and slot.pin == 20
+        kept = [a for e in (slot.empty, *slot.entries) for state in (e.main, e.head) for a in state.arrays]
+        held += slot.cache.nbytes + slot.head_cache.nbytes + sum({id(a): a.nbytes for a in kept}.values())
+    assert estimates == [held]
 
 
 @pytest.mark.parametrize(

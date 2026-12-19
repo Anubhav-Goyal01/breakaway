@@ -334,6 +334,60 @@ def test_another_program_on_the_port_is_not_taken_for_breakaway(monkeypatch, tmp
         ours.shutdown()
 
 
+def test_a_command_held_up_by_another_says_so(monkeypatch, tmp_path, capsys):
+    import threading
+
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    with cli.locked():
+        pass
+    assert capsys.readouterr().err == ""
+    done = threading.Event()
+
+    def second():
+        with cli.locked():
+            done.set()
+
+    with cli.locked():
+        thread = threading.Thread(target=second, daemon=True)
+        thread.start()
+        assert not done.wait(0.3)
+        out, err = capsys.readouterr()
+        assert "waiting" in err and out == ""  # `breakaway claude -p ... > file` keeps only the reply
+    assert done.wait(5)
+    thread.join()
+
+
+def test_a_command_held_up_after_its_terminal_closed_still_gets_the_lock(monkeypatch, tmp_path):
+    """It is the last session leaving: without the lock it wouldn't stop the server."""
+    import threading
+
+    class Closed:
+        def write(self, text):
+            raise OSError(5, "Input/output error")
+
+        flush = write
+
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    got = []
+
+    def leaving():
+        try:
+            with cli.locked():
+                got.append("lock")
+        except OSError as e:
+            got.append(e)
+
+    with cli.locked():
+        monkeypatch.setattr(cli.sys, "stderr", Closed())
+        monkeypatch.setattr(cli.sys, "stdout", Closed())
+        thread = threading.Thread(target=leaving, daemon=True)
+        thread.start()
+        thread.join(0.3)
+        assert got == []
+    thread.join(5)
+    assert got == ["lock"]
+
+
 def test_sessions_started_together_start_one_server(monkeypatch, tmp_path, a_48gb_mac):
     import threading
     import time
@@ -541,6 +595,38 @@ def test_closing_the_terminal_still_stops_the_server(monkeypatch, tmp_path, a_48
     with pytest.raises(SystemExit) as e:
         cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude"])
     assert e.value.code == 128 + signal.SIGHUP
+    assert stopped == [8080]
+
+
+@pytest.mark.parametrize("hung_up", [True, False])
+def test_a_second_close_signal_does_not_cut_off_stopping_the_server(
+    monkeypatch, tmp_path, a_48gb_mac, signals, hung_up
+):
+    """zsh passes the hangup on to its jobs, so closing its window sends two."""
+    import os
+    import signal
+
+    def session(argv, env):
+        if hung_up:
+            try:
+                os.kill(os.getpid(), signal.SIGHUP)
+            except SystemExit:
+                assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN  # from here on, not only once cleaning up
+                raise
+        return 0
+
+    def leave(port):
+        os.kill(os.getpid(), signal.SIGHUP)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return True
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda *a: pytest.fail("the signal was not handled"))
+    stopped = _fake_session(monkeypatch, tmp_path, session)
+    monkeypatch.setattr(cli, "leave", leave)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude"])
+    assert e.value.code == (128 + signal.SIGHUP if hung_up else 0)
     assert stopped == [8080]
 
 

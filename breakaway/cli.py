@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from breakaway import __version__
@@ -173,7 +173,12 @@ def in_use(port: int) -> str:
 def locked():
     STATE.mkdir(parents=True, exist_ok=True)
     with open(STATE / "sessions.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            with suppress(OSError):  # the terminal may be gone, and the server still has to be stopped
+                print("waiting: another breakaway command is starting or stopping the server", file=sys.stderr)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
@@ -329,14 +334,27 @@ def serve(args, rest: list[str]) -> None:
     main(server_argv(args.model_dir, not args.no_mtp, rest, machine()[2]), from_cli=True)
 
 
+CLOSING = (signal.SIGHUP, signal.SIGTERM)
+
+
+def ignore_closing() -> None:
+    for sig in CLOSING:
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def closed(signum, frame) -> None:
+    ignore_closing()  # zsh sends a second SIGHUP, which would cut off stopping the server
+    sys.exit(128 + signum)
+
+
 def claude(args, rest: list[str]) -> None:
     if not shutil.which("claude"):
         sys.exit("claude not found: install Claude Code first (https://code.claude.com)")
     # claude takes one --settings: a user's own is merged into ours, not passed beside it.
     own, rest = own_settings(rest)
     # Closing the terminal or a kill still leaves the session, and stops the server if this was the last one.
-    for sig in (signal.SIGHUP, signal.SIGTERM):
-        signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
+    for sig in CLOSING:
+        signal.signal(sig, closed)
     try:
         # Held until the server answers, so sessions started together start one server.
         with locked():
@@ -358,6 +376,7 @@ def claude(args, rest: list[str]) -> None:
             ["claude", "--settings", str(settings), *rest], env=claude_env(args.port, args.model_dir)
         )
     finally:
+        ignore_closing()
         settings.unlink(missing_ok=True)
         with locked():
             if leave(args.port):
@@ -368,7 +387,7 @@ def claude(args, rest: list[str]) -> None:
 def start_server(args) -> None:
     log = STATE / "server.log"
     argv = server_argv(args.model_dir, not args.no_mtp, ["--port", str(args.port)], machine()[2])
-    print(f"starting the server (output in {home_relative(log)})", flush=True)
+    print(f"starting the server (output in {home_relative(log)})", file=sys.stderr)
     seen = log.stat().st_size if log.exists() else 0
     # Its own session, so a Ctrl-C meant for Claude Code doesn't stop it.
     with open(log, "a") as out:
