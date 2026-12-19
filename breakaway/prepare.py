@@ -27,15 +27,12 @@ SOURCES = {
     2: ("Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", "26caa9096a5af37db5f88fe8bf23a7b21e6b6d59"),
 }
 REVISIONS = dict(SOURCES.values())
+# With Unsloth's MTP head for the 3-bit and 2-bit, whose repos have none.
+DOWNLOAD_BYTES = {SOURCES[4][0]: 34e9, SOURCES[3][0]: 30e9, SOURCES[2][0]: 26e9}
 HEAD = ("config.json", "model-mtp.safetensors")  # what a checkpoint without an MTP head takes from Unsloth's
 SHARD_BYTES = 5e9
-COPIED = (
-    "model-mtp.safetensors",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "chat_template.jinja",
-    "generation_config.json",
-)
+TOKENIZER = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json")
+COPIED = ("model-mtp.safetensors", *TOKENIZER)
 
 # Norms the checkpoint stores as w for a 1 + w scale.
 FOLD_ONE = (
@@ -63,7 +60,7 @@ def source_dir(source: str, local_only: bool = False, patterns=NEEDED) -> Path |
     from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 
     revision = REVISIONS.get(source)
-    copied = COPIED if source == REPO else COPIED[1:]
+    copied = COPIED if source == REPO else TOKENIZER
     if local_only:
         # Only what prepare reads: copies made by mlx-lm or oMLX skip files like README.md and still count.
         try:
@@ -218,7 +215,7 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
     dst.mkdir(parents=True, exist_ok=True)
     src = source_dir(source, local_only=True)
     downloaded = src is None
-    size = {SOURCES[3][0]: 30e9, SOURCES[2][0]: 26e9}.get(source, 34e9)  # with Unsloth's MTP head for Thuul's
+    size = DOWNLOAD_BYTES.get(source, DOWNLOAD_BYTES[REPO])
     need = 2 * size if downloaded else size
     free = shutil.disk_usage(dst).free
     if free < need:
@@ -228,7 +225,7 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
     for old in [*dst.glob("model-0*.safetensors"), dst / "model.safetensors.index.json", dst / "config.json"]:
         old.unlink(missing_ok=True)
     (dst / PREPARED).unlink(missing_ok=True)
-    if source in REVISIONS and source != REPO or Path(source).is_dir() and converted(src):
+    if (source in REVISIONS and source != REPO) or (Path(source).is_dir() and converted(src)):
         prepare_converted(src, dst, head or source_dir(REPO, patterns=HEAD))
     else:
         prepare_from(src, dst)
@@ -274,7 +271,7 @@ def prepare_converted(src: Path, dst: Path, head: Path) -> None:
         print(f"wrote {file}", flush=True)
     index["weight_map"] = {name: file for name, file in index["weight_map"].items() if name not in vision}
     (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=2))
-    for name in COPIED[1:]:
+    for name in TOKENIZER:
         shutil.copy(src / name, dst / name)
     shutil.copy(head / "model-mtp.safetensors", dst / "model-mtp.safetensors")
     raw = json.loads((src / "config.json").read_text())

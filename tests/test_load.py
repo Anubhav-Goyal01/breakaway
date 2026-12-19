@@ -19,7 +19,7 @@ def test_strict_load(qwen4_path):
 
 
 def test_loading_never_copies_the_host_tables(qwen4_path):
-    """The n-gram tables (about 10 GB) are served from file maps, so loading must not copy them into MLX memory
+    """The n-gram tables are served from file maps, so loading must not copy them into MLX memory
     first: that transient peak alone pushes a 24 or 32 GB Mac into swap at startup."""
     import mlx.core as mx
 

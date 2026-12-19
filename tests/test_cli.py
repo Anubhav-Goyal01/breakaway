@@ -882,7 +882,7 @@ def test_a_converted_checkpoint_is_copied_without_vision_and_with_the_mtp_head(m
     (src / "model.safetensors.index.json").write_text(json.dumps(index))
     quant = {"group_size": 64, "bits": 2, "mode": "affine", "vision_tower.x": {"bits": 8, "group_size": 64}}
     (src / "config.json").write_text(json.dumps({"quantization": quant}))
-    for name in prepare.COPIED[1:]:
+    for name in prepare.TOKENIZER:
         (src / name).write_text(name)
     mtp = {"mtp.fc": {"bits": 8, "group_size": 64, "mode": "affine"}}
     (head / "config.json").write_text(json.dumps({"quantization": {"bits": 4, "group_size": 64, **mtp}}))
