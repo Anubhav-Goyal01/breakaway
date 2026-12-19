@@ -829,6 +829,18 @@ def test_a_call_whose_value_quotes_the_call_tags_is_read_whole(chat):
         assert [b.get("input") for b in asm.content] == [{"city": want}] and asm.bad_calls == 0
 
 
+def test_a_value_may_name_the_call_tags_in_any_order(chat):
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    opens, closes = chat.special["<tool_call>"], chat.special["</tool_call>"]
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    head, tail = enc("<function=get_weather><parameter=city>["), enc("]</parameter></function>")
+    for t in [opens, *head, closes, *enc(", "), opens, *tail, closes]:
+        asm.token(t)
+    asm.finish(True)
+    assert [b["input"] for b in asm.content] == [{"city": "[</tool_call>, <tool_call>]"}]
+
+
 def test_two_edits_that_wrap_a_block_are_not_run_as_one(chat):
     """The first adds a quoted call's start and the second its end, so the two together look like one whole call."""
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids

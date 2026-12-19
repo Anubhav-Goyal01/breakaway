@@ -324,8 +324,9 @@ class Assembler:
 
     def _tool_use(self, text: str, close: str = "") -> list:
         """A tool_use block from the text inside <tool_call>; text that does not parse stays text."""
-        # A closing tag ahead of the first opening one: the end of one call and the start of the next, not a quotation.
-        two_calls = -1 < text.find("</tool_call>") < text.find("<tool_call>")
+        # The end of one call and the start of the next, before any quoted start: two calls, not a quotation.
+        between = _BETWEEN_CALLS.search(text)
+        two_calls = between and "<tool_call>" not in text[: between.start()]
         call = None if two_calls else parse_tool_call(text, self.tools)
         if call is None:
             return self._not_a_call(text + close)
@@ -389,6 +390,7 @@ class Assembler:
 _FUNCTION = re.compile(r"\s*<function=([^>\n]*)>(.*?)</function>\s*", re.DOTALL)
 _PARAMETER = re.compile(r"<parameter=([^<>\n]*)>")
 _OPEN = re.compile(r"<function=[^<>\n]*>(?=\s*(?:<parameter=|</function>))")
+_BETWEEN_CALLS = re.compile(r"</function>\s*</tool_call>\s*<tool_call>\s*<function=")
 # In a value: what can only be a mistake or a quotation after a close, a quoted call's start or end, or a close that may
 # end the value (the next parameter or the call's end follows).
 _IN_VALUE = re.compile(
