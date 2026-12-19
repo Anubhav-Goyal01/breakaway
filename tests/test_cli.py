@@ -598,6 +598,38 @@ def test_closing_the_terminal_still_stops_the_server(monkeypatch, tmp_path, a_48
     assert stopped == [8080]
 
 
+@pytest.mark.parametrize("hung_up", [True, False])
+def test_a_second_close_signal_does_not_cut_off_stopping_the_server(
+    monkeypatch, tmp_path, a_48gb_mac, signals, hung_up
+):
+    """zsh passes the hangup on to its jobs, so closing its window sends two."""
+    import os
+    import signal
+
+    def session(argv, env):
+        if hung_up:
+            try:
+                os.kill(os.getpid(), signal.SIGHUP)
+            except SystemExit:
+                assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN  # from here on, not only once cleaning up
+                raise
+        return 0
+
+    def leave(port):
+        os.kill(os.getpid(), signal.SIGHUP)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return True
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda *a: pytest.fail("the signal was not handled"))
+    stopped = _fake_session(monkeypatch, tmp_path, session)
+    monkeypatch.setattr(cli, "leave", leave)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude"])
+    assert e.value.code == (128 + signal.SIGHUP if hung_up else 0)
+    assert stopped == [8080]
+
+
 def test_ctrl_c_while_the_model_loads_stops_the_loading_server(monkeypatch, tmp_path, a_48gb_mac, signals):
     stopped = []
 

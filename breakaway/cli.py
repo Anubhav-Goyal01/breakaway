@@ -334,14 +334,27 @@ def serve(args, rest: list[str]) -> None:
     main(server_argv(args.model_dir, not args.no_mtp, rest, machine()[2]), from_cli=True)
 
 
+CLOSING = (signal.SIGHUP, signal.SIGTERM)
+
+
+def ignore_closing() -> None:
+    for sig in CLOSING:
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def closed(signum, frame) -> None:
+    ignore_closing()  # zsh sends a second SIGHUP, which would cut off stopping the server
+    sys.exit(128 + signum)
+
+
 def claude(args, rest: list[str]) -> None:
     if not shutil.which("claude"):
         sys.exit("claude not found: install Claude Code first (https://code.claude.com)")
     # claude takes one --settings: a user's own is merged into ours, not passed beside it.
     own, rest = own_settings(rest)
     # Closing the terminal or a kill still leaves the session, and stops the server if this was the last one.
-    for sig in (signal.SIGHUP, signal.SIGTERM):
-        signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
+    for sig in CLOSING:
+        signal.signal(sig, closed)
     try:
         # Held until the server answers, so sessions started together start one server.
         with locked():
@@ -363,6 +376,7 @@ def claude(args, rest: list[str]) -> None:
             ["claude", "--settings", str(settings), *rest], env=claude_env(args.port, args.model_dir)
         )
     finally:
+        ignore_closing()
         settings.unlink(missing_ok=True)
         with locked():
             if leave(args.port):
