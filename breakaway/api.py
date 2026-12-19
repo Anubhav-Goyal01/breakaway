@@ -256,12 +256,14 @@ class Assembler:
 
     def token(self, t: int) -> list:
         if self.call is not None:  # inside <tool_call> ... </tool_call>
-            if t != self.call_close:
-                self.call.append(t)
-                return []
-            ids, self.call = self.call, None
-            self._new_block_text()
-            return self._tool_use(self.chat.decode(ids))
+            if t == self.call_close:
+                text = self.chat.decode(self.call)
+                if text.count("<function=") <= text.count("</function>"):  # else a value is quoting the tag
+                    self.call = None
+                    self._new_block_text()
+                    return self._tool_use(text, "</tool_call>")
+            self.call.append(t)
+            return []
         if self.tools is not None and self.kind == "text" and t == self.call_open and not self.stop_sequence:
             ev = self._add(self.detok.flush())
             ev += self._emit(self.pending.rstrip()) + self._close()
@@ -320,12 +322,11 @@ class Assembler:
         ev.append(("content_block_delta", {"type": "content_block_delta", "index": self.index, "delta": delta}))
         return ev
 
-    def _tool_use(self, text: str) -> list:
+    def _tool_use(self, text: str, close: str = "") -> list:
         """A tool_use block from the text inside <tool_call>; text that does not parse stays text."""
         call = parse_tool_call(text, self.tools)
         if call is None:
-            self.bad_calls += 1
-            return self._emit("<tool_call>" + text + "</tool_call>") + self._close()
+            return self._not_a_call(text + close)
         name, args = call
         if any(k not in args for k in self.required.get(name, ())):
             # Sent anyway: the client answers with a tool error the model can act on.
@@ -351,6 +352,10 @@ class Assembler:
             ("content_block_stop", {"type": "content_block_stop", "index": i}),
         ]
 
+    def _not_a_call(self, text: str) -> list:
+        self.bad_calls += 1
+        return self._emit("<tool_call>" + text) + self._close()
+
     def _close(self) -> list:
         if self.index is None:
             return []
@@ -359,14 +364,16 @@ class Assembler:
 
     def finish(self, ended: bool = False) -> list:
         """Close the open block and emit held text that did not start a stop sequence. A tool call left open is
-        kept as text when the model ended the reply itself, and dropped when it was cut off."""
+        read as it is when the model ended the reply itself, and dropped when it was cut off."""
         if self.call is not None:
-            ids, self.call = self.call, None
+            text, self.call = self.chat.decode(self.call).rstrip(), None
             self._new_block_text()
             if not ended:
                 return []
-            self.bad_calls += 1
-            return self._emit(("<tool_call>" + self.chat.decode(ids)).rstrip()) + self._close()
+            call = text.removesuffix("</tool_call>")
+            if "</tool_call>" in call:  # perhaps two calls, and running them as one could write a wrong file
+                return self._not_a_call(text)
+            return self._tool_use(call, text[len(call) :])
         ev = [] if self.stop_sequence else self._add(self.detok.flush())
         ev += [] if self.stop_sequence else self._emit(self.pending.rstrip())
         self.pending = ""
@@ -376,9 +383,12 @@ class Assembler:
 # Newlines around names and values are optional; one leading and one trailing newline of a
 # value belong to the format (as vLLM's qwen3_coder parser reads it).
 _FUNCTION = re.compile(r"\s*<function=([^>\n]*)>(.*?)</function>\s*", re.DOTALL)
-_PARAMETER = re.compile(r"<parameter=([^>\n]*)>")
-# A close that may end a value: the next parameter, whose name it captures, or the end of the call follows.
-_PARAMETER_END = re.compile(r"</parameter>(?=\s*(?:<parameter=([^>\n]*)>|\Z))")
+_PARAMETER = re.compile(r"<parameter=([^<>\n]*)>")
+# In a value: where one call ends and another starts, a quoted call's start or end, or a close that may end the value
+# (the next parameter or the call's end follows).
+_IN_VALUE = re.compile(
+    r"</parameter>\s*</function>\s*<function=|<function=|</function>|</parameter>(?=\s*(?:<parameter=[^<>\n]*>|\Z))"
+)
 
 
 def _strip_newline(v: str) -> str:
@@ -386,18 +396,30 @@ def _strip_newline(v: str) -> str:
     return v[:-2] if v.endswith("\r\n") else v[:-1] if v.endswith("\n") else v
 
 
-def _parameters(body: str) -> dict:
-    """{name: raw value} of a call's parameters. A value may quote the format: it ends where a parameter not given
-    yet, or the end of the call, follows its </parameter>; failing that, at the last one."""
+def _value_end(body: str, start: int) -> int:
+    """Where the value at `start` ends, -1 if nowhere or when a second call follows it. It may quote the format: a
+    close inside a quoted call counts only when there is no other."""
+    depth, quoted = 0, -1
+    for m in _IN_VALUE.finditer(body, start):
+        if m[0] == "<function=":
+            depth += 1
+        elif m[0] == "</function>":
+            depth = max(depth - 1, 0)
+        elif depth == 0:
+            return m.start() if m[0] == "</parameter>" else -1
+        elif quoted < 0 and m[0] == "</parameter>":
+            quoted = m.start()
+    return quoted if quoted >= 0 else body.rfind("</parameter>", start)
+
+
+def _parameters(body: str) -> dict | None:
+    """{name: raw value} of a call's parameters; None when one is given twice with different values."""
     out, at = {}, 0
-    while m := _PARAMETER.search(body, at):
-        name, start = m[1].strip(), m.end()
-        taken = {*out, name}
-        ends = (e.start() for e in _PARAMETER_END.finditer(body, start) if e[1] is None or e[1].strip() not in taken)
-        end = next(ends, body.rfind("</parameter>", start))
-        if end < 0:
-            break
-        out[name], at = body[start:end], end
+    while (m := _PARAMETER.search(body, at)) and (end := _value_end(body, m.end())) >= 0:
+        name, value = m[1].strip(), body[m.end() : end]
+        if out.setdefault(name, value) != value:
+            return None
+        at = end
     return out
 
 
@@ -405,12 +427,10 @@ def parse_tool_call(text: str, tools: dict):
     """(name, input) from a <function=NAME><parameter=KEY>VALUE</parameter></function> call, or None."""
     m = _FUNCTION.fullmatch(text)
     name = m.group(1).strip() if m else None
-    if name not in (tools or {}):
+    if name not in (tools or {}) or (values := _parameters(m.group(2))) is None:
         return None
     schemas = tools[name]
-    return name, {
-        key: _coerce(_strip_newline(value), _types(schemas.get(key))) for key, value in _parameters(m.group(2)).items()
-    }
+    return name, {key: _coerce(_strip_newline(value), _types(schemas.get(key))) for key, value in values.items()}
 
 
 def _types(schema) -> set:

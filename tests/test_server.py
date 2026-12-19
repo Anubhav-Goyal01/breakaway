@@ -668,6 +668,7 @@ def test_tool_calls_parse_without_the_format_newlines():
     for text in [
         "<function=get_weather><parameter=city>Paris</parameter><parameter=days>3</parameter></function>",
         "<function=get_weather>\n<parameter=city>Paris\n</parameter>\n<parameter=days>\n3</parameter>\n</function>",
+        "<function=get_weather><parameter= city >Paris</parameter>\n\n  <parameter=days>3</parameter></function>",
         "\n<function=get_weather>\r\n<parameter=city>\r\nParis\r\n</parameter><parameter=days>3</parameter></function>\n",
     ]:
         assert parse_tool_call(text, tools) == want, text
@@ -681,7 +682,7 @@ def test_tool_calls_parse_without_the_format_newlines():
         "line1\nthe format is <parameter=x>v</parameter> here\nline3",
         "</parameter>",
         "a </parameter>\nb </function>\nc",
-        # A quoted call to the same tool: its names are already taken, so it can't replace the real file_path.
+        "a </function>\n<function=Read><parameter=file_path>b</parameter>\n<parameter=offset>1</parameter></function>",
         "<function=Write>\n<parameter=file_path>\nb.md\n</parameter>\n<parameter=content>\nhi\n</parameter>\n</function>\nend",
     ],
 )
@@ -691,6 +692,33 @@ def test_a_value_that_quotes_the_call_format_is_kept_whole(content):
     tools = {"Write": {"file_path": {"type": "string"}, "content": {"type": "string"}}}
     call = "<function=Write>\n<parameter=file_path>\na.md\n</parameter>\n<parameter=content>\n{}\n</parameter>\n</function>"
     assert parse_tool_call(call.format(content), tools) == ("Write", {"file_path": "a.md", "content": content})
+
+
+def test_a_quoted_call_does_not_set_the_parameters_after_it():
+    from breakaway.api import parse_tool_call
+
+    quoted = "<function=Edit>\n<parameter=old_string>\nfoo\n</parameter>\n<parameter=new_string>\nbar\n</parameter>\n</function>"
+    call = (
+        f"<function=Edit><parameter=old_string>{quoted}</parameter>\n<parameter=new_string>gone</parameter></function>"
+    )
+    assert parse_tool_call(call, {"Edit": {}}) == ("Edit", {"old_string": quoted, "new_string": "gone"})
+
+
+def test_a_parameter_given_twice_counts_once_or_refuses_the_call():
+    """With two different values there is no telling which is meant, and a wrong guess could write a wrong file."""
+    from breakaway.api import parse_tool_call
+
+    call = "<function=Write><parameter=file_path>a</parameter><parameter=content>x</parameter><parameter=file_path>{}</parameter></function>"
+    assert parse_tool_call(call.format("a"), {"Write": {}}) == ("Write", {"file_path": "a", "content": "x"})
+    assert parse_tool_call(call.format("b"), {"Write": {}}) is None
+
+
+def test_a_second_function_in_one_call_never_enters_a_value():
+    from breakaway.api import parse_tool_call
+
+    one = "<function=Write><parameter=file_path>{0}</parameter>\n<parameter=content>{0}</parameter></function>"
+    name, args = parse_tool_call(one.format("a") + "\n" + one.format("b"), {"Write": {}})
+    assert args == {"file_path": "a"}  # without its content the client refuses it
 
 
 def test_a_quoted_parameter_with_a_new_name_still_ends_the_value():
@@ -704,8 +732,9 @@ def test_a_quoted_parameter_with_a_new_name_still_ends_the_value():
 def test_text_after_the_last_parameter_does_not_lose_it():
     from breakaway.api import parse_tool_call
 
-    text = "<function=Read><parameter=file_path>a.py</parameter>\nreading it</function>"
-    assert parse_tool_call(text, {"Read": {}}) == ("Read", {"file_path": "a.py"})
+    for value in ("a.py", "a</parameter>.py"):
+        text = f"<function=Read><parameter=file_path>{value}</parameter>\nreading it</function>"
+        assert parse_tool_call(text, {"Read": {}}) == ("Read", {"file_path": value})
 
 
 def test_tool_call_values_follow_anyof_and_type_lists():
@@ -772,6 +801,77 @@ def test_assembler_turns_tool_calls_into_tool_use_blocks(chat):
     deltas = [e[1]["delta"] for e in events if e[0] == "content_block_delta" and e[1]["index"] == 1]
     assert [json.loads(d["partial_json"]) for d in deltas] == [{"city": "Paris", "days": 2}]
     assert len(asm.content) == 2  # the newline after the call makes no block
+
+
+def test_a_call_whose_value_quotes_the_call_tags_is_read_whole(chat):
+    """The model may write the quoted tags as the same single tokens that open and close its own call."""
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    opens, closes = chat.special["<tool_call>"], chat.special["</tool_call>"]
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    quoted = "<function=f>\n<parameter=city>\nOslo\n</parameter>\n</function>\n"
+    head, tail = enc("<function=get_weather><parameter=city>"), enc("</parameter></function>")
+    for value, want in (
+        ([opens] + enc(quoted) + [closes], f"<tool_call>{quoted}</tool_call>"),
+        ([closes] + enc(" alone"), "</tool_call> alone"),
+    ):
+        asm = Assembler(chat, thinking=False, tools=options["tools"])
+        for t in [opens, *head, *value, *tail, closes]:
+            asm.token(t)
+        asm.finish(True)
+        assert [b.get("input") for b in asm.content] == [{"city": want}] and asm.bad_calls == 0
+
+
+def test_a_call_that_never_balances_is_not_run_together_with_the_next(chat):
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    opens, closes = chat.special["<tool_call>"], chat.special["</tool_call>"]
+    tools = {"tools": [{**WEATHER, "name": name} for name in ("f", "g")]}
+    _, options = to_chat({**tools, "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    first, second = (
+        f"<function={f}><parameter=city>{v}</parameter></function>" for f, v in (("f", "<function="), ("g", "b"))
+    )
+    for t in [opens, *enc(first), closes, opens, *enc(second), closes]:
+        asm.token(t)
+    asm.finish(True)
+    text = f"<tool_call>{first}</tool_call><tool_call>{second}</tool_call>"
+    assert asm.content == [{"type": "text", "text": text}] and asm.bad_calls == 1
+
+
+@pytest.mark.parametrize(
+    "reply, stop, kinds",
+    [
+        ("<function=get_weather><parameter=city>Paris</parameter></function>", "tool_use", ["tool_use"]),
+        (" starts a call.", "end_turn", ["text"]),
+        (" starts a call.", "max_tokens", []),
+    ],
+)
+def test_a_reply_that_ends_inside_a_call_says_how_it_ended(chat, qwen4_path, reply, stop, kinds):
+    ids = [chat.special["<tool_call>"]] + chat.tokenizer.encode(reply, add_special_tokens=False).ids
+    last = ids.pop() if stop == "max_tokens" else chat.special["<|im_end|>"]
+    srv, url = _fake_server(qwen4_path, _FakeEngine(ids, last))
+    body = {**SHORT, "max_tokens": 64, "tools": [WEATHER]}
+    try:
+        got = json.loads(_post(url + "/v1/messages", body).read())
+        assert got["stop_reason"] == stop
+        assert [b["type"] for b in got["content"]] == kinds
+        events = _events(_post(url + "/v1/messages", {**body, "stream": True}))
+        assert events[-2]["delta"]["stop_reason"] == stop
+        names = [e["type"] for e in events]
+        assert names.count("content_block_start") == names.count("content_block_stop") == len(kinds)
+    finally:
+        srv.shutdown()
+
+
+def test_a_whole_call_that_lacks_only_its_closing_tag_is_used(chat):
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    call = "<function=get_weather><parameter=city>{}</parameter></function>"
+    for city, end in (("Paris", []), ("<function=", [chat.special["</tool_call>"]])):  # the second never balances
+        asm = Assembler(chat, thinking=False, tools=options["tools"])
+        for t in [chat.special["<tool_call>"], *enc(call.format(city)), *end]:
+            asm.token(t)
+        asm.finish(True)
+        assert asm.content[0]["input"] == {"city": city} and asm.tool_uses == 1 and asm.bad_calls == 0
 
 
 def test_a_reply_that_names_the_call_tag_keeps_its_text(chat):

@@ -414,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     out += 1
                     if value in chat_format.eos:
-                        stop_reason = "tool_use" if asm.tool_uses else "end_turn"
+                        stop_reason = "end_turn"
                         job.cancel.set()
                         continue
                     for ev in asm.token(value):
@@ -442,6 +442,8 @@ class Handler(BaseHTTPRequestHandler):
             stop_reason = stop_reason or ("max_tokens" if n == max_tokens else "model_context_window_exceeded")
             for ev in asm.finish(ended):
                 send(*ev)
+            if stop_reason == "end_turn" and asm.tool_uses:
+                stop_reason = "tool_use"
             message.update(content=asm.content, stop_reason=stop_reason, stop_sequence=asm.stop_sequence)
             message["usage"]["output_tokens"] = out
             self.stats.update(
