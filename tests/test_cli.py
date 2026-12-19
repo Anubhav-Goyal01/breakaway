@@ -334,6 +334,28 @@ def test_another_program_on_the_port_is_not_taken_for_breakaway(monkeypatch, tmp
         ours.shutdown()
 
 
+def test_a_command_held_up_by_another_says_so(monkeypatch, tmp_path, capsys):
+    import threading
+
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    with cli.locked():
+        pass
+    assert capsys.readouterr().out == ""
+    done = threading.Event()
+
+    def second():
+        with cli.locked():
+            done.set()
+
+    with cli.locked():
+        thread = threading.Thread(target=second, daemon=True)
+        thread.start()
+        assert not done.wait(0.3)
+        assert "waiting" in capsys.readouterr().out
+    assert done.wait(5)
+    thread.join()
+
+
 def test_sessions_started_together_start_one_server(monkeypatch, tmp_path, a_48gb_mac):
     import threading
     import time
