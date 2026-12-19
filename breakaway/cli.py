@@ -25,18 +25,17 @@ ISSUES = f"https://github.com/{REPO}/issues/new"
 # Small Macs: one conversation at a time, the n-gram tables read from the file, two prompt snapshots, the draft head
 # on the main lm_head and few freed buffers kept.
 SMALL = ("--slots", "1", "--tables", "file", "--snapshots", "2", "--draft-lm-head-bits", "0", "--cache-limit-gb", "0.1")
-# By Mac size (GB as macOS counts it): the model's bits, its context length and the server's other options. Each is
-# the largest window that size held through Claude Code sessions with memory to spare.
+# By Mac size (GB as macOS counts it): the model's bits, its context length and the server's other options.
 PLANS = (
     (48, 4, 131072, ()),
     (36, 4, 65536, ()),
     (32, 3, 65536, SMALL),
-    # The 2-bit model's long thinking rarely ended at 6,144 tokens, and sessions stalled on it; at 2,048 they finished.
+    # The 2-bit model thinks longer, so it gets a lower budget.
     (24, 2, 65536, (*SMALL, "--think-budget", "2048")),
 )
-# Small Macs' windows by the GPU memory macOS lets MLX use: MLX's measured peak (GiB) on a prompt filling each window,
-# largest first. A window is used when that limit is a GiB above its peak; below every one, the smallest window.
-# The 48K rows are the 64K peak less the cache's 25,600 bytes a row; measured peaks fell faster than that.
+# Small Macs' windows by the GPU memory macOS lets MLX use: MLX's peak (GiB) on a prompt filling each window, measured
+# at 64K and less the cache rows at 48K, largest first. A window is used when that limit is a GiB above its peak; below
+# every one, the smallest window.
 WINDOW_PEAKS = {3: ((65536, 19.03), (49152, 18.64)), 2: ((65536, 15.27), (49152, 14.88))}
 SMALLEST_WINDOW = 49152
 CLAUDE_ENV = {
@@ -89,14 +88,9 @@ def too_big(memory: float, model_dir: Path) -> bool:
     return memory < PLANS[0][0] and on_disk > plan(memory)[0]
 
 
-def plan(memory: float, model_dir: Path | None = None) -> tuple[int, int, tuple[str, ...]]:
-    """The bits, context length and server options for a Mac with this much memory. A model set up for a bigger
-    Mac gets the plan of the smallest Mac its file was tested on."""
-    mine = next((p for p in PLANS if memory >= p[0]), PLANS[-1])
-    on_disk = prepared_bits(model_dir)
-    if on_disk and on_disk > mine[1]:
-        mine = next(p for p in reversed(PLANS) if p[1] == on_disk)
-    bits, context, options = mine[1:]
+def plan(memory: float) -> tuple[int, int, tuple[str, ...]]:
+    """The bits, context length and server options for a Mac with this much memory."""
+    _, bits, context, options = next((p for p in PLANS if memory >= p[0]), PLANS[-1])
     if bits in WINDOW_PEAKS and (limit := gpu_limit()):
         context = measured_window(bits, limit) or SMALLEST_WINDOW
     return bits, context, options
@@ -118,8 +112,8 @@ def gpu_limit() -> int | None:
         return None
 
 
-def tested_env(memory: float, model_dir: Path | None = None) -> dict:
-    context = plan(memory, model_dir)[1]
+def tested_env(memory: float) -> dict:
+    context = plan(memory)[1]
     # In a 64K window, 16,000 tokens kept for the reply would start compaction near 46K.
     output = CLAUDE_ENV["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] if context > 65536 else "8000"
     return {**CLAUDE_ENV, "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(context), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": output}
@@ -129,7 +123,7 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
     """The server's arguments: this Mac's plan, except where rest sets an option itself."""
     if not (model_dir / "config.json").exists():
         sys.exit(f"no model in {home_relative(model_dir)}: run `breakaway setup` first")
-    bits, context, options = plan(memory, model_dir)
+    bits, context, options = plan(memory)
     if too_big(memory, model_dir):
         sys.exit("This model is too big for this Mac. Run `breakaway setup` to get the one for your Mac.")
     given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
@@ -250,9 +244,9 @@ def stop_server(port: int) -> bool:
     return False
 
 
-def claude_env(port: int, model_dir: Path | None = None) -> dict:
+def claude_env(port: int) -> dict:
     """Claude Code's environment: the tested settings, then the user's own, then this server."""
-    env = {**tested_env(machine()[2], model_dir), **os.environ}
+    env = {**tested_env(machine()[2]), **os.environ}
     env.pop("ANTHROPIC_API_KEY", None)
     env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{port}"
     env["ANTHROPIC_AUTH_TOKEN"] = os.environ.get("BREAKAWAY_API_KEY", "local")
@@ -278,12 +272,12 @@ def own_settings(rest: list[str]) -> tuple[dict, list[str]]:
     return {}, rest
 
 
-def pinned_settings(port: int, own: dict | None = None, model_dir: Path | None = None) -> dict:
+def pinned_settings(port: int, own: dict | None = None) -> dict:
     """Claude Code's settings for this server: the tested defaults (the shell's value where it sets one),
     then the user's own --settings, then what has to reach this server."""
     own = own or {}
     # Settings files outrank the shell, so a user's "ANTHROPIC_MODEL": "opus" would otherwise win over these.
-    defaults = {key: os.environ.get(key, value) for key, value in tested_env(machine()[2], model_dir).items()}
+    defaults = {key: os.environ.get(key, value) for key, value in tested_env(machine()[2]).items()}
     env = {
         "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
         "ANTHROPIC_AUTH_TOKEN": os.environ.get("BREAKAWAY_API_KEY", "local"),
@@ -371,10 +365,8 @@ def claude(args, rest: list[str]) -> None:
     try:
         signal.signal(signal.SIGINT, lambda *_: None)
         with os.fdopen(os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump(pinned_settings(args.port, own, args.model_dir), f)
-        code = subprocess.call(
-            ["claude", "--settings", str(settings), *rest], env=claude_env(args.port, args.model_dir)
-        )
+            json.dump(pinned_settings(args.port, own), f)
+        code = subprocess.call(["claude", "--settings", str(settings), *rest], env=claude_env(args.port))
     finally:
         ignore_closing()
         settings.unlink(missing_ok=True)
@@ -494,7 +486,7 @@ def doctor(args) -> None:
     }
     error, warning = machine_check(system, arch, memory)
     if not error:
-        bits, context, _ = plan(memory, args.model_dir)
+        bits, context, _ = plan(memory)
         limit = gpu_limit()
         facts["GPU memory"] = f"{limit / 2**30:.1f} GiB for MLX" if limit else "not reported"
         facts["plan"] = (

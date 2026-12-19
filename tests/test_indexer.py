@@ -37,19 +37,15 @@ def test_a_long_prompt_scores_its_blocks_a_few_rows_at_a_time():
     assert mx.get_peak_memory() - before < full / 2
 
 
-def test_scoring_in_parts_picks_the_same_blocks(monkeypatch):
-    call = _indexer_call()
-    parts = call()
-    monkeypatch.setattr(qwen4_model, "SCORE_ROWS", S)
-    whole = call()
-    assert all(mx.array_equal(a, b).item() for a, b in zip(parts, whole))
+ON_GPU = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the block choice's kernel runs on the GPU")
 
 
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the block choice's kernel runs on the GPU")
-@pytest.mark.parametrize("rows", [257, 2047])
-def test_the_kernel_picks_the_same_blocks_in_parts(monkeypatch, rows):
-    call = _indexer_call(use_kernels=True)
-    monkeypatch.setattr(qwen4_model, "SCORE_ROWS", rows)
+@pytest.mark.parametrize(
+    "use_kernels, rows", [(False, None), pytest.param(True, 257, marks=ON_GPU), pytest.param(True, 2047, marks=ON_GPU)]
+)
+def test_scoring_in_parts_picks_the_same_blocks(monkeypatch, use_kernels, rows):
+    call = _indexer_call(use_kernels)
+    monkeypatch.setattr(qwen4_model, "SCORE_ROWS", rows or qwen4_model.SCORE_ROWS)
     parts = call()
     monkeypatch.setattr(qwen4_model, "SCORE_ROWS", S)
     whole = call()

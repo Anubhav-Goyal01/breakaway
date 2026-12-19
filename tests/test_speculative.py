@@ -180,7 +180,7 @@ def test_the_head_has_a_row_for_every_kept_token_but_the_last(depth, n, close):
 
 def test_the_first_round_runs_without_copying_the_cache():
     """A rollback mark holds the cache's arrays, and MLX copies an array it writes while another reference holds
-    it. The first round must not run while one is held: at 64K rows that copy was 1.6 GiB."""
+    it. The first round must not run while one is held."""
     import breakaway.speculative as sp
     from breakaway.models.qwen4 import Options, build
     from breakaway.models.qwen4.config import Qwen4Config
