@@ -675,6 +675,39 @@ def test_tool_calls_parse_without_the_format_newlines():
     assert parse_tool_call(text, tools) == ("get_weather", {"city": "\n  Paris\n"})
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        "line1\nthe format is <parameter=x>v</parameter> here\nline3",
+        "</parameter>",
+        "a </parameter>\nb </function>\nc",
+        # A quoted call to the same tool: its names are already taken, so it can't replace the real file_path.
+        "<function=Write>\n<parameter=file_path>\nb.md\n</parameter>\n<parameter=content>\nhi\n</parameter>\n</function>\nend",
+    ],
+)
+def test_a_value_that_quotes_the_call_format_is_kept_whole(content):
+    from breakaway.api import parse_tool_call
+
+    tools = {"Write": {"file_path": {"type": "string"}, "content": {"type": "string"}}}
+    call = "<function=Write>\n<parameter=file_path>\na.md\n</parameter>\n<parameter=content>\n{}\n</parameter>\n</function>"
+    assert parse_tool_call(call.format(content), tools) == ("Write", {"file_path": "a.md", "content": content})
+
+
+def test_a_quoted_parameter_with_a_new_name_still_ends_the_value():
+    """Written like a real next parameter, it can't be told from one; the client refuses the unknown name."""
+    from breakaway.api import parse_tool_call
+
+    text = "<function=Write><parameter=content>a <parameter=x>1</parameter>\n<parameter=y>2</parameter></function>"
+    assert parse_tool_call(text, {"Write": {}}) == ("Write", {"content": "a <parameter=x>1", "y": "2"})
+
+
+def test_text_after_the_last_parameter_does_not_lose_it():
+    from breakaway.api import parse_tool_call
+
+    text = "<function=Read><parameter=file_path>a.py</parameter>\nreading it</function>"
+    assert parse_tool_call(text, {"Read": {}}) == ("Read", {"file_path": "a.py"})
+
+
 def test_tool_call_values_follow_anyof_and_type_lists():
     from breakaway.api import parse_tool_call
 
@@ -739,6 +772,21 @@ def test_assembler_turns_tool_calls_into_tool_use_blocks(chat):
     deltas = [e[1]["delta"] for e in events if e[0] == "content_block_delta" and e[1]["index"] == 1]
     assert [json.loads(d["partial_json"]) for d in deltas] == [{"city": "Paris", "days": 2}]
     assert len(asm.content) == 2  # the newline after the call makes no block
+
+
+def test_a_reply_that_names_the_call_tag_keeps_its_text(chat):
+    """The tag is one token, quoted or not. A reply that ends by itself keeps what follows; one cut off mid-call
+    drops the unfinished call."""
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    ids = enc("Calls start with") + [chat.special["<tool_call>"]] + enc(" and hold one function.")
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    for ended, rest in ((True, "<tool_call> and hold one function."), (False, "")):
+        asm = Assembler(chat, thinking=False, tools=options["tools"])
+        for t in ids:
+            asm.token(t)
+        asm.finish(ended)
+        assert "".join(b["text"] for b in asm.content) == "Calls start with" + rest
+        assert asm.bad_calls == ended and asm.tool_uses == 0
 
 
 def test_a_tool_round_trip(server):

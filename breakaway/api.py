@@ -357,9 +357,16 @@ class Assembler:
         i, self.index = self.index, None
         return [("content_block_stop", {"type": "content_block_stop", "index": i})]
 
-    def finish(self) -> list:
-        """Close the open block: emit held text that did not start a stop sequence, drop a cut-off tool call."""
-        self.call = None
+    def finish(self, ended: bool = False) -> list:
+        """Close the open block and emit held text that did not start a stop sequence. A tool call left open is
+        kept as text when the model ended the reply itself, and dropped when it was cut off."""
+        if self.call is not None:
+            ids, self.call = self.call, None
+            self._new_block_text()
+            if not ended:
+                return []
+            self.bad_calls += 1
+            return self._emit(("<tool_call>" + self.chat.decode(ids)).rstrip()) + self._close()
         ev = [] if self.stop_sequence else self._add(self.detok.flush())
         ev += [] if self.stop_sequence else self._emit(self.pending.rstrip())
         self.pending = ""
@@ -369,12 +376,29 @@ class Assembler:
 # Newlines around names and values are optional; one leading and one trailing newline of a
 # value belong to the format (as vLLM's qwen3_coder parser reads it).
 _FUNCTION = re.compile(r"\s*<function=([^>\n]*)>(.*?)</function>\s*", re.DOTALL)
-_PARAMETER = re.compile(r"<parameter=([^>\n]*)>(.*?)</parameter>", re.DOTALL)
+_PARAMETER = re.compile(r"<parameter=([^>\n]*)>")
+# A close that may end a value: the next parameter, whose name it captures, or the end of the call follows.
+_PARAMETER_END = re.compile(r"</parameter>(?=\s*(?:<parameter=([^>\n]*)>|\Z))")
 
 
 def _strip_newline(v: str) -> str:
     v = v[2:] if v.startswith("\r\n") else v[1:] if v.startswith("\n") else v
     return v[:-2] if v.endswith("\r\n") else v[:-1] if v.endswith("\n") else v
+
+
+def _parameters(body: str) -> dict:
+    """{name: raw value} of a call's parameters. A value may quote the format: it ends where a parameter not given
+    yet, or the end of the call, follows its </parameter>; failing that, at the last one."""
+    out, at = {}, 0
+    while m := _PARAMETER.search(body, at):
+        name, start = m[1].strip(), m.end()
+        taken = {*out, name}
+        ends = (e.start() for e in _PARAMETER_END.finditer(body, start) if e[1] is None or e[1].strip() not in taken)
+        end = next(ends, body.rfind("</parameter>", start))
+        if end < 0:
+            break
+        out[name], at = body[start:end], end
+    return out
 
 
 def parse_tool_call(text: str, tools: dict):
@@ -383,11 +407,10 @@ def parse_tool_call(text: str, tools: dict):
     name = m.group(1).strip() if m else None
     if name not in (tools or {}):
         return None
-    schemas, args = tools[name], {}
-    for key, value in _PARAMETER.findall(m.group(2)):
-        key = key.strip()
-        args[key] = _coerce(_strip_newline(value), _types(schemas.get(key)))
-    return name, args
+    schemas = tools[name]
+    return name, {
+        key: _coerce(_strip_newline(value), _types(schemas.get(key))) for key, value in _parameters(m.group(2)).items()
+    }
 
 
 def _types(schema) -> set:

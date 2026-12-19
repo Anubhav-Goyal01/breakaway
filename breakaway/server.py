@@ -438,8 +438,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.stats.update(value)
                 else:  # end
                     break
+            ended = stop_reason is not None
             stop_reason = stop_reason or ("max_tokens" if n == max_tokens else "model_context_window_exceeded")
-            for ev in asm.finish():
+            for ev in asm.finish(ended):
                 send(*ev)
             message.update(content=asm.content, stop_reason=stop_reason, stop_sequence=asm.stop_sequence)
             message["usage"]["output_tokens"] = out
