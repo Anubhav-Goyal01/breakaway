@@ -857,14 +857,14 @@ def test_two_edits_that_wrap_a_block_are_not_run_as_one(chat, tagged):
         for t in opens + call + closes:
             asm.token(t)
     asm.finish(True)
-    assert asm.tool_uses == 0 and asm.bad_calls == 1
+    assert [b.get("input") for b in asm.content] == [None, {}] and asm.bad_calls == asm.missing_required == 1
 
 
 @pytest.mark.parametrize(
     "value, calls", [("<function=", 2), ("</function>", 2), ("<function=x>\nA", 2), ("<function=x><parameter=y>", 0)]
 )
 def test_two_calls_are_never_run_together(chat, value, calls):
-    """A value with one unmatched tag of the format: both calls are read, or both stay text."""
+    """A value with one unmatched tag of the format: both calls are read, or the client refuses them as one."""
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
     opens, closes = chat.special["<tool_call>"], chat.special["</tool_call>"]
     tools = {"tools": [{**WEATHER, "name": name} for name in ("f", "g")]}
@@ -878,7 +878,9 @@ def test_two_calls_are_never_run_together(chat, value, calls):
         assert [b["input"] for b in asm.content] == [{"city": value}, {"city": "b"}]
     else:
         text = f"<tool_call>{first}</tool_call><tool_call>{second}</tool_call>"
-        assert asm.content == [{"type": "text", "text": text}] and asm.bad_calls == 1
+        assert asm.content[0] == {"type": "text", "text": text}
+        assert [(b["name"], b["input"]) for b in asm.content[1:]] == [("f", {})]
+        assert asm.bad_calls == asm.missing_required == 1
 
 
 @pytest.mark.parametrize("tagged", [True, False])
@@ -893,7 +895,7 @@ def test_a_reply_that_stops_after_a_quoted_call_is_not_run(chat, tagged):
     for t in [*opens, *enc("<function=get_weather><parameter=city>a "), *quoted]:
         asm.token(t)
     asm.finish(True)
-    assert asm.tool_uses == 0 and asm.bad_calls == 1
+    assert [b.get("input") for b in asm.content] == [None, {}] and asm.bad_calls == asm.missing_required == 1
 
 
 @pytest.mark.parametrize(
@@ -934,6 +936,52 @@ def test_a_whole_call_that_lacks_only_its_closing_tag_is_used(chat):
             asm.token(t)
         asm.finish(True)
         assert asm.content[0]["input"] == {"city": city} and asm.tool_uses == 1 and asm.bad_calls == 0
+
+
+NEXT = "</parameter></function></tool_call><tool_call><function=f><parameter=city>"
+
+
+@pytest.mark.parametrize(
+    "name, call, required, sent",
+    [
+        ("f", "<function=f><parameter=city>Paris</function>", ["city"], True),
+        ("f", "<function= f >\n<parameter=city>Paris", ["city"], True),
+        ("f", "<function=f><parameter=city>a</parameter><parameter=city>b</parameter></function>", ["city"], True),
+        ("f", "<function=f><parameter=city>Paris</function>", [], False),  # with no input it would run
+        ("f", f"<function=f><parameter=city><function=x><parameter=y>{NEXT}b</parameter></function>", [], False),
+        ("mcp__a__f", "<function=mcp__a__f><parameter=city>Paris</function>", ["city"], False),  # so would this
+        ("f", "<function=other><parameter=city>Paris</function>", ["city"], False),
+        ("f", "<function=f> names the tool.", ["city"], False),
+        ("f", "It opens with <function=f><parameter=city>", ["city"], False),
+    ],
+)
+def test_a_call_that_cannot_be_read_comes_back_to_the_model(chat, name, call, required, sent):
+    """Its text is shown. A call without input follows: the client refuses it, where the turn would end with text."""
+    tools = [{**WEATHER, "name": name, "input_schema": {**WEATHER["input_schema"], "required": required}}]
+    _, options = to_chat({"tools": tools, "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    ids = chat.tokenizer.encode(call, add_special_tokens=False).ids
+    events = []
+    for t in [chat.special["<tool_call>"], *ids, chat.special["</tool_call>"]]:
+        events += asm.token(t)
+    events += asm.finish(True)
+    assert asm.bad_calls == 1 and asm.missing_required == asm.tool_uses == sent
+    assert asm.content[0] == {"type": "text", "text": f"<tool_call>{call}</tool_call>"}
+    assert [(b["name"], b["input"]) for b in asm.content[1:]] == [(name, {})] * sent
+    kinds = ["content_block_start", "content_block_delta", "content_block_stop"]
+    assert [(e, d["index"]) for e, d in events] == [(k, i) for i in range(1 + sent) for k in kinds]
+
+
+def test_a_call_with_a_close_in_its_value_and_none_after_it_is_not_run(chat):
+    """The value may have ended at the close, with text after it."""
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    call = "<tool_call><function=get_weather><parameter=city>a</tool_call>b</parameter></function>"
+    for t in chat.tokenizer.encode(call, add_special_tokens=False).ids:
+        asm.token(t)
+    asm.finish(True)
+    assert asm.content[0] == {"type": "text", "text": call}
+    assert [b["input"] for b in asm.content[1:]] == [{}] and asm.bad_calls == 1
 
 
 def test_a_reply_that_names_the_call_tag_keeps_its_text(chat):
