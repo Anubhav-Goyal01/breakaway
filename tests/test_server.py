@@ -1907,7 +1907,7 @@ def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_p
     )
     srv, url = _fake_server(qwen4_path, engine)
 
-    def broken(self):
+    def broken(self, ended):
         raise RuntimeError("assembler bug")
 
     monkeypatch.setattr(Assembler, "finish", broken)
