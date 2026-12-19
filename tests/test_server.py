@@ -1415,6 +1415,48 @@ def test_a_rewind_stays_in_its_slot(qwen4, head):
         assert (hit, engine.last["slot"]) == (want_hit, want_slot), (len(prompt), hit, engine.last)
 
 
+@pytest.fixture(scope="module")
+def tiny():
+    """A two-layer model with random weights."""
+    import mlx.core as mx
+
+    from breakaway.models.qwen4 import Options, build
+    from breakaway.models.qwen4.config import Qwen4Config
+
+    from .test_ngram import _TINY_DEFAULTS
+
+    model = build(Qwen4Config(**_TINY_DEFAULTS), Options(use_kernels=False))
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize(
+    "prompts, want",
+    [
+        # The first subagent comes back after the second pushed it out: it takes the idle main agent's slot.
+        (["m", "sa", "sb", "saa", "sbb", "saaa", "sbbb"], [0, 0, 192, 0, 399, 599, 599]),
+        # Three take turns in two slots: one keeps its place.
+        (["m", "sa", "sb", "sc", "saa", "sbb", "scc", "saaa"], [0, 0, 192, 192, 0, 192, 399, 192]),
+        (["m", "sa", "saa", "mm", "sb", "mmm"], [0, 0, 399, 199, 192, 399]),  # subagents one after another
+        (["m", "mmm", "mn", "mnn"], [0, 199, 199, 399]),  # a rewind stays
+        (["smmm", "sn", "snn", "snnn"], [0, 192, 399, 599]),  # a compacted conversation stays
+        (["mmm", "x", "mmmm", "xy"], [0, 0, 599, 199]),  # a side request
+    ],
+)
+def test_agents_that_take_turns_keep_their_conversations(tiny, prompts, want):
+    """Each letter is 200 tokens; s is the start subagents share. want: tokens read from the cache."""
+    from breakaway.prefix_cache import PrefixCache
+
+    engine = PrefixCache(tiny, None, max_len=2048, chunk=32, route_after=64, snapshots=32)
+    hits = []
+    for prompt in prompts:
+        stream, hit = engine.start([ord(c) for c in prompt for _ in range(200)], 2, None, 0)
+        list(stream)
+        stream.close()
+        hits.append(hit)
+    assert hits == want
+
+
 def test_a_growing_subagent_cuts_the_conversation_back_only_to_the_row_cap(qwen4, head, monkeypatch):
     """With equal slots a growing subagent keeps its slot. Past held_cap the conversation's slot
     drops to its longest fitting snapshot, pin kept. Its next turn matches a cold engine."""
