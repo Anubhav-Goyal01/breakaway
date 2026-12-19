@@ -429,6 +429,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif kind == "error":
                     if not stream:
                         raise RequestError(f"{type(value).__name__}: {value}", 500, "api_error")
+                    self.stats["error"] = f"{type(value).__name__}: {value}"[:200]
                     send("error", {"type": "error", "error": {"type": "api_error", "message": str(value)}})
                     return
                 elif kind == "info":

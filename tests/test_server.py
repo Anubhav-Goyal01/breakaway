@@ -1919,6 +1919,37 @@ def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_p
         srv.shutdown()
 
 
+def test_a_stream_the_model_cannot_finish_ends_in_an_error_that_is_logged(chat, qwen4_path, tmp_path):
+    """A cache that can't grow mid-reply: the client gets an error event, --log says so, the next request works."""
+    import time
+
+    hello = chat.tokenizer.encode("Hello there.", add_special_tokens=False).ids
+    engine = _FakeEngine(hello, chat.special["<|im_end|>"])
+
+    def short_of_memory():
+        yield hello[0]
+        raise MemoryError("cache cannot grow")
+
+    whole, engine.start = engine.start, lambda *a, **k: (short_of_memory(), 0)
+    srv, url = _fake_server(qwen4_path, engine)
+    log = tmp_path / "log"
+    srv.log = open(log, "a")
+    try:
+        events = _events(_post(url + "/v1/messages", {**SHORT, "stream": True}))
+        assert any(e["type"] == "content_block_delta" for e in events)
+        assert events[-1] == {"type": "error", "error": {"type": "api_error", "message": "cache cannot grow"}}
+        engine.start = whole
+        assert json.loads(_post(url + "/v1/messages", SHORT).read())["content"][0]["text"] == "Hello there."
+        deadline = time.monotonic() + 10  # a line is written after its reply is sent
+        while log.read_text().count("\n") < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        errors = [json.loads(line).get("error") for line in log.read_text().splitlines()]
+        assert sorted(errors, key=str) == ["MemoryError: cache cannot grow", None]
+    finally:
+        srv.shutdown()
+        srv.log.close()
+
+
 def test_the_logged_peak_starts_after_loading():
     """Loading sets a memory high-water mark that serving never reaches again, so the peak --log
     reports is counted from the end of loading."""
