@@ -938,6 +938,9 @@ def test_a_whole_call_that_lacks_only_its_closing_tag_is_used(chat):
         assert asm.content[0]["input"] == {"city": city} and asm.tool_uses == 1 and asm.bad_calls == 0
 
 
+NEXT = "</parameter></function></tool_call><tool_call><function=f><parameter=city>"
+
+
 @pytest.mark.parametrize(
     "name, call, required, sent",
     [
@@ -945,6 +948,7 @@ def test_a_whole_call_that_lacks_only_its_closing_tag_is_used(chat):
         ("f", "<function= f >\n<parameter=city>Paris", ["city"], True),
         ("f", "<function=f><parameter=city>a</parameter><parameter=city>b</parameter></function>", ["city"], True),
         ("f", "<function=f><parameter=city>Paris</function>", [], False),  # with no input it would run
+        ("f", f"<function=f><parameter=city><function=x><parameter=y>{NEXT}b</parameter></function>", [], False),
         ("mcp__a__f", "<function=mcp__a__f><parameter=city>Paris</function>", ["city"], False),  # so would this
         ("f", "<function=other><parameter=city>Paris</function>", ["city"], False),
         ("f", "<function=f> names the tool.", ["city"], False),
@@ -966,6 +970,18 @@ def test_a_call_that_cannot_be_read_comes_back_to_the_model(chat, name, call, re
     assert [(b["name"], b["input"]) for b in asm.content[1:]] == [(name, {})] * sent
     kinds = ["content_block_start", "content_block_delta", "content_block_stop"]
     assert [(e, d["index"]) for e, d in events] == [(k, i) for i in range(1 + sent) for k in kinds]
+
+
+def test_a_call_with_a_close_in_its_value_and_none_after_it_is_not_run(chat):
+    """The value may have ended at the close, with text after it."""
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    call = "<tool_call><function=get_weather><parameter=city>a</tool_call>b</parameter></function>"
+    for t in chat.tokenizer.encode(call, add_special_tokens=False).ids:
+        asm.token(t)
+    asm.finish(True)
+    assert asm.content[0] == {"type": "text", "text": call}
+    assert [b["input"] for b in asm.content[1:]] == [{}] and asm.bad_calls == 1
 
 
 def test_a_reply_that_names_the_call_tag_keeps_its_text(chat):
