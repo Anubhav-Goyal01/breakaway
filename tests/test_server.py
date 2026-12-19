@@ -1,6 +1,7 @@
 import argparse
 import json
 import queue
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -434,6 +435,7 @@ def server(qwen4, head, qwen4_path):
         snapshots=8,
         verbose=False,
         think_budget=0,
+        after_tool_think_budget=0,
         default_effort=None,
         api_key=None,
         log=None,
@@ -1038,23 +1040,47 @@ def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with, mtp_path):
         assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
 
 
-def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatch):
-    """--think-budget bounds a request's own thinking.budget_tokens: a client
-    sending 31,999 does not lift the cap."""
+def test_thinking_budget_is_the_smaller_of_the_request_and_the_server():
+    """--think-budget bounds a request's own thinking.budget_tokens: a client sending 31,999 does not lift the
+    cap. After tool results --after-tool-think-budget, when set, takes its place."""
     from types import SimpleNamespace
 
     from breakaway.server import Handler, ServerConfig
 
-    def budget(req, cap):
+    def budget(req, cap, after_tool=False, after_cap=0):
         h = Handler.__new__(Handler)
-        h.server = SimpleNamespace(config=ServerConfig(think_budget=cap))
-        return h._think_budget(req)
+        h.server = SimpleNamespace(config=ServerConfig(think_budget=cap, after_tool_think_budget=after_cap))
+        return h._think_budget(req, after_tool)
 
     assert budget(31999, 6144) == 6144
     assert budget(1024, 6144) == 1024
     assert budget(None, 6144) == 6144
     assert budget(2048, 0) == 2048
     assert budget(None, 0) is None
+    assert budget(None, 2048, after_tool=True, after_cap=512) == 512
+    assert budget(None, 2048, after_tool=False, after_cap=512) == 2048
+    assert budget(None, 2048, after_tool=True) == 2048
+    assert budget(256, 2048, after_tool=True, after_cap=512) == 256
+    assert budget(None, 0, after_tool=True, after_cap=512) == 512
+    assert budget(None, 512, after_tool=True, after_cap=2048) == 2048
+
+
+def test_only_tool_results_alone_count_as_answering_tool_calls():
+    from breakaway.server import answers_tool_calls
+
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+    text = {"type": "text", "text": "now add a test"}
+    asked = {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]}
+    note = {"role": "system", "content": "x"}
+    user = lambda content: {"role": "user", "content": content}
+    assert answers_tool_calls([user("hi"), asked, user([result])])
+    assert answers_tool_calls([asked, user([result, result]), note])
+    assert answers_tool_calls([asked, user([result]), user([result])])
+    for content in ([result, text], [text], "go on", []):
+        assert not answers_tool_calls([asked, user(content)])
+    assert not answers_tool_calls([asked, user([text]), user([result])])
+    assert not answers_tool_calls([asked, user("also"), user([result])])
+    assert not answers_tool_calls([asked, user([result]), {"role": "assistant", "content": "done"}, note])
 
 
 def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head, monkeypatch):
@@ -1276,6 +1302,7 @@ def _fake_server(qwen4_path, engine):
         snapshots=8,
         verbose=False,
         think_budget=0,
+        after_tool_think_budget=0,
         default_effort=None,
         api_key=None,
         log=None,
@@ -1333,6 +1360,77 @@ def _status(srv, headers, body=b"{}"):
     conn = http.client.HTTPConnection(*srv.server_address, timeout=10)
     conn.request("POST", "/v1/none", body, {"content-type": "application/json", **headers})
     return conn.getresponse().status
+
+
+def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
+    """From serve()'s options to the job the engine gets, which is asked to hold room for the thinking."""
+    from types import SimpleNamespace
+
+    from breakaway import server
+
+    special = {"<think>": 1, "</think>": 2, "<|im_start|>": 3}
+    chat = SimpleNamespace(
+        special=special, eos={0}, defaults={}, think_close=[2], encode=lambda messages, **options: [3, 1]
+    )
+    reserved = []
+
+    class Engine:
+        def start(self, ids, n, sampling, seed, pin, reserve, cancel):
+            reserved.append(reserve)
+            raise RuntimeError("no model here")
+
+    monkeypatch.setattr(server, "ChatFormat", lambda path: chat)
+    args = argparse.Namespace(
+        model_dir="none",
+        host="127.0.0.1",
+        port=0,
+        max_len=8192,
+        verbose=False,
+        think_budget=2048,
+        after_tool_think_budget=512,
+        default_effort=None,
+        api_key=None,
+        log=str(tmp_path / "log"),
+    )
+    srv = server.serve(args, make_engine=Engine)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ask = {"role": "user", "content": "look at a.py"}
+    call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}
+    result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x = 1"}]}
+    try:
+        for messages, own in (([ask], {}), ([ask, call, result], {}), ([ask], {"budget_tokens": 1024})):
+            thinking = {"type": "enabled", **own}
+            body = json.dumps({"model": "m", "max_tokens": 4096, "messages": messages, "thinking": thinking}).encode()
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1/messages"
+            request = urllib.request.Request(url, body, {"content-type": "application/json"})
+            with pytest.raises(urllib.error.HTTPError):
+                urllib.request.urlopen(request, timeout=10)
+    finally:
+        server.stop(srv)
+    assert [r - 2048 for r in reserved] == [2048, 512, 1024]
+    logged = [json.loads(line) for line in (tmp_path / "log").read_text().splitlines()]
+    assert [r["after_tool"] for r in logged] == [False, True, False]
+
+
+def test_the_after_tool_budget_is_off_unless_asked_for(monkeypatch):
+    from breakaway import server
+
+    parsed = []
+    monkeypatch.setattr(server, "serve", lambda args: parsed.append(args) or sys.exit())
+    for given in ([], ["--think-budget", "0"]):
+        with pytest.raises(SystemExit):
+            server.main(["models/none", "--port", "0", *given])
+    assert [a.after_tool_think_budget for a in parsed] == [0, 0] and parsed[1].think_budget == 0
+    assert server.ServerConfig().after_tool_think_budget == 0
+
+
+@pytest.mark.parametrize("flag", ["--think-budget", "--after-tool-think-budget"])
+def test_a_negative_thinking_budget_is_refused(flag, capsys):
+    from breakaway.server import main
+
+    with pytest.raises(SystemExit) as e:
+        main(["models/none", f"{flag}=-1"])
+    assert e.value.code == 2 and "expected 0 or more" in capsys.readouterr().err
 
 
 def test_a_web_page_reaching_the_server_by_another_name_is_refused():

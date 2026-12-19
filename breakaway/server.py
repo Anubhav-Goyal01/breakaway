@@ -6,6 +6,7 @@ so a follow-up request feeds only what is new. usage: python -m breakaway.server
 
 import argparse
 import errno
+import itertools
 import json
 import os
 import queue
@@ -319,9 +320,11 @@ class Handler(BaseHTTPRequestHandler):
         except jinja2.TemplateError as e:  # the template's raise_exception: a request it cannot render
             raise RequestError(f"chat template: {e}") from None
 
-    def _think_budget(self, requested):
-        """Thinking tokens before the server closes the thinking: the request's budget or --think-budget."""
-        cap = self.server.config.think_budget or None
+    def _think_budget(self, requested, after_tool: bool = False):
+        """Thinking tokens before the server closes the thinking: the request's budget or the server's
+        (--after-tool-think-budget when the request answers tool calls and that is set, else --think-budget)."""
+        config = self.server.config
+        cap = (after_tool and config.after_tool_think_budget) or config.think_budget or None
         given = [b for b in (requested, cap) if b]
         return min(given) if given else None
 
@@ -346,6 +349,7 @@ class Handler(BaseHTTPRequestHandler):
         if temperature < 0 or top_k < 0 or not 0 < top_p <= 1:
             raise RequestError("expected temperature >= 0, top_k >= 0 and 0 < top_p <= 1")
         budget = options.pop("budget_tokens", None)
+        after_tool = answers_tool_calls(body["messages"])
         ids = self._encode(chat, options)
         self.stats.update(
             model=body.get("model"),
@@ -361,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError(f"prompt is too long: {len(ids) + 2} tokens > {self.server.config.max_len} maximum")
         n = min(max_tokens, room)
         thinking = ids[-1] == chat_format.special.get("<think>")
-        budget = self._think_budget(budget)
+        budget = self._think_budget(budget, after_tool)
         sampling = Sampling(temperature, top_k, top_p) if temperature > 0 else None
         job = Job(ids, n, sampling, secrets.randbits(31))
         # The first turn, the effort line and any tools, ends where the second starts; the system text comes next.
@@ -373,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
                 chat_format.special["</think>"],
                 chat_format.think_close,
             )
-        self.stats["think_budget"] = job.think_budget
+        self.stats.update(think_budget=job.think_budget, after_tool=after_tool)
         self.server.jobs.put(job)
         asm = Assembler(chat_format, thinking, stops, options.get("tools"))
         message = {
@@ -531,12 +535,21 @@ class Handler(BaseHTTPRequestHandler):
         return send, release
 
 
+def answers_tool_calls(messages: list[dict]) -> bool:
+    """Whether the user has sent only tool results since the last reply: the agent going on with a task, not a new ask."""
+    since = itertools.takewhile(lambda m: m["role"] != "assistant", reversed(messages))
+    sent = [m["content"] for m in since if m["role"] == "user"]
+    alone = (isinstance(c, list) and c and all(b["type"] == "tool_result" for b in c) for c in sent)
+    return bool(sent) and all(alone)
+
+
 @dataclass(frozen=True)
 class ServerConfig:
     model_name: str = "breakaway"
     max_len: int = 65536
     verbose: bool = False
     think_budget: int = 0  # 0: no budget
+    after_tool_think_budget: int = 0  # 0: think_budget
     default_effort: str | None = None
     api_key: str | None = None
 
@@ -563,7 +576,13 @@ def serve(args, make_engine=None) -> Server:
     if "error" in ready:
         raise ready["error"]
     config = ServerConfig(
-        Path(args.model_dir).name, args.max_len, args.verbose, args.think_budget, args.default_effort, args.api_key
+        model_name=Path(args.model_dir).name,
+        max_len=args.max_len,
+        verbose=args.verbose,
+        think_budget=args.think_budget,
+        after_tool_think_budget=args.after_tool_think_budget,
+        default_effort=args.default_effort,
+        api_key=args.api_key,
     )
     return Server((args.host, args.port), config, chat, jobs, thread, open(args.log, "a") if args.log else None)
 
@@ -592,6 +611,12 @@ def port_free(host: str, port: int) -> bool:
                 return False
             raise
     return True
+
+
+def token_count(text: str) -> int:
+    if (n := int(text)) < 0:
+        raise argparse.ArgumentTypeError(f"expected 0 or more, not {n}")
+    return n
 
 
 def main(argv=None, from_cli: bool = False):
@@ -656,10 +681,17 @@ def main(argv=None, from_cli: bool = False):
     )
     p.add_argument(
         "--think-budget",
-        type=int,
+        type=token_count,
         default=6144,
         help="thinking tokens after which the server closes the thinking itself and the model answers "
         "(a request's thinking.budget_tokens can lower it; 0: no budget)",
+    )
+    p.add_argument(
+        "--after-tool-think-budget",
+        type=token_count,
+        default=0,
+        help="the thinking budget for requests with only tool results since the last reply "
+        "(0: --think-budget for those too)",
     )
     p.add_argument(
         "--route-after",
