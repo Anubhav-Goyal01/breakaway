@@ -386,12 +386,12 @@ class Assembler:
 # value belong to the format (as vLLM's qwen3_coder parser reads it).
 _FUNCTION = re.compile(r"\s*<function=([^>\n]*)>(.*?)</function>\s*", re.DOTALL)
 _PARAMETER = re.compile(r"<parameter=([^<>\n]*)>")
-_OPEN = re.compile(r"<function=[^<>\n]*>")
+_OPEN = re.compile(r"<function=[^<>\n]*>(?=\s*(?:<parameter=|</function>))")
 # In a value: what can only be a mistake or a quotation after a close, a quoted call's start or end, or a close that may
 # end the value (the next parameter or the call's end follows).
 _IN_VALUE = re.compile(
     r"</parameter>\s*(?P<unclear></function>\s*<function=[^<>\n]*>|<parameter\b(?!=[^<>\n]*>))"
-    r"|(?P<open><function=[^<>\n]*>)|(?P<close></function>)|</parameter>(?=\s*(?:<parameter=|\Z))"
+    rf"|(?P<open>{_OPEN.pattern})|(?P<close></function>)|</parameter>(?=\s*(?:<parameter=|\Z))"
 )
 
 
@@ -401,8 +401,8 @@ def _strip_newline(v: str) -> str:
 
 
 def _value_end(body: str, start: int) -> int:
-    """Where the value at `start` ends, -1 if nowhere or unclear: the client then refuses the call for lacking it. It
-    may quote the format: a close inside a quoted call counts only when there is no other."""
+    """Where the value at `start` ends, -1 if nowhere or unclear. It may quote the format: a close inside a quoted call
+    counts only when there is no other."""
     depth, quoted = 0, -1
     for m in _IN_VALUE.finditer(body, start):
         if m["open"]:
@@ -421,11 +421,12 @@ def _unbalanced(text: str) -> bool:
 
 
 def _parameters(body: str) -> dict | None:
-    """{name: raw value} of a call's parameters; None when one is given twice with different values."""
+    """{name: raw value} of a call's parameters; None when one's end is unclear or it has two different values."""
     out, at = {}, 0
-    while (m := _PARAMETER.search(body, at)) and (end := _value_end(body, m.end())) >= 0:
+    while m := _PARAMETER.search(body, at):
+        end = _value_end(body, m.end())
         name, value = m[1].strip(), body[m.end() : end]
-        if out.setdefault(name, value).strip() != value.strip():
+        if end < 0 or out.setdefault(name, value).strip() != value.strip():
             return None
         at = end
     return out
