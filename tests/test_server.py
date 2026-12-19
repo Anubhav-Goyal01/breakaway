@@ -1,6 +1,7 @@
 import argparse
 import json
 import queue
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -1061,6 +1062,7 @@ def test_thinking_budget_is_the_smaller_of_the_request_and_the_server():
     assert budget(None, 2048, after_tool=True) == 2048
     assert budget(256, 2048, after_tool=True, after_cap=512) == 256
     assert budget(None, 0, after_tool=True, after_cap=512) == 512
+    assert budget(None, 512, after_tool=True, after_cap=2048) == 2048
 
 
 def test_only_tool_results_alone_count_as_answering_tool_calls():
@@ -1073,8 +1075,12 @@ def test_only_tool_results_alone_count_as_answering_tool_calls():
     user = lambda content: {"role": "user", "content": content}
     assert answers_tool_calls([user("hi"), asked, user([result])])
     assert answers_tool_calls([asked, user([result, result]), note])
+    assert answers_tool_calls([asked, user([result]), user([result])])
     for content in ([result, text], [text], "go on", []):
         assert not answers_tool_calls([asked, user(content)])
+    assert not answers_tool_calls([asked, user([text]), user([result])])
+    assert not answers_tool_calls([asked, user("also"), user([result])])
+    assert not answers_tool_calls([asked, user([result]), {"role": "assistant", "content": "done"}, note])
 
 
 def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head, monkeypatch):
@@ -1356,7 +1362,7 @@ def _status(srv, headers, body=b"{}"):
     return conn.getresponse().status
 
 
-def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch):
+def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
     """From serve()'s options to the job the engine gets, which is asked to hold room for the thinking."""
     from types import SimpleNamespace
 
@@ -1384,7 +1390,7 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch):
         after_tool_think_budget=512,
         default_effort=None,
         api_key=None,
-        log=None,
+        log=str(tmp_path / "log"),
     )
     srv = server.serve(args, make_engine=Engine)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -1392,15 +1398,30 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch):
     call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}
     result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x = 1"}]}
     try:
-        for messages in ([ask], [ask, call, result]):
-            body = json.dumps({"model": "m", "max_tokens": 4096, "messages": messages}).encode()
+        for messages, own in (([ask], {}), ([ask, call, result], {}), ([ask], {"budget_tokens": 1024})):
+            thinking = {"type": "enabled", **own}
+            body = json.dumps({"model": "m", "max_tokens": 4096, "messages": messages, "thinking": thinking}).encode()
             url = f"http://127.0.0.1:{srv.server_address[1]}/v1/messages"
             request = urllib.request.Request(url, body, {"content-type": "application/json"})
             with pytest.raises(urllib.error.HTTPError):
                 urllib.request.urlopen(request, timeout=10)
     finally:
         server.stop(srv)
-    assert [r - 2048 for r in reserved] == [2048, 512]
+    assert [r - 2048 for r in reserved] == [2048, 512, 1024]
+    logged = [json.loads(line) for line in (tmp_path / "log").read_text().splitlines()]
+    assert [r["after_tool"] for r in logged] == [False, True, False]
+
+
+def test_the_after_tool_budget_is_off_unless_asked_for(monkeypatch):
+    from breakaway import server
+
+    parsed = []
+    monkeypatch.setattr(server, "serve", lambda args: parsed.append(args) or sys.exit())
+    for given in ([], ["--think-budget", "0"]):
+        with pytest.raises(SystemExit):
+            server.main(["models/none", "--port", "0", *given])
+    assert [a.after_tool_think_budget for a in parsed] == [0, 0] and parsed[1].think_budget == 0
+    assert server.ServerConfig().after_tool_think_budget == 0
 
 
 @pytest.mark.parametrize("flag", ["--think-budget", "--after-tool-think-budget"])

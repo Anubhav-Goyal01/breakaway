@@ -6,6 +6,7 @@ so a follow-up request feeds only what is new. usage: python -m breakaway.server
 
 import argparse
 import errno
+import itertools
 import json
 import os
 import queue
@@ -535,9 +536,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def answers_tool_calls(messages: list[dict]) -> bool:
-    """Whether the last user message is tool results alone: the agent going on with a task, not a new ask."""
-    content = next((m["content"] for m in reversed(messages) if m["role"] == "user"), None)
-    return isinstance(content, list) and bool(content) and all(b["type"] == "tool_result" for b in content)
+    """Whether the user has sent only tool results since the last reply: the agent going on with a task, not a new ask."""
+    since = itertools.takewhile(lambda m: m["role"] != "assistant", reversed(messages))
+    sent = [m["content"] for m in since if m["role"] == "user"]
+    alone = (isinstance(c, list) and c and all(b["type"] == "tool_result" for b in c) for c in sent)
+    return bool(sent) and all(alone)
 
 
 @dataclass(frozen=True)
@@ -610,7 +613,7 @@ def port_free(host: str, port: int) -> bool:
     return True
 
 
-def at_least_zero(text: str) -> int:
+def token_count(text: str) -> int:
     if (n := int(text)) < 0:
         raise argparse.ArgumentTypeError(f"expected 0 or more, not {n}")
     return n
@@ -678,14 +681,14 @@ def main(argv=None, from_cli: bool = False):
     )
     p.add_argument(
         "--think-budget",
-        type=at_least_zero,
+        type=token_count,
         default=6144,
         help="thinking tokens after which the server closes the thinking itself and the model answers "
         "(a request's thinking.budget_tokens can lower it; 0: no budget)",
     )
     p.add_argument(
         "--after-tool-think-budget",
-        type=at_least_zero,
+        type=token_count,
         default=0,
         help="the thinking budget for requests whose last user message is tool results alone "
         "(0: --think-budget for those too)",
