@@ -690,7 +690,7 @@ def main(argv=None, from_cli: bool = False):
         "--after-tool-think-budget",
         type=token_count,
         default=0,
-        help="the thinking budget for requests whose last user message is tool results alone "
+        help="the thinking budget for requests with only tool results since the last reply "
         "(0: --think-budget for those too)",
     )
     p.add_argument(
