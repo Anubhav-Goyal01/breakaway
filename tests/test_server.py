@@ -1039,52 +1039,42 @@ def test_resume_with_exact_short_calls_goes_on_exactly(qwen4_with, mtp_path):
         assert got + whole[40 : 40 + fed] + list(tail) == whole, fed
 
 
-def test_thinking_budget_is_the_smaller_of_the_request_and_the_server(monkeypatch):
-    """--think-budget bounds a request's own thinking.budget_tokens: a client
-    sending 31,999 does not lift the cap."""
+def test_thinking_budget_is_the_smaller_of_the_request_and_the_server():
+    """--think-budget bounds a request's own thinking.budget_tokens: a client sending 31,999 does not lift the
+    cap. After tool results --after-tool-think-budget, when set, takes its place."""
     from types import SimpleNamespace
 
     from breakaway.server import Handler, ServerConfig
 
-    def budget(req, cap):
+    def budget(req, cap, after_tool=False, after_cap=0):
         h = Handler.__new__(Handler)
-        h.server = SimpleNamespace(config=ServerConfig(think_budget=cap))
-        return h._think_budget(req)
+        h.server = SimpleNamespace(config=ServerConfig(think_budget=cap, after_tool_think_budget=after_cap))
+        return h._think_budget(req, after_tool)
 
     assert budget(31999, 6144) == 6144
     assert budget(1024, 6144) == 1024
     assert budget(None, 6144) == 6144
     assert budget(2048, 0) == 2048
     assert budget(None, 0) is None
+    assert budget(None, 2048, after_tool=True, after_cap=512) == 512
+    assert budget(None, 2048, after_tool=False, after_cap=512) == 2048
+    assert budget(None, 2048, after_tool=True) == 2048
+    assert budget(256, 2048, after_tool=True, after_cap=512) == 256
+    assert budget(None, 0, after_tool=True, after_cap=512) == 512
 
 
-def test_a_request_answering_tool_calls_gets_the_after_tool_budget():
-    from types import SimpleNamespace
-
-    from breakaway.server import Handler, ServerConfig, answers_tool_calls
+def test_only_tool_results_alone_count_as_answering_tool_calls():
+    from breakaway.server import answers_tool_calls
 
     result = {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
     text = {"type": "text", "text": "now add a test"}
     asked = {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]}
-    assert answers_tool_calls([{"role": "user", "content": "hi"}, asked, {"role": "user", "content": [result]}])
-    assert answers_tool_calls(
-        [asked, {"role": "user", "content": [result, result]}, {"role": "system", "content": "x"}]
-    )
-    assert not answers_tool_calls([asked, {"role": "user", "content": [result, text]}])
-    assert not answers_tool_calls([{"role": "user", "content": [text]}])
-    assert not answers_tool_calls([{"role": "user", "content": "go on"}])
-    assert not answers_tool_calls([{"role": "user", "content": []}])
-
-    def budget(req, after_tool, cap, after_cap):
-        h = Handler.__new__(Handler)
-        h.server = SimpleNamespace(config=ServerConfig(think_budget=cap, after_tool_think_budget=after_cap))
-        return h._think_budget(req, after_tool)
-
-    assert budget(None, True, 2048, 512) == 512
-    assert budget(None, False, 2048, 512) == 2048
-    assert budget(None, True, 2048, 0) == 2048
-    assert budget(256, True, 2048, 512) == 256
-    assert budget(None, True, 0, 512) == 512
+    note = {"role": "system", "content": "x"}
+    user = lambda content: {"role": "user", "content": content}
+    assert answers_tool_calls([user("hi"), asked, user([result])])
+    assert answers_tool_calls([asked, user([result, result]), note])
+    for content in ([result, text], [text], "go on", []):
+        assert not answers_tool_calls([asked, user(content)])
 
 
 def test_eviction_keeps_early_snapshots_for_a_shared_start(qwen4, head, monkeypatch):

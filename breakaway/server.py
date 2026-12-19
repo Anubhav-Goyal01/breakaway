@@ -534,18 +534,10 @@ class Handler(BaseHTTPRequestHandler):
         return send, release
 
 
-def answers_tool_calls(messages) -> bool:
-    """Whether the last user message is tool results alone, the agent going on with a task rather than a new ask.
-    Messages after it with another role, such as a system note, don't change that."""
-    for m in reversed(messages):
-        if isinstance(m, dict) and m.get("role") == "user":
-            content = m.get("content")
-            return (
-                isinstance(content, list)
-                and bool(content)
-                and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
-            )
-    return False
+def answers_tool_calls(messages: list[dict]) -> bool:
+    """Whether the last user message is tool results alone: the agent going on with a task, not a new ask."""
+    content = next((m["content"] for m in reversed(messages) if m["role"] == "user"), None)
+    return isinstance(content, list) and bool(content) and all(b["type"] == "tool_result" for b in content)
 
 
 @dataclass(frozen=True)
@@ -554,9 +546,9 @@ class ServerConfig:
     max_len: int = 65536
     verbose: bool = False
     think_budget: int = 0  # 0: no budget
+    after_tool_think_budget: int = 0  # 0: think_budget
     default_effort: str | None = None
     api_key: str | None = None
-    after_tool_think_budget: int = 0  # 0: think_budget
 
 
 class Server(ThreadingHTTPServer):
@@ -581,13 +573,13 @@ def serve(args, make_engine=None) -> Server:
     if "error" in ready:
         raise ready["error"]
     config = ServerConfig(
-        Path(args.model_dir).name,
-        args.max_len,
-        args.verbose,
-        args.think_budget,
-        args.default_effort,
-        args.api_key,
-        args.after_tool_think_budget,
+        model_name=Path(args.model_dir).name,
+        max_len=args.max_len,
+        verbose=args.verbose,
+        think_budget=args.think_budget,
+        after_tool_think_budget=args.after_tool_think_budget,
+        default_effort=args.default_effort,
+        api_key=args.api_key,
     )
     return Server((args.host, args.port), config, chat, jobs, thread, open(args.log, "a") if args.log else None)
 
