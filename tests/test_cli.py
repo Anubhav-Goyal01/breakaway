@@ -945,9 +945,10 @@ def test_a_folder_sized_by_quantization_config_alone(tmp_path):
     assert cli.too_big(32.0, model)
 
 
-def test_the_users_think_budget_replaces_the_24_gb_plans(tmp_path):
+@pytest.mark.parametrize("rest", [["--think-budget", "0"], ["--think-budget=0"]])
+def test_the_users_think_budget_replaces_the_24_gb_plans(tmp_path, rest):
     model = tmp_path / "qwen4"
     model.mkdir()
     (model / "config.json").write_text('{"quantization": {"bits": 2, "group_size": 64}}')
-    argv = cli.server_argv(model, False, ["--think-budget", "0"], 24.0)
-    assert argv.count("--think-budget") == 1 and argv[argv.index("--think-budget") + 1] == "0"
+    argv = cli.server_argv(model, False, rest, 24.0)
+    assert [a for a in argv if a.startswith("--think-budget")] == rest[:1] and argv[-len(rest) :] == rest
