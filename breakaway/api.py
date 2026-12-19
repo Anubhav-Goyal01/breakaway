@@ -242,6 +242,15 @@ class Assembler:
                 for t in tools
             }
         )
+        # MCP tool name -> its parameters, where the schema allows no others
+        self.mcp = {
+            t["function"]["name"]: set(schema["properties"])
+            for t in tools or []
+            if t["function"]["name"].startswith("mcp__")
+            and (schema := t["function"]["parameters"]).get("properties")
+            and schema.get("additionalProperties", False) is False
+            and not schema.keys() & {"patternProperties", "allOf", "anyOf", "oneOf", "$ref"}
+        }
         self.call = None  # ids of a tool call being read
         self.tool_uses = 0
         self.bad_calls = 0  # tool calls that can't be read or miss a required parameter
@@ -328,11 +337,15 @@ class Assembler:
         # The end of one call and the start of the next: perhaps two calls, perhaps a value quoting two.
         unclear = unclear or _BETWEEN_CALLS.search(text)
         call, ev = None if unclear else parse_tool_call(text, self.tools), []
+        # Claude Code passes an MCP tool's input on unchecked, so a wrong call would run.
+        if call and call[0].startswith("mcp__"):
+            known, required = self.mcp.get(call[0]), self.required[call[0]]
+            if any(k not in call[1] for k in required) or known and not call[1].keys() <= known:
+                call = None
         if call is None:
             ev = self._emit("<tool_call>" + text + close) + self._close()
             tried = _ATTEMPT.match(text)
             name = tried[1].strip() if tried else ""
-            # Claude Code passes an MCP tool's input on unchecked, so the tool would run.
             if not self.required.get(name) or name.startswith("mcp__"):
                 self.bad_calls += 1
                 return ev

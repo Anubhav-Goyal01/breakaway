@@ -968,6 +968,40 @@ def test_a_call_that_cannot_be_read_comes_back_to_the_model(chat, name, call, re
     assert [(e, d["index"]) for e, d in events] == [(k, i) for i in range(1 + sent) for k in kinds]
 
 
+@pytest.mark.parametrize(
+    "name, call, schema, runs",
+    [
+        ("mcp__a__f", {"city": "Paris"}, {}, True),
+        ("mcp__a__f", {"city": "Paris", "made_up": "x"}, {}, False),
+        ("mcp__a__f", {"city": "Paris", "made_up": "x"}, {"additionalProperties": False}, False),
+        ("mcp__a__f", {"city": "Paris", "more": "x"}, {"additionalProperties": True}, True),
+        ("mcp__a__f", {"city": "Paris", "more": "x"}, {"additionalProperties": {}}, True),
+        ("mcp__a__f", {"city": "Paris", "more": "x"}, {"patternProperties": {"^m": {}}}, True),
+        ("mcp__a__f", {"city": "Paris", "more": "x"}, {"allOf": [{"properties": {"more": {}}}]}, True),
+        ("mcp__a__f", {"city": "Paris", "more": "x"}, {"properties": {"city": {}, "more": True}}, True),
+        ("mcp__a__f", {"city": "Paris"}, {"properties": {}}, True),  # the schema names no parameter
+        ("mcp__a__f", {"days": "2"}, {}, False),  # city is required
+        ("mcp__a__f", {}, {}, False),
+        ("f", {"city": "Paris", "made_up": "x"}, {}, True),  # Claude Code refuses it
+    ],
+)
+def test_an_mcp_call_that_does_not_fit_its_schema_stays_text(chat, name, call, schema, runs):
+    """Claude Code would pass it on to the MCP server, which may run it."""
+    tools = [{**WEATHER, "name": name, "input_schema": {**WEATHER["input_schema"], **schema}}]
+    _, options = to_chat({"tools": tools, "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    text = f"<function={name}>" + "".join(f"<parameter={k}>{v}</parameter>" for k, v in call.items()) + "</function>"
+    ids = chat.tokenizer.encode(text, add_special_tokens=False).ids
+    for t in [chat.special["<tool_call>"], *ids, chat.special["</tool_call>"]]:
+        asm.token(t)
+    asm.finish(True)
+    assert (asm.tool_uses, asm.bad_calls, asm.missing_required) == (runs, not runs, 0)
+    if runs:
+        assert asm.content[0]["input"] == call
+    else:
+        assert asm.content == [{"type": "text", "text": f"<tool_call>{text}</tool_call>"}]
+
+
 def test_a_reply_that_names_the_call_tag_keeps_its_text(chat):
     """The tag is one token, quoted or not. A reply that ends by itself keeps what follows; one cut off mid-call
     drops the unfinished call."""
