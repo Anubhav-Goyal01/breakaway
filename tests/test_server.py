@@ -1638,16 +1638,17 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         log_divergence=False,
     )
     engine = prefix_cache.load_engine(args)
+    engine.chunk = 16
+    for first in (1, 2):  # a conversation in each slot, with more chunk ends than snapshots to keep
+        ids = [first] + [5 + i % 50 for i in range(100)]
+        stream, _ = engine.start(ids, 4, None, 0, pin=20)
+        assert len(list(stream)) == 4
     held = 0
     for slot in engine.slots:
         assert slot.cache.capacity == slot.head_cache.capacity == rows
-        held += slot.cache.nbytes + slot.head_cache.nbytes
-        kept = sum(
-            a.nbytes
-            for s in (engine.model.snapshot(slot.cache), engine.head.snapshot(slot.head_cache))
-            for a in s.arrays
-        )
-        held += kept * (snapshots + 2)  # beside the live state: the empty one and the pinned one
+        assert len(slot.entries) == snapshots + 1 and slot.pin == 20
+        kept = [a for e in (slot.empty, *slot.entries) for state in (e.main, e.head) for a in state.arrays]
+        held += slot.cache.nbytes + slot.head_cache.nbytes + sum({id(a): a.nbytes for a in kept}.values())
     assert estimates == [held]
 
 

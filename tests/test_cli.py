@@ -340,7 +340,7 @@ def test_a_command_held_up_by_another_says_so(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "STATE", tmp_path)
     with cli.locked():
         pass
-    assert capsys.readouterr().out == ""
+    assert capsys.readouterr().err == ""
     done = threading.Event()
 
     def second():
@@ -351,9 +351,41 @@ def test_a_command_held_up_by_another_says_so(monkeypatch, tmp_path, capsys):
         thread = threading.Thread(target=second, daemon=True)
         thread.start()
         assert not done.wait(0.3)
-        assert "waiting" in capsys.readouterr().out
+        out, err = capsys.readouterr()
+        assert "waiting" in err and out == ""  # `breakaway claude -p ... > file` keeps only the reply
     assert done.wait(5)
     thread.join()
+
+
+def test_a_command_held_up_after_its_terminal_closed_still_gets_the_lock(monkeypatch, tmp_path):
+    """It is the last session leaving: without the lock it wouldn't stop the server."""
+    import threading
+
+    class Closed:
+        def write(self, text):
+            raise OSError(5, "Input/output error")
+
+        flush = write
+
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    got = []
+
+    def leaving():
+        try:
+            with cli.locked():
+                got.append("lock")
+        except OSError as e:
+            got.append(e)
+
+    with cli.locked():
+        monkeypatch.setattr(cli.sys, "stderr", Closed())
+        monkeypatch.setattr(cli.sys, "stdout", Closed())
+        thread = threading.Thread(target=leaving, daemon=True)
+        thread.start()
+        thread.join(0.3)
+        assert got == []
+    thread.join(5)
+    assert got == ["lock"]
 
 
 def test_sessions_started_together_start_one_server(monkeypatch, tmp_path, a_48gb_mac):

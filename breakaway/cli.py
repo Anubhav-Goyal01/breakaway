@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from breakaway import __version__
@@ -176,7 +176,8 @@ def locked():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("waiting: another breakaway command is starting or stopping the server", flush=True)
+            with suppress(OSError):  # the terminal may be gone, and the server still has to be stopped
+                print("waiting: another breakaway command is starting or stopping the server", file=sys.stderr)
             fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -372,7 +373,7 @@ def claude(args, rest: list[str]) -> None:
 def start_server(args) -> None:
     log = STATE / "server.log"
     argv = server_argv(args.model_dir, not args.no_mtp, ["--port", str(args.port)], machine()[2])
-    print(f"starting the server (output in {home_relative(log)})", flush=True)
+    print(f"starting the server (output in {home_relative(log)})", file=sys.stderr)
     seen = log.stat().st_size if log.exists() else 0
     # Its own session, so a Ctrl-C meant for Claude Code doesn't stop it.
     with open(log, "a") as out:
