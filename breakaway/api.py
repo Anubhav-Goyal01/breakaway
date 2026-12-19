@@ -244,7 +244,7 @@ class Assembler:
         )
         self.call = None  # ids of a tool call being read
         self.tool_uses = 0
-        self.bad_calls = 0  # tool calls that did not parse (left as text) or miss a required parameter
+        self.bad_calls = 0  # tool calls that can't be read or miss a required parameter
         self.missing_required = 0  # of those: calls sent on as tool_use with a required parameter missing
         self.kind = "thinking" if thinking else "text"
         self.content, self.index = [], None  # finished blocks; index of the open one
@@ -322,12 +322,18 @@ class Assembler:
         ev.append(("content_block_delta", {"type": "content_block_delta", "index": self.index, "delta": delta}))
         return ev
 
-    def _tool_use(self, text: str, close: str = "") -> list:
-        """A tool_use block from the text inside <tool_call>; text that does not parse stays text."""
+    def _tool_use(self, text: str, close: str = "", unclear: bool = False) -> list:
+        """A tool_use block from the text inside <tool_call>. A call that can't be read for certain is sent without
+        input when its tool requires some: the client refuses it and the model can try again. Else it stays text."""
         # The end of one call and the start of the next: perhaps two calls, perhaps a value quoting two.
-        call = None if _BETWEEN_CALLS.search(text) else parse_tool_call(text, self.tools)
+        unclear = unclear or _BETWEEN_CALLS.search(text)
+        call = None if unclear else parse_tool_call(text, self.tools)
         if call is None:
-            return self._not_a_call(text + close)
+            tried = _ATTEMPT.match(text)
+            if not tried or not self.required.get(tried[1].strip()):
+                self.bad_calls += 1
+                return self._emit("<tool_call>" + text + close) + self._close()
+            call = tried[1].strip(), {}
         name, args = call
         if any(k not in args for k in self.required.get(name, ())):
             # Sent anyway: the client answers with a tool error the model can act on.
@@ -353,10 +359,6 @@ class Assembler:
             ("content_block_stop", {"type": "content_block_stop", "index": i}),
         ]
 
-    def _not_a_call(self, text: str) -> list:
-        self.bad_calls += 1
-        return self._emit("<tool_call>" + text) + self._close()
-
     def _close(self) -> list:
         if self.index is None:
             return []
@@ -374,9 +376,7 @@ class Assembler:
             call = text.removesuffix("</tool_call>")
             # Perhaps two calls, or one whose value never ended: run as one, it could write a wrong file.
             cut = _unbalanced(call) and (call == text or "<tool_call>" in call)
-            if cut or "</tool_call>" in call:
-                return self._not_a_call(text)
-            return self._tool_use(call, text[len(call) :])
+            return self._tool_use(call, text[len(call) :], unclear=cut or "</tool_call>" in call)
         ev = [] if self.stop_sequence else self._add(self.detok.flush())
         ev += [] if self.stop_sequence else self._emit(self.pending.rstrip())
         self.pending = ""
@@ -387,6 +387,7 @@ class Assembler:
 # value belong to the format (as vLLM's qwen3_coder parser reads it).
 _FUNCTION = re.compile(r"\s*<function=([^>\n]*)>(.*?)</function>\s*", re.DOTALL)
 _PARAMETER = re.compile(r"<parameter=([^<>\n]*)>")
+_ATTEMPT = re.compile(r"\s*<function=([^<>\n]*)>\s*<parameter\b")
 _OPEN = re.compile(r"<function=[^<>\n]*>(?=\s*(?:<parameter=|</function>))")
 _BETWEEN_CALLS = re.compile(r"</function>\s*</tool_call>\s*<tool_call>\s*<function=")
 # In a value: what can only be a mistake or a quotation after a close, a quoted call's start or end, or a close that may
