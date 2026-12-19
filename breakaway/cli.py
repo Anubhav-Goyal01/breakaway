@@ -173,7 +173,11 @@ def in_use(port: int) -> str:
 def locked():
     STATE.mkdir(parents=True, exist_ok=True)
     with open(STATE / "sessions.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("waiting: another breakaway command is starting or stopping the server", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
