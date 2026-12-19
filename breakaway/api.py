@@ -324,10 +324,8 @@ class Assembler:
 
     def _tool_use(self, text: str, close: str = "") -> list:
         """A tool_use block from the text inside <tool_call>; text that does not parse stays text."""
-        # The end of one call and the start of the next, before any quoted start: two calls, not a quotation.
-        between = _BETWEEN_CALLS.search(text)
-        two_calls = between and "<tool_call>" not in text[: between.start()]
-        call = None if two_calls else parse_tool_call(text, self.tools)
+        # The end of one call and the start of the next: perhaps two calls, perhaps a value quoting two.
+        call = None if _BETWEEN_CALLS.search(text) else parse_tool_call(text, self.tools)
         if call is None:
             return self._not_a_call(text + close)
         name, args = call
