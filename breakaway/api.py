@@ -323,17 +323,20 @@ class Assembler:
         return ev
 
     def _tool_use(self, text: str, close: str = "", unclear: bool = False) -> list:
-        """A tool_use block from the text inside <tool_call>. A call that can't be read for certain is sent without
-        input when its tool requires some: the client refuses it and the model can try again. Else it stays text."""
+        """A tool_use block from the text inside <tool_call>. A call that can't be read for certain stays text. When its
+        tool requires input, a call without any follows: the client refuses it and the model can try again."""
         # The end of one call and the start of the next: perhaps two calls, perhaps a value quoting two.
         unclear = unclear or _BETWEEN_CALLS.search(text)
-        call = None if unclear else parse_tool_call(text, self.tools)
+        call, ev = None if unclear else parse_tool_call(text, self.tools), []
         if call is None:
+            ev = self._emit("<tool_call>" + text + close) + self._close()
             tried = _ATTEMPT.match(text)
-            if not tried or not self.required.get(tried[1].strip()):
+            name = tried[1].strip() if tried else ""
+            # Claude Code passes an MCP tool's input on unchecked, so the tool would run.
+            if not self.required.get(name) or name.startswith("mcp__"):
                 self.bad_calls += 1
-                return self._emit("<tool_call>" + text + close) + self._close()
-            call = tried[1].strip(), {}
+                return ev
+            call = name, {}
         name, args = call
         if any(k not in args for k in self.required.get(name, ())):
             # Sent anyway: the client answers with a tool error the model can act on.
@@ -343,7 +346,7 @@ class Assembler:
         block = {"type": "tool_use", "id": "toolu_" + secrets.token_hex(12), "name": name, "input": args}
         self.content.append(block)
         self.tool_uses += 1
-        return [
+        return ev + [
             (
                 "content_block_start",
                 {"type": "content_block_start", "index": i, "content_block": {**block, "input": {}}},
