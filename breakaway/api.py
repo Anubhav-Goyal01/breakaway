@@ -258,7 +258,7 @@ class Assembler:
         if self.call is not None:  # inside <tool_call> ... </tool_call>
             if t == self.call_close:
                 text = self.chat.decode(self.call)
-                if text.count("<function=") <= text.count("</function>"):  # else a value is quoting the tag
+                if not _unbalanced(text):  # else a value is quoting the tag
                     self.call = None
                     self._new_block_text()
                     return self._tool_use(text, "</tool_call>")
@@ -371,7 +371,9 @@ class Assembler:
             if not ended:
                 return []
             call = text.removesuffix("</tool_call>")
-            if "</tool_call>" in call:  # perhaps two calls, and running them as one could write a wrong file
+            # Perhaps two calls, or one whose value never ended: run as one, it could write a wrong file.
+            cut = _unbalanced(call) and (call == text or "<tool_call>" in call)
+            if cut or "</tool_call>" in call:
                 return self._not_a_call(text)
             return self._tool_use(call, text[len(call) :])
         ev = [] if self.stop_sequence else self._add(self.detok.flush())
@@ -384,10 +386,12 @@ class Assembler:
 # value belong to the format (as vLLM's qwen3_coder parser reads it).
 _FUNCTION = re.compile(r"\s*<function=([^>\n]*)>(.*?)</function>\s*", re.DOTALL)
 _PARAMETER = re.compile(r"<parameter=([^<>\n]*)>")
-# In a value: where one call ends and another starts, a quoted call's start or end, or a close that may end the value
-# (the next parameter or the call's end follows).
+_OPEN = re.compile(r"<function=[^<>\n]*>")
+# In a value: what can only be a mistake or a quotation after a close, a quoted call's start or end, or a close that may
+# end the value (the next parameter or the call's end follows).
 _IN_VALUE = re.compile(
-    r"</parameter>\s*</function>\s*<function=|<function=|</function>|</parameter>(?=\s*(?:<parameter=[^<>\n]*>|\Z))"
+    r"</parameter>\s*(?P<unclear></function>\s*<function=[^<>\n]*>|<parameter\b(?!=[^<>\n]*>))"
+    r"|(?P<open><function=[^<>\n]*>)|(?P<close></function>)|</parameter>(?=\s*(?:<parameter=|\Z))"
 )
 
 
@@ -397,19 +401,23 @@ def _strip_newline(v: str) -> str:
 
 
 def _value_end(body: str, start: int) -> int:
-    """Where the value at `start` ends, -1 if nowhere or when a second call follows it. It may quote the format: a
-    close inside a quoted call counts only when there is no other."""
+    """Where the value at `start` ends, -1 if nowhere or unclear: the client then refuses the call for lacking it. It
+    may quote the format: a close inside a quoted call counts only when there is no other."""
     depth, quoted = 0, -1
     for m in _IN_VALUE.finditer(body, start):
-        if m[0] == "<function=":
+        if m["open"]:
             depth += 1
-        elif m[0] == "</function>":
+        elif m["close"]:
             depth = max(depth - 1, 0)
         elif depth == 0:
-            return m.start() if m[0] == "</parameter>" else -1
-        elif quoted < 0 and m[0] == "</parameter>":
+            return -1 if m["unclear"] else m.start()
+        elif quoted < 0 and not m["unclear"]:
             quoted = m.start()
     return quoted if quoted >= 0 else body.rfind("</parameter>", start)
+
+
+def _unbalanced(text: str) -> bool:
+    return len(_OPEN.findall(text)) > text.count("</function>")
 
 
 def _parameters(body: str) -> dict | None:
@@ -417,7 +425,7 @@ def _parameters(body: str) -> dict | None:
     out, at = {}, 0
     while (m := _PARAMETER.search(body, at)) and (end := _value_end(body, m.end())) >= 0:
         name, value = m[1].strip(), body[m.end() : end]
-        if out.setdefault(name, value) != value:
+        if out.setdefault(name, value).strip() != value.strip():
             return None
         at = end
     return out

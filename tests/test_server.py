@@ -709,7 +709,8 @@ def test_a_parameter_given_twice_counts_once_or_refuses_the_call():
     from breakaway.api import parse_tool_call
 
     call = "<function=Write><parameter=file_path>a</parameter><parameter=content>x</parameter><parameter=file_path>{}</parameter></function>"
-    assert parse_tool_call(call.format("a"), {"Write": {}}) == ("Write", {"file_path": "a", "content": "x"})
+    for again in ("a", "\na\n"):
+        assert parse_tool_call(call.format(again), {"Write": {}}) == ("Write", {"file_path": "a", "content": "x"})
     assert parse_tool_call(call.format("b"), {"Write": {}}) is None
 
 
@@ -719,6 +720,13 @@ def test_a_second_function_in_one_call_never_enters_a_value():
     one = "<function=Write><parameter=file_path>{0}</parameter>\n<parameter=content>{0}</parameter></function>"
     name, args = parse_tool_call(one.format("a") + "\n" + one.format("b"), {"Write": {}})
     assert args == {"file_path": "a"}  # without its content the client refuses it
+
+
+def test_a_malformed_next_parameter_never_enters_a_value():
+    from breakaway.api import parse_tool_call
+
+    call = '<function=Edit><parameter=old_string>a</parameter>\n<parameter=new_string>b</parameter>\n<parameter name="x">1</parameter></function>'
+    assert parse_tool_call(call, {"Edit": {}}) == ("Edit", {"old_string": "a"})  # the client refuses it
 
 
 def test_a_quoted_parameter_with_a_new_name_still_ends_the_value():
@@ -821,20 +829,38 @@ def test_a_call_whose_value_quotes_the_call_tags_is_read_whole(chat):
         assert [b.get("input") for b in asm.content] == [{"city": want}] and asm.bad_calls == 0
 
 
-def test_a_call_that_never_balances_is_not_run_together_with_the_next(chat):
+@pytest.mark.parametrize("value, calls", [("<function=", 2), ("</function>", 2), ("<function=x>", 0)])
+def test_two_calls_are_never_run_together(chat, value, calls):
+    """A value with one unmatched tag of the format: both calls are read, or both stay text."""
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
     opens, closes = chat.special["<tool_call>"], chat.special["</tool_call>"]
     tools = {"tools": [{**WEATHER, "name": name} for name in ("f", "g")]}
     _, options = to_chat({**tools, "messages": [{"role": "user", "content": "x"}]})
     asm = Assembler(chat, thinking=False, tools=options["tools"])
-    first, second = (
-        f"<function={f}><parameter=city>{v}</parameter></function>" for f, v in (("f", "<function="), ("g", "b"))
-    )
+    first, second = (f"<function={f}><parameter=city>{v}</parameter></function>" for f, v in (("f", value), ("g", "b")))
     for t in [opens, *enc(first), closes, opens, *enc(second), closes]:
         asm.token(t)
     asm.finish(True)
-    text = f"<tool_call>{first}</tool_call><tool_call>{second}</tool_call>"
-    assert asm.content == [{"type": "text", "text": text}] and asm.bad_calls == 1
+    if calls:
+        assert [b["input"] for b in asm.content] == [{"city": value}, {"city": "b"}]
+    else:
+        text = f"<tool_call>{first}</tool_call><tool_call>{second}</tool_call>"
+        assert asm.content == [{"type": "text", "text": text}] and asm.bad_calls == 1
+
+
+@pytest.mark.parametrize("tagged", [True, False])
+def test_a_reply_that_stops_after_a_quoted_call_is_not_run(chat, tagged):
+    """The value around the quoted call never ended, so the call would write half of it."""
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    opens, closes = [chat.special["<tool_call>"]], [chat.special["</tool_call>"]]
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    quoted = enc("<function=f><parameter=city>b</parameter></function>")
+    quoted = opens + quoted + closes if tagged else quoted
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    for t in [*opens, *enc("<function=get_weather><parameter=city>a "), *quoted]:
+        asm.token(t)
+    asm.finish(True)
+    assert asm.tool_uses == 0 and asm.bad_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -866,7 +892,7 @@ def test_a_whole_call_that_lacks_only_its_closing_tag_is_used(chat):
     enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
     _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
     call = "<function=get_weather><parameter=city>{}</parameter></function>"
-    for city, end in (("Paris", []), ("<function=", [chat.special["</tool_call>"]])):  # the second never balances
+    for city, end in (("Paris", []), ("<function=x>", [chat.special["</tool_call>"]])):  # the second never balances
         asm = Assembler(chat, thinking=False, tools=options["tools"])
         for t in [chat.special["<tool_call>"], *enc(call.format(city)), *end]:
             asm.token(t)
