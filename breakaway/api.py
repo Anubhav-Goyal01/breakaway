@@ -324,7 +324,9 @@ class Assembler:
 
     def _tool_use(self, text: str, close: str = "") -> list:
         """A tool_use block from the text inside <tool_call>; text that does not parse stays text."""
-        call = parse_tool_call(text, self.tools)
+        # A closing tag ahead of the first opening one: the end of one call and the start of the next, not a quotation.
+        two_calls = -1 < text.find("</tool_call>") < text.find("<tool_call>")
+        call = None if two_calls else parse_tool_call(text, self.tools)
         if call is None:
             return self._not_a_call(text + close)
         name, args = call

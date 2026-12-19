@@ -829,6 +829,20 @@ def test_a_call_whose_value_quotes_the_call_tags_is_read_whole(chat):
         assert [b.get("input") for b in asm.content] == [{"city": want}] and asm.bad_calls == 0
 
 
+def test_two_edits_that_wrap_a_block_are_not_run_as_one(chat):
+    """The first adds a quoted call's start and the second its end, so the two together look like one whole call."""
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    opens, closes = chat.special["<tool_call>"], chat.special["</tool_call>"]
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    call = "<function=get_weather><parameter=city>{}</parameter></function>"
+    for value in ("<function=f>\n<parameter=x>", "</function>"):
+        for t in [opens, *enc(call.format(value)), closes]:
+            asm.token(t)
+    asm.finish(True)
+    assert asm.tool_uses == 0 and asm.bad_calls == 1
+
+
 @pytest.mark.parametrize(
     "value, calls", [("<function=", 2), ("</function>", 2), ("<function=x>\nA", 2), ("<function=x><parameter=y>", 0)]
 )
