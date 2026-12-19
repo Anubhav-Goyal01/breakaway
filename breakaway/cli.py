@@ -31,7 +31,8 @@ PLANS = (
     (48, 4, 131072, ()),
     (36, 4, 65536, ()),
     (32, 3, 65536, SMALL),
-    (24, 2, 65536, SMALL),
+    # The 2-bit model's long thinking rarely ended at 6,144 tokens, and sessions stalled on it; at 2,048 they finished.
+    (24, 2, 65536, (*SMALL, "--think-budget", "2048")),
 )
 # Small Macs' windows by the GPU memory macOS lets MLX use: MLX's measured peak (GiB) on a prompt filling each window,
 # largest first. A window is used when that limit is a GiB above its peak; below every one, the smallest window.

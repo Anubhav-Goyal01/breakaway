@@ -698,7 +698,7 @@ def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "memory, source, window, output, extra",
     [
-        (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, 8000, list(SMALL)),
+        (24.0, "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq", 65536, 8000, [*SMALL, "--think-budget", "2048"]),
         (32.0, "Thuul/Qwen4-35B-A3B-mlx-3bit-dwq", 65536, 8000, list(SMALL)),
         (36.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 65536, 8000, []),
         (48.0, "unsloth/Qwen4-35B-A3B-MLX-4bit", 131072, 16000, []),
@@ -943,3 +943,11 @@ def test_a_folder_sized_by_quantization_config_alone(tmp_path):
     model.mkdir()
     (model / "config.json").write_text('{"quantization_config": {"bits": 4, "group_size": 64}}')
     assert cli.too_big(32.0, model)
+
+
+def test_the_users_think_budget_replaces_the_24_gb_plans(tmp_path):
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / "config.json").write_text('{"quantization": {"bits": 2, "group_size": 64}}')
+    argv = cli.server_argv(model, False, ["--think-budget", "0"], 24.0)
+    assert argv.count("--think-budget") == 1 and argv[argv.index("--think-budget") + 1] == "0"
