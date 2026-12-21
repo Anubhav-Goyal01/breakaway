@@ -680,6 +680,8 @@ def main(argv=None, from_cli: bool = False):
         help="the draft head scores its guesses with the main lm_head requantized to these bits when the "
         "main one has more (0: the main lm_head itself); emitted tokens always use the main lm_head",
     )
+    # Attention keys and values at 8 bits, for measuring the compact cache; not a supported setting yet.
+    p.add_argument("--kv-bits", type=int, choices=(0, 8), default=0, help=argparse.SUPPRESS)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument(
         "--api-key",

@@ -401,7 +401,7 @@ def load_engine(args) -> PrefixCache:
     path = Path(args.model_dir)
     package = package_for(path)
     # Sized on a model built without weights: arrays that are never evaluated take no memory.
-    probe = package.build(package.Config.from_file(path / "config.json"))
+    probe = package.build(package.Config.from_file(path / "config.json"), package.Options(kv_bits=args.kv_bits))
     lens = args.slot_lens or [args.max_len] * args.slots
     rows = min(sum(lens), args.held_cap or sum(lens))
     parts = [probe, Qwen4MTP(probe)] if args.mtp else [probe]
@@ -413,9 +413,9 @@ def load_engine(args) -> PrefixCache:
         files = [*path.glob("model-0*.safetensors"), *([Path(args.mtp)] if args.mtp else [])]
         resident = fits(working_set, sum(f.stat().st_size for f in files), cache)
     if resident:
-        model = load(path, options=package.Options(host_gather=False), map_host=False)
+        model = load(path, options=package.Options(host_gather=False, kv_bits=args.kv_bits), map_host=False)
     else:
-        model = load(path)
+        model = load(path, options=package.Options(kv_bits=args.kv_bits))
     head = None
     if args.mtp:
         head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
