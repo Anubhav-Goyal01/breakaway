@@ -525,9 +525,11 @@ class Attention(nn.Module):
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _attend_selections(self, q, st, k, v, tok, valid):
-        if self.use_kernels and not self.kv_bits and q.shape[0] == 1:
+        if self.use_kernels and q.shape[0] == 1:
             idx = mx.where(valid, tok, -1)[0]  # the kernel skips -1
-            out = indexed_attention(q[0], st.keys[0], st.values[0], idx, self.scale)
+            # It reads bfloat16 rows: at kv_bits, the call's unpacked ones.
+            keys, values = (k[0], v[0]) if self.kv_bits else (st.keys[0], st.values[0])
+            out = indexed_attention(q[0], keys, values, idx, self.scale)
             if out is not None:
                 return out[None]
         return mx.fast.scaled_dot_product_attention(
