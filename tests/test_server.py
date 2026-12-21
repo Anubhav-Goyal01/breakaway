@@ -3,6 +3,7 @@ import json
 import queue
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -449,6 +450,14 @@ def server(qwen4, head, qwen4_path):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
     stop(srv)  # the worker and its two-slot engine too, not only the HTTP side
+
+
+def _logged(path, n):
+    """The first n lines of a --log file, waiting for them: a request's line is written after its reply is sent."""
+    deadline = time.monotonic() + 10
+    while path.read_text().count("\n") < n and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return [json.loads(line) for line in path.read_text().splitlines()]
 
 
 def _post(url, body):
@@ -1593,7 +1602,6 @@ class _FakeEngine:
         def stream():
             if self.trickle:  # a long reply, a token every 20 ms (until the worker stops reading)
                 self.trickle = False
-                import time
 
                 try:
                     for i in range(1500):
@@ -1678,13 +1686,12 @@ def test_the_server_sends_an_unreadable_call_back_until_the_model_is_stuck_on_it
         assert last["stop_reason"] == "end_turn" and [b["type"] for b in last["content"]] == ["text"]
     finally:
         srv.shutdown()
-    rows = [json.loads(line) for line in (tmp_path / "log").read_text().splitlines()]
+    rows = _logged(tmp_path / "log", 2)
     assert [r.get("unreadable") for r in rows if r.get("path") == "/v1/messages"] == [call, call]
 
 
 def test_a_streamed_request_waiting_behind_another_gets_pings(chat, qwen4_path, monkeypatch):
     import http.client
-    import time
 
     from breakaway.server import Handler
 
@@ -1767,18 +1774,19 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
     ask = {"role": "user", "content": "look at a.py"}
     call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}
     result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x = 1"}]}
+    log = tmp_path / "log"
     try:
-        for messages, own in (([ask], {}), ([ask, call, result], {}), ([ask], {"budget_tokens": 1024})):
+        for n, (messages, own) in enumerate((([ask], {}), ([ask, call, result], {}), ([ask], {"budget_tokens": 1024}))):
             thinking = {"type": "enabled", **own}
             body = json.dumps({"model": "m", "max_tokens": 4096, "messages": messages, "thinking": thinking}).encode()
             url = f"http://127.0.0.1:{srv.server_address[1]}/v1/messages"
             request = urllib.request.Request(url, body, {"content-type": "application/json"})
             with pytest.raises(urllib.error.HTTPError):
                 urllib.request.urlopen(request, timeout=10)
+            logged = _logged(log, n + 1)  # in request order
     finally:
         server.stop(srv)
     assert [r - 2048 for r in reserved] == [2048, 512, 1024]
-    logged = [json.loads(line) for line in (tmp_path / "log").read_text().splitlines()]
     assert [r["after_tool"] for r in logged] == [False, True, False]
 
 
@@ -1928,7 +1936,6 @@ def test_a_dead_worker_gets_an_error_not_a_hang(chat, qwen4_path):
 
 def test_a_client_gone_during_prefill_cancels_it_and_the_next_request_runs(chat, qwen4_path):
     import socket
-    import time
 
     engine = _FakeEngine(
         chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], hold=True
@@ -1955,7 +1962,6 @@ def test_a_client_gone_during_prefill_cancels_it_and_the_next_request_runs(chat,
 def test_a_client_gone_while_tokens_flow_stops_the_reply(chat, qwen4_path):
     """A non-streamed request whose client leaves while tokens keep arriving is cancelled within the check interval."""
     import socket
-    import time
 
     engine = _FakeEngine(
         chat.tokenizer.encode("Hello.", add_special_tokens=False).ids, chat.special["<|im_end|>"], trickle=True
@@ -2035,7 +2041,6 @@ def test_a_bug_after_the_stream_opened_ends_it_with_an_error_event(chat, qwen4_p
 
 def test_a_stream_the_model_cannot_finish_ends_in_an_error_that_is_logged(chat, qwen4_path, tmp_path):
     """A cache that can't grow mid-reply: the client gets an error event, --log says so, the next request works."""
-    import time
 
     hello = chat.tokenizer.encode("Hello there.", add_special_tokens=False).ids
     engine = _FakeEngine(hello, chat.special["<|im_end|>"])
@@ -2054,10 +2059,7 @@ def test_a_stream_the_model_cannot_finish_ends_in_an_error_that_is_logged(chat, 
         assert events[-1] == {"type": "error", "error": {"type": "api_error", "message": "cache cannot grow"}}
         engine.start = whole
         assert json.loads(_post(url + "/v1/messages", SHORT).read())["content"][0]["text"] == "Hello there."
-        deadline = time.monotonic() + 10  # a line is written after its reply is sent
-        while log.read_text().count("\n") < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        errors = [json.loads(line).get("error") for line in log.read_text().splitlines()]
+        errors = [r.get("error") for r in _logged(log, 2)]
         assert sorted(errors, key=str) == ["MemoryError: cache cannot grow", None]
     finally:
         srv.shutdown()
