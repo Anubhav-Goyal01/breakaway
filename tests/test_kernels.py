@@ -960,6 +960,40 @@ def test_sparse_attend_is_gather_then_attention(n, dtype):
     assert mx.array_equal(got, want).item()
 
 
+@pytest.mark.parametrize("n", [2052, 9000])
+def test_sparse_attend_reads_8_bit_rows_as_gather_dequantize_then_attention(n):
+    """Kept 8-bit rows (Attention._pack's layout) unpacked in the kernel: MLX attention over the gathered rows after
+    mx.dequantize, within bfloat16 rounding of the unpacked values."""
+    from breakaway.kernels import sparse_attend
+
+    mx.random.seed(n)
+    rows = 40960
+
+    def pack(x):
+        w, scales, biases = mx.quantize(x, group_size=64, bits=8)
+        pairs = mx.stack([scales, biases], axis=-1).reshape(*scales.shape[:-1], -1).astype(mx.bfloat16)
+        return mx.concatenate([w, pairs.view(mx.uint32)], axis=-1)
+
+    def unpack(r):
+        pairs = r[..., 64:].view(mx.bfloat16)
+        return mx.dequantize(r[..., :64], pairs[..., 0::2], pairs[..., 1::2], group_size=64, bits=8)
+
+    keys = pack(mx.random.normal((1, 2, rows, 256)).astype(mx.bfloat16))
+    values = pack(mx.random.normal((1, 2, rows, 256)).astype(mx.bfloat16))
+    q = (mx.random.normal((1, 16, 1, 256)) * 0.3).astype(mx.bfloat16)
+    tok = mx.random.randint(0, rows, (1, 1, n)).astype(mx.int32)
+    valid = mx.random.uniform(shape=(1, 1, n)) > 0.1
+    if not sparse_attend.fits(q, keys, tok):
+        pytest.skip("MLX runs this attention in one pass on this device")
+    first = mx.arange(0, 2 * rows, rows).reshape(1, -1, 1)
+    k = unpack(mx.take(keys.reshape(-1, 68), first + tok[:, :1], axis=0))
+    v = unpack(mx.take(values.reshape(-1, 68), first + tok[:, :1], axis=0))
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=256**-0.5, mask=valid[:, None])
+    got = sparse_attend.attend(q, keys, values, tok, valid, 256**-0.5)
+    assert got.shape == want.shape
+    assert mx.allclose(got.astype(mx.float32), want.astype(mx.float32), atol=2e-3, rtol=1e-2).item()
+
+
 def _select_reference(scores, n_complete, last_visible, last_row, r, k):
     """Indexer._select with MLX ops (argpartition), cols = 0..n-1."""
     B, S, n = scores.shape

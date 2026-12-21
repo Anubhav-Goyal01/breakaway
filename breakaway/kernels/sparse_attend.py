@@ -160,11 +160,74 @@ _PASS2 = """
     }
 """
 
+_UNPACK = """
+// N values from lane * N on of a kept 8-bit row: WV words of values, then one word per 64 values holding the
+// group's bfloat16 scale (low half) and bias (high half). value = scale * byte + bias, as mx.dequantize.
+template <typename T, int N>
+inline void unpack_row(const device uint32_t* row, uint lane, int WV, thread T* out) {
+    const device uint8_t* bytes = (const device uint8_t*)row;
+    const int first = int(lane) * N;
+    const uint32_t pair = row[WV + first / 64];
+    const float s = as_type<float>(pair << 16);
+    const float b = as_type<float>(pair & 0xffff0000u);
+    for (int j = 0; j < N; j++) {
+        out[j] = static_cast<T>(s * float(bytes[first + j]) + b);
+    }
+}
+"""
+
+
+def _packed(source: str) -> str:
+    """_PASS1 reading kept 8-bit rows (W words each) in place of T rows."""
+    for a, b in (
+        (
+            "const device T* kbase = keys + size_t(kv_batch_head_idx) * ROWS * D + simd_lid * qk_per_thread;",
+            "const device uint32_t* kbase = keys + size_t(kv_batch_head_idx) * ROWS * W;",
+        ),
+        (
+            "const device T* vbase = values + size_t(kv_batch_head_idx) * ROWS * V + simd_lid * v_per_thread;",
+            "const device uint32_t* vbase = values + size_t(kv_batch_head_idx) * ROWS * W;",
+        ),
+        (
+            """            const device T* kp = kbase + size_t(rows[i + t * BLOCKS]) * D;
+            for (int j = 0; j < qk_per_thread; j++) {
+                k_reg[t][j] = kp[j];
+            }""",
+            "            unpack_row<T, qk_per_thread>(kbase + size_t(rows[i + t * BLOCKS]) * W, simd_lid, WV, k_reg[t]);",
+        ),
+        (
+            """            const device T* vp = vbase + size_t(rows[i + t * BLOCKS]) * V;
+            for (int j = 0; j < v_per_thread; j++) {
+                v_reg[t][j] = vp[j];
+            }""",
+            "            unpack_row<T, v_per_thread>(vbase + size_t(rows[i + t * BLOCKS]) * W, simd_lid, WV, v_reg[t]);",
+        ),
+        (
+            """            const device T* kp = kbase + size_t(rows[i]) * D;
+            const device T* vp = vbase + size_t(rows[i]) * V;""",
+            """            T kp[qk_per_thread];
+            T vp[v_per_thread];
+            unpack_row<T, qk_per_thread>(kbase + size_t(rows[i]) * W, simd_lid, WV, kp);
+            unpack_row<T, v_per_thread>(vbase + size_t(rows[i]) * W, simd_lid, WV, vp);""",
+        ),
+    ):
+        assert source.count(a) == 1, a
+        source = source.replace(a, b)
+    return source
+
+
 _pass1 = mx.fast.metal_kernel(
     name="sparse_attend_pass1",
     input_names=["queries", "keys", "values", "tok", "valid", "scale"],
     output_names=["partials", "sums", "maxs"],
     source=_PASS1,
+)
+_pass1_packed = mx.fast.metal_kernel(
+    name="sparse_attend_pass1_8bit",
+    input_names=["queries", "keys", "values", "tok", "valid", "scale"],
+    output_names=["partials", "sums", "maxs"],
+    source=_packed(_PASS1),
+    header=_UNPACK,
 )
 _pass2 = mx.fast.metal_kernel(
     name="sparse_attend_pass2",
@@ -195,9 +258,15 @@ def blocks(n_keys: int, n_simds: int, arch: str | None = None) -> int:
     return 64 if n_simds >= 4 else 32
 
 
+def packed_words(D: int) -> int:
+    """Words in a kept 8-bit row of D values (Attention._pack): the values, then a scale and bias per 64."""
+    return D * 8 // 32 + D // 64
+
+
 def fits(q: mx.array, keys: mx.array, tok: mx.array) -> bool:
-    """One query a head (q (B, Hq, 1, D)), keys (B, Hkv, rows, D), tok (B, 1, N): where MLX
-    would attend the gathered rows with its two-pass kernel and four keys a step (TK = 4)."""
+    """One query a head (q (B, Hq, 1, D)), keys (B, Hkv, rows, D) or kept 8-bit rows (B, Hkv, rows,
+    packed_words(D)) uint32, tok (B, 1, N): where MLX would attend the gathered rows with its two-pass
+    kernel and four keys a step (TK = 4)."""
     B, Hq, S, D = q.shape
     Hkv = keys.shape[1]
     arch = gpu_architecture()
@@ -207,7 +276,7 @@ def fits(q: mx.array, keys: mx.array, tok: mx.array) -> bool:
         and 32 * (Hq // Hkv) <= 1024
         and D % 32 == 0
         and q.dtype in (mx.bfloat16, mx.float16)
-        and keys.dtype == q.dtype
+        and (keys.dtype == q.dtype or (keys.dtype == mx.uint32 and D % 64 == 0 and keys.shape[-1] == packed_words(D)))
         and arch[-1:] in ("d", "s")
         and tok.shape[-1] >= 1024
         and tok.shape[0] == B
@@ -219,10 +288,12 @@ def attend(
 ) -> mx.array:
     """mx.fast.scaled_dot_product_attention(q, k, v, scale, mask=valid[:, None]) with k, v the
     rows tok of keys and values (per batch entry and kv head), without gathering them.
-    q (B, Hq, 1, D); keys, values (B, Hkv, rows, D); tok (B, 1, N) int; valid (B, 1, N) bool."""
+    q (B, Hq, 1, D); keys, values (B, Hkv, rows, D), or kept 8-bit rows unpacked as they are read;
+    tok (B, 1, N) int; valid (B, 1, N) bool."""
     B, Hq, _, D = q.shape
     Hkv = keys.shape[1]
-    V = values.shape[-1]
+    packed = keys.dtype == mx.uint32
+    V = D if packed else values.shape[-1]
     N = tok.shape[-1]
     gqa = Hq // Hkv
     nb = blocks(N, gqa)
@@ -236,7 +307,9 @@ def attend(
         ("BLOCKS", nb),
         ("TK", 4),
     ]
-    partials, sums, maxs = _pass1(
+    if packed:
+        tmpl += [("W", keys.shape[-1]), ("WV", D * 8 // 32)]
+    partials, sums, maxs = (_pass1_packed if packed else _pass1)(
         inputs=[q, keys, values, tok.astype(mx.int32), valid, mx.array([scale], dtype=mx.float32)],
         template=tmpl,
         grid=(Hkv * 32, B * gqa, nb),

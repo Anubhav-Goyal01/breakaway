@@ -570,7 +570,7 @@ class Attention(nn.Module):
     def _attend_selected_rows(self, q, keys, values, tok, valid):
         """_attend_selected for S queries as S batch entries in one call. MLX picks its attention
         kernel by key count and head shape, not batch, so each row matches its own call bit for bit."""
-        if self.use_kernels and not self.kv_bits and sparse_attend.rows_fit(q, keys, tok):
+        if self.use_kernels and sparse_attend.rows_fit(q, keys, tok):
             return sparse_attend.attend_rows(q, keys, values, tok, valid, self.scale)
         _, _, T, W = keys.shape
         first = index_range(0, self.n_kv * T, T).reshape(1, -1, 1)
@@ -583,7 +583,7 @@ class Attention(nn.Module):
         return out.transpose(2, 1, 0, 3)
 
     def _attend_selected(self, q, keys, values, tok, valid):
-        if self.use_kernels and not self.kv_bits and sparse_attend.fits(q, keys, tok[:, :1]):
+        if self.use_kernels and sparse_attend.fits(q, keys, tok[:, :1]):
             return sparse_attend.attend(q, keys, values, tok[:, :1], valid[:, :1], self.scale)
         B, _, T, W = keys.shape
         first = index_range(0, B * self.n_kv * T, T).reshape(B, -1, 1)
