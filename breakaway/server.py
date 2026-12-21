@@ -47,6 +47,7 @@ class Job:
     think_end: int | None = None
     think_close: tuple = ()
     pin: int | None = None  # PrefixCache.start's pin: where the first turn ends
+    turn_end: int | None = None  # PrefixCache.start's turn_end: just past the last message's <|im_start|>
     events: queue.Queue = field(default_factory=queue.Queue)
     cancel: threading.Event = field(default_factory=threading.Event)
 
@@ -86,7 +87,14 @@ def _run_job(engine, job, eos: set) -> None:
             # Hold room for the thinking budget and some answer, not the client's max_tokens.
             reserve = job.think_budget + 2048 if job.think_budget else None
             stream, hit = engine.start(
-                job.ids, job.n, job.sampling, job.seed, pin=job.pin, reserve=reserve, cancel=job.cancel
+                job.ids,
+                job.n,
+                job.sampling,
+                job.seed,
+                pin=job.pin,
+                reserve=reserve,
+                cancel=job.cancel,
+                turn_end=job.turn_end,
             )
             job.events.put(("start", hit))
             thinking = job.think_budget is not None
@@ -369,8 +377,12 @@ class Handler(BaseHTTPRequestHandler):
         sampling = Sampling(temperature, top_k, top_p) if temperature > 0 else None
         job = Job(ids, n, sampling, secrets.randbits(31))
         # The first turn, the effort line and any tools, ends where the second starts; the system text comes next.
-        starts = [i for i, t in enumerate(ids[:65536]) if t == chat_format.special.get("<|im_start|>")][:2]
+        im_start = chat_format.special.get("<|im_start|>")
+        starts = [i for i, t in enumerate(ids[:65536]) if t == im_start][:2]
         job.pin = starts[1] if len(starts) == 2 else None
+        job.turn_end = next(
+            (i + 1 for i in range(len(ids) - 1, max(len(ids) - 17, -1), -1) if ids[i] == im_start), None
+        )
         if thinking and budget:
             job.think_budget, job.think_end, job.think_close = (
                 budget,

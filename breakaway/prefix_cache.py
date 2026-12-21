@@ -215,9 +215,18 @@ class PrefixCache:
             self.head.restore(self.head_cache, e.head)
 
     def start(
-        self, ids: list, n: int, sampling, seed: int, pin: int | None = None, reserve: int | None = None, cancel=None
+        self,
+        ids: list,
+        n: int,
+        sampling,
+        seed: int,
+        pin: int | None = None,
+        reserve: int | None = None,
+        cancel=None,
+        turn_end: int | None = None,
     ):
-        """A token stream for the reply to ids (sampling None: greedy), and how many prompt tokens came from the cache."""
+        """A token stream for the reply to ids (sampling None: greedy), and how many prompt tokens came from the cache.
+        The last snapshot is taken at turn_end when given, else at P - 1."""
         from breakaway import speculative as sp
         from breakaway.engine import prefill
 
@@ -256,10 +265,13 @@ class PrefixCache:
             self.last["truncated"] = truncated
         # Snapshots fall on chunk multiples, so prompts that share a long start can reuse one
         # even when they differ before the end.
-        ends = list(range((hit // self.chunk + 1) * self.chunk, P - 1, self.chunk)) + [P - 1]
-        if pin is not None and hit < pin < P - 1 and pin not in ends:
+        # A prompt that keeps the conversation but starts a new message where this one starts the reply
+        # (Claude Code's compaction) shares it only up to turn_end, so the last snapshot goes there.
+        last = turn_end if turn_end is not None and hit < turn_end < P - 1 else P - 1
+        ends = list(range((hit // self.chunk + 1) * self.chunk, last, self.chunk)) + [last]
+        if pin is not None and hit < pin < last and pin not in ends:
             ends = sorted(ends + [pin])
-        todo = ends if hit < P - 1 else []
+        todo = ends if hit < last else []
         # Snapshots cost memory while prefill runs, so only those eviction would keep are taken.
         old = len(self.entries)
         take = self._evict([(len(e.ids), e.pinned) for e in self.entries] + [(b, b == pin) for b in todo])
@@ -285,6 +297,13 @@ class PrefixCache:
                     )
                 )
             a = b
+        if a < P - 1:
+            if self.head:
+                _, pending = sp.feed(
+                    self.model, self.head, x[:, a : P - 1], self.cache, self.head_cache, pending, self.chunk
+                )
+            else:
+                prefill(self.model, x[:, a : P - 1], self.cache, self.chunk)
         self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
 

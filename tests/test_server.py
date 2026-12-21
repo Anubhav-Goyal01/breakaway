@@ -1512,6 +1512,7 @@ class _FakeEngine:
     def __init__(self, reply: list, eos: int, hold=False, bad_last=0, trickle=False):
         self.mx, self.reply, self.eos, self.hold, self.bad_last = mx, reply, eos, hold, bad_last
         self.cancelled, self.calls, self.trickle, self.stopped = [], 0, trickle, []
+        self.started = []  # (ids, turn_end) of each start
 
     @property
     def last(self):
@@ -1520,8 +1521,9 @@ class _FakeEngine:
             raise RuntimeError("numbers failed")
         return {"slot": 0, "hit": 0}
 
-    def start(self, ids, n, sampling, seed, pin=None, reserve=None, cancel=None):
+    def start(self, ids, n, sampling, seed, pin=None, reserve=None, cancel=None, turn_end=None):
         self.calls += 1
+        self.started.append((ids, turn_end))
         if self.hold:
             self.hold = False
             got = cancel.wait(20) if cancel is not None else False
@@ -1566,6 +1568,35 @@ def _fake_server(qwen4_path, engine):
     srv = serve(args, make_engine=lambda: engine)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_a_compaction_shares_the_prompt_up_to_the_turn_end_the_engine_was_given(chat, qwen4_path):
+    """turn_end is just past the last <|im_start|>. Claude Code compacts by sending the same conversation with
+    its instruction beside the tool results: that prompt matches the last one exactly up to turn_end."""
+    engine = _FakeEngine(chat.tokenizer.encode("Done.", add_special_tokens=False).ids, chat.special["<|im_end|>"])
+    srv, url = _fake_server(qwen4_path, engine)
+    asked = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "t1", "name": "get_weather", "input": {"city": "Oslo"}}],
+    }
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": "18C, clear"}
+    turns = [{"role": "user", "content": "Weather in Oslo?"}, asked]
+    compact = {"type": "text", "text": "Your task is to create a detailed summary of the conversation so far."}
+    try:
+        for last in ([result], [result, compact]):
+            body = {
+                "model": "qwen4",
+                "max_tokens": 16,
+                "tools": [WEATHER],
+                "messages": [*turns, {"role": "user", "content": last}],
+            }
+            _post(url + "/v1/messages", body).read()
+    finally:
+        srv.shutdown()
+    (a, end), (b, _) = engine.started
+    im_start = chat.special["<|im_start|>"]
+    assert a[end - 1] == im_start and im_start not in a[end:], (len(a), end)
+    assert b[:end] == a[:end] and b[end] != a[end]
 
 
 def test_a_streamed_request_waiting_behind_another_gets_pings(chat, qwen4_path, monkeypatch):
@@ -1631,7 +1662,7 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
     reserved = []
 
     class Engine:
-        def start(self, ids, n, sampling, seed, pin, reserve, cancel):
+        def start(self, ids, n, sampling, seed, pin, reserve, cancel, turn_end):
             reserved.append(reserve)
             raise RuntimeError("no model here")
 
@@ -1980,6 +2011,43 @@ def test_auto_keeps_the_tables_in_gpu_memory_only_when_everything_fits(ram_gb, r
     working_set = int(ram_gb * (1 << 30) * 0.75)  # macOS recommends about 75 to 78% of RAM for the GPU
     model, cache = 34_500_000_000 + 544_000_000, 114_688 * (25_600 + 2_560) + 64_536_584 * 2 * 11
     assert fits(working_set, model, cache) is resident
+
+
+@pytest.mark.parametrize("with_head", [False, True])
+def test_a_snapshot_at_turn_end_serves_a_prompt_that_starts_another_message_there(with_head):
+    """Given turn_end, the last snapshot is taken there instead of at P - 1, so a prompt that keeps the conversation
+    and starts another message where this one starts the reply (a compaction) reads only its new tokens. Replies
+    don't change."""
+    from breakaway.models.qwen4 import Options, build, mtp
+    from breakaway.models.qwen4.config import Qwen4Config
+    from breakaway.prefix_cache import PrefixCache
+
+    from .test_ngram import _TINY_DEFAULTS
+
+    model = build(Qwen4Config(**_TINY_DEFAULTS), Options(use_kernels=False))
+    head = mtp.Qwen4MTP(model) if with_head else None
+    ids = [5 + i % 50 for i in range(203)]
+    end = len(ids) - 3
+    later = ids[:end] + [60 + i % 30 for i in range(40)]
+
+    def reply(engine, prompt, **kw):
+        stream, hit = engine.start(prompt, 4, None, 0, **kw)
+        out = list(stream)
+        stream.close()
+        return out, hit
+
+    fresh = lambda: PrefixCache(model, head, max_len=1024, snapshots=2, chunk=16, slots=1)
+    warm = fresh()
+    assert reply(warm, ids, turn_end=end)[0] == reply(fresh(), ids)[0]
+    out, hit = reply(warm, later)
+    assert hit == end
+    assert out == reply(fresh(), later)[0]
+    follow_up = ids[:-1] + [70 + i % 20 for i in range(30)]  # the reply and the next message, after the same start
+    warm = fresh()
+    reply(warm, ids, turn_end=end)
+    out, hit = reply(warm, follow_up)
+    assert hit == end
+    assert out == reply(fresh(), follow_up)[0]
 
 
 def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeypatch, tmp_path):
