@@ -160,7 +160,9 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
         else:  # after tool results
             chat.append({"role": "user", "content": ask})
     options = {}
-    thinking = body.get("thinking") or {}
+    # As in the Anthropic API, a request that doesn't ask for thinking gets none (Claude Code leaves the field out
+    # when thinking is turned off).
+    thinking = body.get("thinking") or {"type": "disabled"}
     if not isinstance(thinking, dict):
         raise RequestError("thinking: expected an object")
     if thinking.get("type") == "disabled":

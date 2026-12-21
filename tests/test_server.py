@@ -29,6 +29,7 @@ def test_requests_map_to_template_messages():
                 },
                 {"role": "user", "content": [{"type": "text", "text": "2+2?"}]},
             ],
+            "thinking": {"type": "adaptive"},
             "output_config": {"effort": "max"},
         }
     )
@@ -144,7 +145,11 @@ def test_a_mid_conversation_system_message_renders_as_qwen_and_ollama_render_it(
             "tools": [{"type": "web_search_20260318", "name": "web_search"}],
         },
         {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "prefill"}]},
-        {"messages": [{"role": "user", "content": "x"}], "output_config": {"effort": "huge"}},
+        {
+            "messages": [{"role": "user", "content": "x"}],
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "huge"},
+        },
         {"messages": []},
         {"messages": [{"role": "user", "content": [{"type": "audio", "source": {}}]}]},
         {"messages": ["hi"]},
@@ -1463,11 +1468,20 @@ def test_slots_of_different_lengths_take_only_what_fits(qwen4, head):
 def test_default_effort_applies_only_when_the_request_names_none():
     """--default-effort applies to a request without output_config.effort. One that names an
     effort keeps its own, and thinking off stays off."""
-    msgs = [{"role": "user", "content": "x"}]
-    assert to_chat({"messages": msgs}, "low")[1] == {"reasoning_effort": "low"}
-    assert to_chat({"messages": msgs, "output_config": {"effort": "max"}}, "low")[1] == {"reasoning_effort": "xhigh"}
+    msgs, on = [{"role": "user", "content": "x"}], {"type": "adaptive"}
+    assert to_chat({"messages": msgs, "thinking": on}, "low")[1] == {"reasoning_effort": "low"}
+    got = to_chat({"messages": msgs, "thinking": on, "output_config": {"effort": "max"}}, "low")[1]
+    assert got == {"reasoning_effort": "xhigh"}
     assert to_chat({"messages": msgs, "thinking": {"type": "disabled"}}, "low")[1] == {"enable_thinking": False}
-    assert to_chat({"messages": msgs})[1] == {}
+    assert to_chat({"messages": msgs, "thinking": on})[1] == {}
+
+
+@pytest.mark.parametrize("extra", [{}, {"thinking": None}])
+def test_a_request_that_does_not_ask_for_thinking_gets_none(extra):
+    """As in the Anthropic API. Claude Code leaves the field out when thinking is turned off
+    (MAX_THINKING_TOKENS=0)."""
+    msgs = [{"role": "user", "content": "x"}]
+    assert to_chat({"messages": msgs, **extra}, "low")[1] == {"enable_thinking": False}
 
 
 def test_a_pinned_snapshot_at_the_system_prompt_end_is_kept(qwen4, head):

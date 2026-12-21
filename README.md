@@ -144,7 +144,8 @@ curl -s 127.0.0.1:8080/v1/messages -H 'content-type: application/json' -d '{
   "messages": [{"role": "user", "content": "Say hi."}]}'
 ```
 
-The reply should hold one text block. Thinking is on unless a request turns it off, as this one does.
+The reply should hold one text block. As with Anthropic's API, a request thinks only when it asks to, with
+`"thinking": {"type": "adaptive"}` or `"enabled"`; this one turns it off explicitly.
 
 <details>
 <summary>What the server supports, and its options</summary>
