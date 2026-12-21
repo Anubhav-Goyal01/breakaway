@@ -498,19 +498,22 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
 @pytest.mark.parametrize("S", [2, 3, 5])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("kernels", [False, True])
-def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels):
+@pytest.mark.parametrize("kv_bits", [0, 8])
+def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels, kv_bits):
     """Attention._attend_selected_rows equals one _attend_selected call per query, bit for bit,
-    below and above MLX's 1,024-key kernel switch, in and out of mx.compile."""
+    below and above MLX's 1,024-key kernel switch, in and out of mx.compile, on bfloat16 and on
+    kept 8-bit rows."""
     import types
 
     from breakaway.models.qwen4.model import Attention
 
     mx.random.seed(n_sel + S)
     H, n_kv, D, T = 16, 2, 256, 4096  # 2,052: the served selection, (budget / r + 1) * r
-    att = types.SimpleNamespace(n_kv=n_kv, scale=D**-0.5, use_kernels=kernels)
+    att = types.SimpleNamespace(n_kv=n_kv, head_dim=D, scale=D**-0.5, use_kernels=kernels, kv_bits=kv_bits)
+    att._pack, att._unpack = types.MethodType(Attention._pack, att), types.MethodType(Attention._unpack, att)
     q = mx.random.normal((1, H, S, D)).astype(mx.bfloat16)
-    keys = mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16)
-    values = mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16)
+    keys = att._pack(mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16))
+    values = att._pack(mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16))
     tok = mx.random.randint(0, T, (1, S, n_sel))
     valid = mx.random.uniform(shape=(1, S, n_sel)) < 0.9
 
@@ -533,6 +536,39 @@ def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels
     a, b = per_row(q, keys, values, tok, valid), rows(q, keys, values, tok, valid)
     assert a.shape == b.shape == (1, H, S, D) and a.dtype == b.dtype
     assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize("L,S", [(0, 512), (6000, 300)])
+def test_prefill_attention_on_8_bit_rows_is_the_kernel_on_their_unpacked_values(L, S):
+    """Attention._attend_selections at kv_bits=8 runs indexed_attention on the call's unpacked rows: bit for bit
+    the bfloat16 path over a cache holding those same values."""
+    import types
+
+    from breakaway.kernels import indexed_attention
+    from breakaway.models.qwen4.model import Attention
+
+    if indexed_attention.default_variant() is None:
+        pytest.skip("no indexed_attention kernel on this device")
+    mx.random.seed(L + S)
+    H, n_kv, D, T, topk = 16, 2, 256, 8192, 2048
+
+    def att(kv_bits):
+        a = types.SimpleNamespace(n_kv=n_kv, head_dim=D, scale=D**-0.5, use_kernels=True, kv_bits=kv_bits)
+        a._pack, a._unpack = types.MethodType(Attention._pack, a), types.MethodType(Attention._unpack, a)
+        return a
+
+    a8, a0 = att(8), att(0)
+    q = mx.random.normal((1, H, S, D)).astype(mx.bfloat16)
+    kept = [a8._pack(mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16)) for _ in range(2)]
+    tok = mx.random.randint(0, L + S, (1, S, topk))
+    valid = mx.random.uniform(shape=(1, S, topk)) < 0.9
+    st8 = types.SimpleNamespace(keys=kept[0], values=kept[1])
+    k8, v8 = (a8._unpack(x[:, :, : L + S]) for x in kept)
+    got = Attention._attend_selections(a8, q, st8, k8, v8, tok, valid)
+    st0 = types.SimpleNamespace(keys=a8._unpack(kept[0]), values=a8._unpack(kept[1]))
+    want = Attention._attend_selections(a0, q, st0, st0.keys[:, :, : L + S], st0.values[:, :, : L + S], tok, valid)
+    assert got.shape == (1, H, S, D)
+    assert mx.array_equal(got, want).item()
 
 
 @pytest.mark.parametrize("S", [1, 2, 3, 300])
