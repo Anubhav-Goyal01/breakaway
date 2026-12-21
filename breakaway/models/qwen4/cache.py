@@ -7,6 +7,7 @@ import mlx.core as mx
 from breakaway.runtime import positional, recurrent
 
 DEFAULT_PART_MAX_LEN = 8192  # minimum buffer length when a layer allocates on first use
+BLOCK = 4  # the indexer's compress ratio r, positions per block (Qwen4Config.indexer_compress_ratio)
 
 
 @dataclass
@@ -26,7 +27,7 @@ class AttentionState:
     keys: mx.array | None = positional(axis=2)  # (B, kv_heads, capacity, head_dim)
     values: mx.array | None = positional(axis=2)
     index_keys: mx.array | None = positional(axis=1)
-    block_keys: mx.array | None = positional(axis=1)  # row t: key of the block of r rows ending at t
+    block_keys: mx.array | None = positional(axis=1, every=BLOCK)  # row b: key of block b, once it is complete
 
     @property
     def max_len(self) -> int:
