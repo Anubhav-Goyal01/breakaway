@@ -24,9 +24,20 @@ jobs:
       - run: uv sync --locked --group dev
       - run: uvx ruff@0.17.7 check
       - run: uvx ruff@0.17.7 format --check
+      # The tokenizer and config at the pinned revision, for the server tests below; no weights.
+      - run: >-
+          uv run --locked python -c "from huggingface_hub import snapshot_download;
+          from breakaway.prepare import SOURCES, TOKENIZER;
+          repo, revision = SOURCES[4];
+          snapshot_download(repo, revision=revision, allow_patterns=[*TOKENIZER, 'config.json'], local_dir='tokenizer')"
       # Metal kernels and the model files aren't available here: these files run on the CPU.
       - run: >-
           uv run --locked pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_indexer.py
           tests/test_load.py tests/test_server.py tests/test_cli.py
         env:
           BREAKAWAY_DEVICE: cpu
+      # The server tests again, now with the tokenizer: those that need the weights are skipped (tests/conftest.py).
+      - run: uv run --locked pytest -q tests/test_server.py
+        env:
+          BREAKAWAY_DEVICE: cpu
+          BREAKAWAY_QWEN4: tokenizer

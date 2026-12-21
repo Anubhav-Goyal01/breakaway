@@ -138,6 +138,27 @@ def qwen4_with(pair, qwen4_path):
     return make
 
 
+def _needs_weights(item) -> bool:
+    import inspect
+
+    if {"qwen4", "pair", "mtp_path"} & set(item.fixturenames):
+        return True
+    funcs = [d.func for name in item.fixturenames for d in item._fixtureinfo.name2fixturedefs.get(name, ())]
+    return any(" load(" in inspect.getsource(f) for f in [*funcs, item.function])
+
+
+def pytest_collection_modifyitems(config, items):
+    """With BREAKAWAY_QWEN4 a folder holding only the tokenizer and config (as in CI), the tests that need the
+    weights are skipped and the rest run."""
+    path = os.environ.get("BREAKAWAY_QWEN4")
+    if not path or any(Path(path).glob("model*.safetensors")):
+        return
+    skip = pytest.mark.skip(reason="BREAKAWAY_QWEN4 holds no weights")
+    for item in items:
+        if "qwen4_path" in item.fixturenames and _needs_weights(item):
+            item.add_marker(skip)
+
+
 def pytest_configure(config):
     """Keep at most 0.5 GB of freed buffers, so the reference's prompt pass fits beside the pair.
     No result changes."""
