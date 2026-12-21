@@ -1010,6 +1010,12 @@ def test_two_unreadable_calls_in_a_row_end_the_retries():
     assert not stuck_on_unreadable([ask, refused, result])
     assert not stuck_on_unreadable([ask, refused, result, ran, result, refused, result])
     assert not stuck_on_unreadable([ask, {"role": "assistant", "content": "plain"}, ask, refused, result])
+    assert not stuck_on_unreadable([ask, refused, result, refused, result, ask])
+    typed = {"role": "user", "content": [result["content"][0], {"type": "text", "text": "try the other file"}]}
+    assert not stuck_on_unreadable([ask, refused, result, refused, typed])
+    assert not stuck_on_unreadable(
+        [ask, refused, result, {**refused, "content": [{"type": "tool_use", "name": None}]}, result]
+    )
 
 
 def test_a_call_with_a_close_in_its_value_and_none_after_it_is_not_run(chat):
@@ -1653,7 +1659,7 @@ def test_the_server_sends_an_unreadable_call_back_until_the_model_is_stuck_on_it
         assert first["stop_reason"] == "tool_use" and first["content"][-1]["name"] == "unreadable_tool_call"
         refused = {"role": "assistant", "content": first["content"]}
         result = {"type": "tool_result", "tool_use_id": first["content"][-1]["id"], "content": "No such tool available"}
-        turns = [ask, refused, {"role": "user", "content": [result]}] * 2
+        turns = [ask, *[refused, {"role": "user", "content": [result]}] * 2]
         last = json.loads(_post(url + "/v1/messages", {**body, "messages": turns}).read())
         assert last["stop_reason"] == "end_turn" and [b["type"] for b in last["content"]] == ["text"]
     finally:

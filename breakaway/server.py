@@ -564,13 +564,26 @@ def answers_tool_calls(messages: list[dict]) -> bool:
 
 
 def stuck_on_unreadable(messages: list[dict]) -> bool:
-    """Whether the last two replies each ended in a call that couldn't be read: the turn then ends as text, so a model
-    stuck on one call doesn't use up the client's steps."""
-    replies = [m["content"] for m in messages if m["role"] == "assistant"][-2:]
-    calls = [
-        [b.get("name", "") for b in c if b.get("type") == "tool_use"] if isinstance(c, list) else [] for c in replies
-    ]
-    return len(calls) == 2 and all(any(n.startswith(UNREADABLE) for n in names) for names in calls)
+    """Whether the conversation ends in two rounds in a row of a call that couldn't be read and the client's refusal:
+    the turn then ends as text, so a model stuck on one call doesn't use up the client's steps. A message from the
+    user in between starts over."""
+
+    def refused(m):
+        return (
+            m["role"] == "assistant"
+            and isinstance(m["content"], list)
+            and any(b.get("type") == "tool_use" and str(b.get("name")).startswith(UNREADABLE) for b in m["content"])
+        )
+
+    def results(m):
+        return (
+            m["role"] == "user"
+            and isinstance(m["content"], list)
+            and all(b.get("type") == "tool_result" for b in m["content"])
+        )
+
+    last = messages[-4:]
+    return len(last) == 4 and refused(last[0]) and results(last[1]) and refused(last[2]) and results(last[3])
 
 
 @dataclass(frozen=True)

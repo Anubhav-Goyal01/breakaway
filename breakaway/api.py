@@ -343,7 +343,7 @@ class Assembler:
             self.bad_calls += 1
             self.unreadable = self.unreadable or text[:200]
             # Text that only writes about the format stays text.
-            if not (self.retry and self.tools and _ATTEMPT.match(text)):
+            if not (self.retry and _ATTEMPT.match(text)):
                 return ev
             call = self.unreadable_name, {}
         name, args = call
