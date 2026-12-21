@@ -53,7 +53,9 @@ working memory, macOS counts about 30 GB for the server while it serves a 32K-to
 
 You need [uv](https://docs.astral.sh/uv/), which installs a suitable Python for breakaway if you
 don't have one, and [Claude Code](https://code.claude.com) for `breakaway claude`. `pipx install
-breakaway` works too, with Python 3.12 or newer. Setting it up needs about 70 GB of free disk space.
+breakaway` works too, with Python 3.12 or newer. Setting it up needs about 68 GB of free disk on a Mac
+with 36 GB of memory or more, 60 GB on 32 GB and 52 GB on 24 GB, or half that if the model is already in
+your Hugging Face cache.
 
 <details>
 <summary>What setup does, and where the model goes</summary>
