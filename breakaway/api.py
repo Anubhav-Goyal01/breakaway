@@ -211,10 +211,14 @@ class Detokenizer:
         return now[len(before) :]
 
 
-class Assembler:
-    """Tokens in, Messages API stream events (name, data) out, with stop sequences and tool calls."""
+UNREADABLE = "unreadable_tool_call"
 
-    def __init__(self, chat: ChatFormat, thinking: bool, stop_sequences=(), tools=None):
+
+class Assembler:
+    """Tokens in, Messages API stream events (name, data) out, with stop sequences and tool calls. retry: an unreadable
+    call goes back to the client as a tool it doesn't have, so the model gets another try."""
+
+    def __init__(self, chat: ChatFormat, thinking: bool, stop_sequences=(), tools=None, retry: bool = True):
         self.chat, self.stops = chat, [s for s in stop_sequences if s]
         self.think_end = chat.special.get("</think>")
         self.call_open, self.call_close = chat.special.get("<tool_call>"), chat.special.get("</tool_call>")
@@ -242,6 +246,11 @@ class Assembler:
                 for t in tools
             }
         )
+        self.retry = retry
+        self.unreadable_name = UNREADABLE
+        while self.unreadable_name in (self.tools or {}):
+            self.unreadable_name += "_"
+        self.unreadable = None  # the start of the first call that couldn't be read, for the log
         self.call = None  # ids of a tool call being read
         self.tool_uses = 0
         self.bad_calls = 0  # tool calls that can't be read or miss a required parameter
@@ -323,20 +332,20 @@ class Assembler:
         return ev
 
     def _tool_use(self, text: str, close: str = "", unclear: bool = False) -> list:
-        """A tool_use block from the text inside <tool_call>. A call that can't be read for certain stays text. When its
-        tool requires input, a call without any follows: the client refuses it and the model can try again."""
+        """A tool_use block from the text inside <tool_call>. A call that can't be read for certain stays text, and when
+        the model meant one, a call to a tool the client doesn't have follows: the client refuses it, nothing runs, and
+        the model can try again."""
         # The end of one call and the start of the next: perhaps two calls, perhaps a value quoting two.
         unclear = unclear or _BETWEEN_CALLS.search(text)
         call, ev = None if unclear else parse_tool_call(text, self.tools), []
         if call is None:
             ev = self._emit("<tool_call>" + text + close) + self._close()
-            tried = _ATTEMPT.match(text)
-            name = tried[1].strip() if tried else ""
-            # Claude Code passes an MCP tool's input on unchecked, so the tool would run.
-            if not self.required.get(name) or name.startswith("mcp__"):
-                self.bad_calls += 1
+            self.bad_calls += 1
+            self.unreadable = self.unreadable or text[:200]
+            # Text that only writes about the format stays text.
+            if not (self.retry and self.tools and _ATTEMPT.match(text)):
                 return ev
-            call = name, {}
+            call = self.unreadable_name, {}
         name, args = call
         if any(k not in args for k in self.required.get(name, ())):
             # Sent anyway: the client answers with a tool error the model can act on.

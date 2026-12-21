@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from breakaway import __version__
-from breakaway.api import EFFORTS, Assembler, RequestError, to_chat
+from breakaway.api import EFFORTS, UNREADABLE, Assembler, RequestError, to_chat
 from breakaway.chat import ChatFormat
 from breakaway.cli import home_relative
 from breakaway.prefix_cache import DEPTH, load_engine
@@ -391,7 +391,9 @@ class Handler(BaseHTTPRequestHandler):
             )
         self.stats.update(think_budget=job.think_budget, after_tool=after_tool)
         self.server.jobs.put(job)
-        asm = Assembler(chat_format, thinking, stops, options.get("tools"))
+        asm = Assembler(
+            chat_format, thinking, stops, options.get("tools"), retry=not stuck_on_unreadable(body["messages"])
+        )
         message = {
             "id": "msg_" + secrets.token_hex(12),
             "type": "message",
@@ -470,6 +472,8 @@ class Handler(BaseHTTPRequestHandler):
                 bad_calls=asm.bad_calls,
                 missing_required=asm.missing_required,
             )
+            if asm.unreadable:
+                self.stats["unreadable"] = asm.unreadable
             if out > 1 and first is not None:
                 self.stats["tok_s"] = round((out - 1) / max(time.perf_counter() - first, 1e-9), 1)
             if stream:
@@ -557,6 +561,16 @@ def answers_tool_calls(messages: list[dict]) -> bool:
     sent = [m["content"] for m in since if m["role"] == "user"]
     alone = (isinstance(c, list) and c and all(b["type"] == "tool_result" for b in c) for c in sent)
     return bool(sent) and all(alone)
+
+
+def stuck_on_unreadable(messages: list[dict]) -> bool:
+    """Whether the last two replies each ended in a call that couldn't be read: the turn then ends as text, so a model
+    stuck on one call doesn't use up the client's steps."""
+    replies = [m["content"] for m in messages if m["role"] == "assistant"][-2:]
+    calls = [
+        [b.get("name", "") for b in c if b.get("type") == "tool_use"] if isinstance(c, list) else [] for c in replies
+    ]
+    return len(calls) == 2 and all(any(n.startswith(UNREADABLE) for n in names) for names in calls)
 
 
 @dataclass(frozen=True)

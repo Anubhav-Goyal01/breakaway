@@ -857,7 +857,8 @@ def test_two_edits_that_wrap_a_block_are_not_run_as_one(chat, tagged):
         for t in opens + call + closes:
             asm.token(t)
     asm.finish(True)
-    assert [b.get("input") for b in asm.content] == [None, {}] and asm.bad_calls == asm.missing_required == 1
+    assert [b.get("name") for b in asm.content] == [None, "unreadable_tool_call"]
+    assert [b.get("input") for b in asm.content] == [None, {}] and asm.bad_calls == 1 and asm.missing_required == 0
 
 
 @pytest.mark.parametrize(
@@ -879,8 +880,8 @@ def test_two_calls_are_never_run_together(chat, value, calls):
     else:
         text = f"<tool_call>{first}</tool_call><tool_call>{second}</tool_call>"
         assert asm.content[0] == {"type": "text", "text": text}
-        assert [(b["name"], b["input"]) for b in asm.content[1:]] == [("f", {})]
-        assert asm.bad_calls == asm.missing_required == 1
+        assert [(b["name"], b["input"]) for b in asm.content[1:]] == [("unreadable_tool_call", {})]
+        assert asm.bad_calls == 1 and asm.missing_required == 0
 
 
 @pytest.mark.parametrize("tagged", [True, False])
@@ -895,7 +896,8 @@ def test_a_reply_that_stops_after_a_quoted_call_is_not_run(chat, tagged):
     for t in [*opens, *enc("<function=get_weather><parameter=city>a "), *quoted]:
         asm.token(t)
     asm.finish(True)
-    assert [b.get("input") for b in asm.content] == [None, {}] and asm.bad_calls == asm.missing_required == 1
+    assert [b.get("name") for b in asm.content] == [None, "unreadable_tool_call"]
+    assert [b.get("input") for b in asm.content] == [None, {}] and asm.bad_calls == 1 and asm.missing_required == 0
 
 
 @pytest.mark.parametrize(
@@ -947,16 +949,17 @@ NEXT = "</parameter></function></tool_call><tool_call><function=f><parameter=cit
         ("f", "<function=f><parameter=city>Paris</function>", ["city"], True),
         ("f", "<function= f >\n<parameter=city>Paris", ["city"], True),
         ("f", "<function=f><parameter=city>a</parameter><parameter=city>b</parameter></function>", ["city"], True),
-        ("f", "<function=f><parameter=city>Paris</function>", [], False),  # with no input it would run
-        ("f", f"<function=f><parameter=city><function=x><parameter=y>{NEXT}b</parameter></function>", [], False),
-        ("mcp__a__f", "<function=mcp__a__f><parameter=city>Paris</function>", ["city"], False),  # so would this
-        ("f", "<function=other><parameter=city>Paris</function>", ["city"], False),
+        ("f", "<function=f><parameter=city>Paris</function>", [], True),
+        ("f", f"<function=f><parameter=city><function=x><parameter=y>{NEXT}b</parameter></function>", [], True),
+        ("mcp__a__f", "<function=mcp__a__f><parameter=city>Paris</function>", ["city"], True),
+        ("f", "<function=other><parameter=city>Paris</function>", ["city"], True),
         ("f", "<function=f> names the tool.", ["city"], False),
         ("f", "It opens with <function=f><parameter=city>", ["city"], False),
     ],
 )
 def test_a_call_that_cannot_be_read_comes_back_to_the_model(chat, name, call, required, sent):
-    """Its text is shown. A call without input follows: the client refuses it, where the turn would end with text."""
+    """Its text is shown, then a call to a tool the client doesn't have: the client refuses it and runs nothing,
+    for any tool, and the model can try again. Text that only writes about the format stays text."""
     tools = [{**WEATHER, "name": name, "input_schema": {**WEATHER["input_schema"], "required": required}}]
     _, options = to_chat({"tools": tools, "messages": [{"role": "user", "content": "x"}]})
     asm = Assembler(chat, thinking=False, tools=options["tools"])
@@ -965,11 +968,48 @@ def test_a_call_that_cannot_be_read_comes_back_to_the_model(chat, name, call, re
     for t in [chat.special["<tool_call>"], *ids, chat.special["</tool_call>"]]:
         events += asm.token(t)
     events += asm.finish(True)
-    assert asm.bad_calls == 1 and asm.missing_required == asm.tool_uses == sent
+    assert asm.bad_calls == 1 and asm.missing_required == 0 and asm.tool_uses == sent
     assert asm.content[0] == {"type": "text", "text": f"<tool_call>{call}</tool_call>"}
-    assert [(b["name"], b["input"]) for b in asm.content[1:]] == [(name, {})] * sent
+    assert [(b["name"], b["input"]) for b in asm.content[1:]] == [("unreadable_tool_call", {})] * sent
+    assert asm.unreadable == call
     kinds = ["content_block_start", "content_block_delta", "content_block_stop"]
     assert [(e, d["index"]) for e, d in events] == [(k, i) for i in range(1 + sent) for k in kinds]
+
+
+def test_an_unreadable_call_stays_text_without_a_retry_and_never_takes_a_name_the_client_has(chat):
+    """retry=False (the model is stuck on one call) ends the turn with the text. The refused name never matches one of
+    the request's tools."""
+    call = "<function=f><parameter=city>Paris</function>"
+    taken = {**WEATHER, "name": "unreadable_tool_call"}
+    _, options = to_chat({"tools": [WEATHER, taken], "messages": [{"role": "user", "content": "x"}]})
+    for retry, names in ((True, ["unreadable_tool_call_"]), (False, [])):
+        asm = Assembler(chat, thinking=False, tools=options["tools"], retry=retry)
+        for t in [chat.special["<tool_call>"], *chat.tokenizer.encode(call, add_special_tokens=False).ids]:
+            asm.token(t)
+        asm.finish(True)
+        assert [b["name"] for b in asm.content[1:]] == names and asm.bad_calls == 1
+
+
+def test_two_unreadable_calls_in_a_row_end_the_retries():
+    from breakaway.server import stuck_on_unreadable
+
+    refused = {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "x"},
+            {"type": "tool_use", "id": "t", "name": "unreadable_tool_call", "input": {}},
+        ],
+    }
+    result = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "t", "content": "No such tool", "is_error": True}],
+    }
+    ran = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}
+    ask = {"role": "user", "content": "go"}
+    assert stuck_on_unreadable([ask, refused, result, refused, result])
+    assert not stuck_on_unreadable([ask, refused, result])
+    assert not stuck_on_unreadable([ask, refused, result, ran, result, refused, result])
+    assert not stuck_on_unreadable([ask, {"role": "assistant", "content": "plain"}, ask, refused, result])
 
 
 def test_a_call_with_a_close_in_its_value_and_none_after_it_is_not_run(chat):
@@ -1548,7 +1588,7 @@ class _FakeEngine:
         return stream(), 0
 
 
-def _fake_server(qwen4_path, engine):
+def _fake_server(qwen4_path, engine, log=None):
     from breakaway.server import serve
 
     args = argparse.Namespace(
@@ -1563,7 +1603,7 @@ def _fake_server(qwen4_path, engine):
         after_tool_think_budget=0,
         default_effort=None,
         api_key=None,
-        log=None,
+        log=log,
     )
     srv = serve(args, make_engine=lambda: engine)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -1597,6 +1637,29 @@ def test_a_compaction_shares_the_prompt_up_to_the_turn_end_the_engine_was_given(
     im_start = chat.special["<|im_start|>"]
     assert a[end - 1] == im_start and im_start not in a[end:], (len(a), end)
     assert b[:end] == a[:end] and b[end] != a[end]
+
+
+def test_the_server_sends_an_unreadable_call_back_until_the_model_is_stuck_on_it(chat, qwen4_path, tmp_path):
+    """The reply ends in a refused call (stop_reason tool_use) and the log keeps the call's start. After two such
+    replies in a row the turn ends with the text."""
+    call = "<function=get_weather><parameter=city>Paris</function>"
+    reply = [chat.special["<tool_call>"], *chat.tokenizer.encode(call, add_special_tokens=False).ids]
+    reply.append(chat.special["</tool_call>"])
+    srv, url = _fake_server(qwen4_path, _FakeEngine(reply, chat.special["<|im_end|>"]), log=str(tmp_path / "log"))
+    ask = {"role": "user", "content": "Weather in Paris?"}
+    body = {**SHORT, "max_tokens": 64, "tools": [WEATHER], "messages": [ask]}
+    try:
+        first = json.loads(_post(url + "/v1/messages", body).read())
+        assert first["stop_reason"] == "tool_use" and first["content"][-1]["name"] == "unreadable_tool_call"
+        refused = {"role": "assistant", "content": first["content"]}
+        result = {"type": "tool_result", "tool_use_id": first["content"][-1]["id"], "content": "No such tool available"}
+        turns = [ask, refused, {"role": "user", "content": [result]}] * 2
+        last = json.loads(_post(url + "/v1/messages", {**body, "messages": turns}).read())
+        assert last["stop_reason"] == "end_turn" and [b["type"] for b in last["content"]] == ["text"]
+    finally:
+        srv.shutdown()
+    rows = [json.loads(line) for line in (tmp_path / "log").read_text().splitlines()]
+    assert [r.get("unreadable") for r in rows if r.get("path") == "/v1/messages"] == [call, call]
 
 
 def test_a_streamed_request_waiting_behind_another_gets_pings(chat, qwen4_path, monkeypatch):
