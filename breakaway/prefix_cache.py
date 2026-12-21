@@ -381,8 +381,10 @@ def cache_bytes(model, slots: int, rows: int, snapshots: int) -> int:
     """What `slots` slots take with `rows` cache rows in all, for a model or draft head built without weights."""
     from breakaway.runtime import Cache
 
-    one, two = (sum(a.nbytes for a in Cache(n, model.new_states(n)).arrays()) for n in (1, 2))
-    per_row, fixed = two - one, 2 * one - two
+    # 64 and 128 rows: a field with a row per few positions holds a whole number of them.
+    one, two = (sum(a.nbytes for a in Cache(n, model.new_states(n)).arrays()) for n in (64, 128))
+    per_row = (two - one) // 64
+    fixed = one - 64 * per_row
     # A slot keeps its live state, the empty one, the pinned one and the snapshots.
     return rows * per_row + fixed * slots * (snapshots + 3)
 

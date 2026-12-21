@@ -202,3 +202,108 @@ def test_the_first_round_runs_without_copying_the_cache():
     stream = sp.speculative_greedy_stream(m, h, prompt[:, -1:], cache, head_cache, n=8, pending=pending)
     assert len(list(stream)) == 8
     assert mx.get_peak_memory() - before < size / 2
+
+
+def _random_tiny():
+    """The tiny model with random weights (built ones are zeros, so every key would be too), growing 32 rows at a time."""
+    from mlx.utils import tree_map
+
+    from breakaway.models.qwen4 import Options, build
+    from breakaway.models.qwen4.config import Qwen4Config
+
+    from .test_ngram import _TINY_DEFAULTS
+
+    model = build(Qwen4Config(**_TINY_DEFAULTS), Options(use_kernels=False))
+    mx.random.seed(1)
+    rand = lambda a: (
+        mx.random.randint(0, 2**31, a.shape).astype(a.dtype)
+        if a.dtype == mx.uint32
+        else (mx.random.normal(a.shape) * 0.05).astype(a.dtype)
+    )
+    model.update(tree_map(rand, model.parameters()))
+    model.grow_by = 32
+    return model
+
+
+def _attention_states(cache):
+    from breakaway.models.qwen4.cache import AttentionState
+
+    return [s.mixer for s in cache.states if isinstance(s.mixer, AttentionState)]
+
+
+def _feed(model, cache, ids, start, after=lambda: None):
+    """ids[start:] in short calls of varied lengths, many checking one token more and keeping the rest; logits of each."""
+    p, out = start, []
+    steps = [(3, True), (1, True), (2, False), (7, True), (4, False), (1, False), (2, True)]
+    while p < len(ids):
+        n, rewind = steps[p % len(steps)]
+        n = min(n, len(ids) - p)
+        logits = model.forward(mx.array([ids[p : p + n] + [99] * rewind]), cache, keep_steps=rewind)
+        if rewind:
+            model.keep(cache, n)
+        out.append(logits[:, :n])
+        after()
+        p += n
+    return out
+
+
+def test_block_keys_hold_one_row_per_block_however_the_prompt_is_fed():
+    """A quarter of the rows, row b holding block b's key once the block is complete: the pooled, normed and rotated
+    mean of its 4 index keys. Fed as one prefill, or as a prefill piece and then short calls (compiled past the
+    budget) of varied lengths whose last token is often rewound, with growth past grow_by."""
+    from breakaway.models.qwen4.model import Indexer
+
+    model = _random_tiny()
+    ids = [5 + i % 50 for i in range(150)]
+    whole, parts = model.make_cache(256), model.make_cache(256)
+    model.forward(mx.array([ids]), whole)
+    model.forward(mx.array([ids[:7]]), parts)
+    _feed(model, parts, ids, 7)
+    (ix,) = [m for _, m in model.named_modules() if isinstance(m, Indexer)]
+    for cache in (whole, parts):
+        assert cache.position == 150
+        (st,) = _attention_states(cache)
+        assert st.block_keys.shape[1] == -(-cache.capacity // 4)
+        pooled = st.index_keys[:, :148].reshape(1, 37, 4, -1).astype(mx.float32).mean(axis=2)
+        want = mx.concatenate(
+            [ix.rope(ix.k_layernorm(pooled[:, b : b + 1].astype(mx.bfloat16)), offset=4 * b) for b in range(37)], axis=1
+        )
+        assert mx.allclose(st.block_keys[:, :37].astype(mx.float32), want.astype(mx.float32), atol=2e-2, rtol=2e-2)
+
+
+def test_no_call_reads_the_row_of_a_block_still_open():
+    """Those rows hold a partial key or none. Set to NaN after every call, every logit stays bit for bit the same."""
+    model = _random_tiny()
+    ids = [5 + i % 50 for i in range(150)]
+    plain, poisoned = model.make_cache(256), model.make_cache(256)
+    for cache in (plain, poisoned):
+        model.forward(mx.array([ids[:7]]), cache)
+
+    def poison():
+        for st in _attention_states(poisoned):
+            open_rows = mx.arange(st.block_keys.shape[1])[None, :, None] >= poisoned.position // 4
+            st.block_keys = mx.where(open_rows, mx.nan, st.block_keys).astype(st.block_keys.dtype)
+
+    poison()
+    for x, y in zip(_feed(model, plain, ids, 7), _feed(model, poisoned, ids, 7, poison), strict=True):
+        assert mx.array_equal(x, y).item()
+
+
+def test_a_restore_after_another_continuation_matches_a_straight_feed():
+    """Other tokens after a snapshot write the open block's row and the next; after the restore, the real tokens give
+    the logits and complete block keys of a cache that never saw the others."""
+    model = _random_tiny()
+    ids = [5 + i % 50 for i in range(160)]
+    straight, back = model.make_cache(256), model.make_cache(256)
+    for cache in (straight, back):
+        model.forward(mx.array([ids[:7]]), cache)
+        _feed(model, cache, ids[:141], 7)
+    snapshot = model.snapshot(back)
+    for other in ([70, 71, 72], [73, 74, 75, 76], [77, 78, 79], [80, 81]):
+        model.forward(mx.array([other]), back)
+    model.restore(back, snapshot)
+    for x, y in zip(_feed(model, straight, ids, 141), _feed(model, back, ids, 141), strict=True):
+        assert mx.array_equal(x, y).item()
+    for a, b in zip(_attention_states(straight), _attention_states(back), strict=True):
+        assert mx.array_equal(a.block_keys[:, :40], b.block_keys[:, :40]).item()
+        assert mx.array_equal(a.keys[:, :, :160], b.keys[:, :, :160]).item()

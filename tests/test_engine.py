@@ -55,8 +55,10 @@ def test_attention_decode_path_matches_uncompiled(qwen4, capture, layer):
             assert_close(yb, ya, f"layer {layer} position {L}")
         else:
             _check_dense_rounding(att, x[:, L : L + 1], a, L, yb)
-        for name in ("keys", "values", "index_keys", "block_keys"):
+        for name in ("keys", "values", "index_keys"):
             assert mx.array_equal(getattr(a, name), getattr(b, name)).item(), f"{name} at {L}"
+        done = (L + 1) // 4  # an open block's row is written by some paths only, and never read
+        assert mx.array_equal(a.block_keys[:, :done], b.block_keys[:, :done]).item(), f"block_keys at {L}"
         st = a
 
 
@@ -145,8 +147,10 @@ def test_attention_multi_token_decode_path(qwen4, capture, layer, S):
         err = lambda t: mx.abs(f32(t) - exact).mean().item()
         print(f"layer {layer} S={S} at {L}: decode {err(yb):.3e}, prompt path {err(ya):.3e}")
         assert err(yb) <= 1.25 * err(ya), f"layer {layer} S={S} at {L}: decode {err(yb):.2e} vs prompt {err(ya):.2e}"
-        for name in ("keys", "values", "index_keys", "block_keys"):
+        for name in ("keys", "values", "index_keys"):
             assert mx.array_equal(getattr(a, name), getattr(b, name)).item(), f"{name} S={S} at {L}"
+        done = (L + S) // 4
+        assert mx.array_equal(a.block_keys[:, :done], b.block_keys[:, :done]).item(), f"block_keys S={S} at {L}"
 
 
 @pytest.mark.parametrize("start", [1000, 2100], ids=["below_budget", "above_budget"])
