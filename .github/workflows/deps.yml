@@ -1,0 +1,55 @@
+name: deps
+
+# Nightly: the newest releases a fresh install would pick up, which ci.yml's lock never sees.
+# Every leg installs what a user's install would resolve from pyproject.toml alone: each range at its newest version.
+# The newest legs also lift the exact MLX pin; they're informational, since MLX can't reach users until we bump it.
+# Hosted runners have no Metal, so these catch API and packaging breaks only, not kernel changes.
+
+on:
+  schedule:
+    - cron: "30 23 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.mlx == 'newest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.15"]
+        mlx: [pinned, newest]
+    name: ${{ matrix.python }}, ${{ matrix.mlx }} mlx
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --group dev --upgrade
+      # The dev group can hold a runtime package below its newest release (mlx-lm's transformers caps tokenizers),
+      # so the runtime set is resolved on its own, for this Python, and installed over it.
+      - run: uv pip compile pyproject.toml --upgrade -p ${{ matrix.python }} -o runtime.txt
+      - run: uv pip install -r runtime.txt
+      - if: matrix.mlx == 'newest'
+        run: uv pip install --upgrade "mlx[cpu]"
+      # Which versions this run tested, so a failure names the one that moved.
+      - run: uv pip list
+      - run: >-
+          uv run --no-sync python -c "from huggingface_hub import snapshot_download;
+          from breakaway.prepare import SOURCES, TOKENIZER;
+          repo, revision = SOURCES[4];
+          snapshot_download(repo, revision=revision, allow_patterns=[*TOKENIZER, 'config.json'], local_dir='tokenizer')"
+      - run: >-
+          uv run --no-sync pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_indexer.py
+          tests/test_load.py tests/test_cli.py
+        env:
+          BREAKAWAY_DEVICE: cpu
+      - run: uv run --no-sync pytest -q tests/test_server.py
+        env:
+          BREAKAWAY_DEVICE: cpu
+          BREAKAWAY_QWEN4: tokenizer
