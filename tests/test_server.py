@@ -499,8 +499,11 @@ def test_messages_stream_and_reply_match_and_hit_the_prefix_cache(server, chat):
     reply = json.loads(_post(server + "/v1/messages", body).read())
     assert reply["content"] == [{"type": "text", "text": text}]
     assert reply["stop_reason"] == stop
-    P = len(_ids(chat, body["messages"][0]["content"], enable_thinking=False))
-    assert reply["usage"]["cache_read_input_tokens"] == P - 1 and reply["usage"]["input_tokens"] == 1
+    ids = _ids(chat, body["messages"][0]["content"], enable_thinking=False)
+    P = len(ids)
+    turn_end = P - ids[::-1].index(chat.special["<|im_start|>"])
+    assert reply["usage"]["cache_read_input_tokens"] == turn_end
+    assert reply["usage"]["input_tokens"] == P - turn_end
 
     count = json.loads(
         _post(server + "/v1/messages/count_tokens", {"messages": body["messages"], "thinking": body["thinking"]}).read()
