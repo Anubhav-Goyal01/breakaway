@@ -39,7 +39,7 @@ from breakaway.runtime import (
 )
 
 from . import ngram
-from .cache import DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState
+from .cache import BLOCK, DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState
 from .config import Qwen4Config
 
 
@@ -259,6 +259,8 @@ class Indexer(nn.Module):
         self.k_layernorm = Norm(c.indexer_head_dim, c.rms_norm_eps)
         self.n_heads, self.dim = c.indexer_n_heads, c.indexer_head_dim
         self.budget, self.r = c.indexer_budget, c.indexer_compress_ratio
+        if self.r != BLOCK:
+            raise ValueError(f"indexer_compress_ratio {self.r}: the cache keeps one block key per {BLOCK} positions")
         self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
 
     rope = _rope
@@ -277,7 +279,9 @@ class Indexer(nn.Module):
         pooled = windows.astype(mx.float32).mean(axis=2).astype(keys.dtype)
         # A block's key gets the rotary position of the block's first token.
         new_blocks = self.rope(self.k_layernorm(pooled), offset=start)
-        st.block_keys = _write(st.block_keys, new_blocks, L, axis=1)
+        first = (r - 1 - L) % r  # the first new position that completes a block
+        if first < S:
+            st.block_keys = _write(st.block_keys, new_blocks[:, first::r], (L + first) // r, axis=1)
         return keys
 
     def __call__(self, x: mx.array, st: AttentionState, offset: int, qk: mx.array | None = None):
@@ -293,7 +297,7 @@ class Indexer(nn.Module):
             return None
 
         n_blocks = kv_len // r
-        block_keys = st.block_keys[:, r - 1 : n_blocks * r : r]
+        block_keys = st.block_keys[:, :n_blocks]
         q = self.rope(self.q_layernorm(q).transpose(0, 2, 1, 3), offset).astype(mx.float32)
 
         n_complete = mx.broadcast_to((offset + 1 + mx.arange(S)) // r, (B, S))
@@ -365,11 +369,15 @@ class Indexer(nn.Module):
             block_key = block_key.reshape(B, S, self.dim)
         else:
             block_key = self.rope(self.k_layernorm(pooled), offset=pos - (r - 1))
-        st.block_keys = mx.slice_update(st.block_keys, block_key, pos, axes=(1,))
+        # Rows pos // r on: each gets the key at its block's last position, or at the last new one if the block is
+        # still open (a row read only once its block is complete, and rewritten when it completes).
+        first = pos // r
+        last_new = mx.minimum((first + index_range(-(-S // r))) * r + r - 1, pos + S - 1) - pos
+        st.block_keys = mx.slice_update(st.block_keys, mx.take(block_key, last_new, axis=1), first, axes=(1,))
         if nb == 0:
             return None
 
-        block_keys = st.block_keys[:, r - 1 : nb * r : r]
+        block_keys = st.block_keys[:, :nb]
         if self.use_kernels and B == 1:
             n = self.q_layernorm
             q = norm_rope(qk, n.weight, n.eps, pos, self.rope_dims, self.theta, self.n_heads, self.dim, self.dim)
@@ -429,7 +437,7 @@ class Attention(nn.Module):
         st.keys = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
         st.values = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
         st.index_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
-        st.block_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
+        st.block_keys = mx.zeros((batch, -(-T // self.indexer.r), self.indexer.dim), dtype=dtype)
 
     def stack_groups(self):
         """q, k, v and the indexer's projection read the same input, so they share one stacked buffer."""

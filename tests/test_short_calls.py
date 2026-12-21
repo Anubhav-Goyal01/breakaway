@@ -58,7 +58,9 @@ def test_short_call_equals_one_token_calls(exact, ids, start, S):
     single = mx.concatenate([exact.forward(mx.array([[t]]), b) for t in ids[start : start + S]], axis=1)
     mx.eval(multi, single)
     assert mx.array_equal(multi, single).item()
-    for x, y in zip(a.arrays(), b.arrays()):
+    for (_, name), x, y in zip(a._all, a.arrays(), b.arrays(), strict=True):
+        if name == "block_keys":  # an open block's row is written by some paths only, and never read
+            x, y = x[:, : a.position // 4], y[:, : a.position // 4]
         assert mx.array_equal(x, y).item()
 
 

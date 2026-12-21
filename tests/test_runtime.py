@@ -196,7 +196,7 @@ def test_growth_needs_the_new_rows_and_the_largest_fields_copy():
     model.grow_by = 4
     cache = model.make_cache(32)
     model.forward(TOKENS[:, :4], cache)
-    sizes = [getattr(o, n).nbytes for o, n, _ in cache._positional]
+    sizes = [getattr(o, n).nbytes for o, n, *_ in cache._positional]
     need = sum(sizes) + 2 * max(sizes)  # 4 to 8 rows
     model.available_memory = lambda: model.memory_reserve + need - 1
     with pytest.raises(MemoryError, match="cannot grow to 8 positions"):
@@ -350,3 +350,26 @@ def test_keep_steps_refuses_long_calls():
     cache = model.make_cache(64)
     with pytest.raises(ValueError, match="short calls"):
         model.forward(mx.zeros((1, 17), dtype=mx.int32), cache, keep_steps=True)
+
+
+def test_a_field_with_a_row_per_few_positions_grows_and_shrinks_with_the_others():
+    @dataclass
+    class State:
+        rows: mx.array | None = positional(axis=1)
+        blocks: mx.array | None = positional(axis=1, every=4)
+
+    class Blocks(Toy):
+        def new_states(self, capacity):
+            return [State(rows=mx.zeros((1, capacity, 2)), blocks=mx.zeros((1, -(-capacity // 4), 2)))]
+
+    model = Blocks()
+    model.grow_by = 6
+    cache = model.make_cache(30)
+    shapes = lambda: (cache.capacity, cache.states[0].blocks.shape[1])
+    assert shapes() == (6, 2)
+    model.grow(cache, 13)
+    assert shapes() == (18, 5)
+    model.grow(cache, 30)
+    assert shapes() == (30, 8)
+    model.shrink(cache, 7)
+    assert shapes() == (12, 3)

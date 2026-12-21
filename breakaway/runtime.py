@@ -20,9 +20,10 @@ POSITIONAL, RECURRENT, RING = "positional", "recurrent", "ring"
 KEPT_BY_SNAPSHOTS = (RECURRENT, RING)
 
 
-def positional(axis: int):
-    """A field with one row per position along `axis`; rolled back by moving the position."""
-    return field(default=None, metadata={"kind": POSITIONAL, "axis": axis})
+def positional(axis: int, every: int = 1):
+    """A field with one row per `every` positions along `axis` (row i for positions i * every to i * every + every - 1);
+    rolled back by moving the position."""
+    return field(default=None, metadata={"kind": POSITIONAL, "axis": axis, "every": every})
 
 
 def recurrent():
@@ -189,7 +190,9 @@ class Cache:
         self._all = list(_slots(self.states))
         self._kept = list(_slots(self.states, KEPT_BY_SNAPSHOTS))
         self._positional = [
-            (o, f.name, f.metadata["axis"]) for o, f in _fields(self.states) if f.metadata["kind"] == POSITIONAL
+            (o, f.name, f.metadata["axis"], f.metadata["every"])
+            for o, f in _fields(self.states)
+            if f.metadata["kind"] == POSITIONAL
         ]
 
     @property
@@ -197,7 +200,7 @@ class Cache:
         """Positions the buffers hold now, at most max_len."""
         if not self._positional:
             return self.max_len
-        obj, name, axis = self._positional[0]
+        obj, name, axis, _ = next(p for p in self._positional if p[3] == 1)
         return getattr(obj, name).shape[axis]
 
     def arrays(self) -> list[mx.array]:
@@ -291,7 +294,7 @@ class Runtime:
         if new <= old:
             return
         # Fields grow one at a time: the growth so far, plus one field's old buffer and pad beside its new copy.
-        sizes = [getattr(o, n).nbytes for o, n, _ in cache._positional]
+        sizes = [getattr(o, n).nbytes for o, n, _, _ in cache._positional]
         need = sum(sizes) * (new - old) // old + max(sizes) * new // old
         have = self.available_memory() - self.memory_reserve
         if need > have:
@@ -299,10 +302,10 @@ class Runtime:
                 f"cache cannot grow to {new} positions: needs {need / 2**30:.1f} GiB, "
                 f"{max(have, 0) / 2**30:.1f} GiB available after the reserve"
             )
-        for obj, name, axis in cache._positional:
+        for obj, name, axis, every in cache._positional:
             a = getattr(obj, name)
             pad = list(a.shape)
-            pad[axis] = new - old
+            pad[axis] = -(-new // every) - a.shape[axis]
             b = mx.concatenate([a, mx.zeros(pad, dtype=a.dtype)], axis=axis)
             mx.eval(b)
             del a
@@ -316,10 +319,10 @@ class Runtime:
         new = max(self.grow_by, -(-length // self.grow_by) * self.grow_by)
         if new >= cache.capacity:
             return
-        for obj, name, axis in cache._positional:
+        for obj, name, axis, every in cache._positional:
             a = getattr(obj, name)
             index = [slice(None)] * a.ndim
-            index[axis] = slice(0, new)
+            index[axis] = slice(0, -(-new // every))
             b = mx.contiguous(a[tuple(index)])
             mx.eval(b)
             del a
