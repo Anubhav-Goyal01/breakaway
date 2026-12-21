@@ -320,7 +320,7 @@ def test_only_a_head_with_its_own_lm_head_bits_loads_the_shipped_shortlist(monke
     assert (ids if ids is None else ids.size) == scored
 
 
-def _random_tiny():
+def _random_tiny(**options):
     """The tiny model with random weights (built ones are zeros, so every key would be too), growing 32 rows at a time."""
     from mlx.utils import tree_map
 
@@ -329,7 +329,7 @@ def _random_tiny():
 
     from .test_ngram import _TINY_DEFAULTS
 
-    model = build(Qwen4Config(**_TINY_DEFAULTS), Options(use_kernels=False))
+    model = build(Qwen4Config(**_TINY_DEFAULTS), Options(use_kernels=False, **options))
     mx.random.seed(1)
     rand = lambda a: (
         mx.random.randint(0, 2**31, a.shape).astype(a.dtype)
@@ -423,3 +423,35 @@ def test_a_restore_after_another_continuation_matches_a_straight_feed():
     for a, b in zip(_attention_states(straight), _attention_states(back), strict=True):
         assert mx.array_equal(a.block_keys[:, :40], b.block_keys[:, :40]).item()
         assert mx.array_equal(a.keys[:, :, :160], b.keys[:, :, :160]).item()
+
+
+def test_a_kept_8_bit_row_unpacks_to_mlx_dequantize_of_its_values():
+    from breakaway.models.qwen4.config import Qwen4Config
+    from breakaway.models.qwen4.model import Attention
+
+    from .test_ngram import _TINY_DEFAULTS
+
+    att = Attention(Qwen4Config(**_TINY_DEFAULTS), use_kernels=False, kv_bits=8)
+    x = (mx.random.normal((1, 1, 5, 64)) * 3).astype(mx.bfloat16)
+    rows = att._pack(x)
+    assert rows.dtype == mx.uint32 and rows.shape == (1, 1, 5, 64 * 8 // 32 + 64 // 64)
+    assert mx.array_equal(att._unpack(rows), mx.dequantize(*mx.quantize(x, group_size=64, bits=8), 64, 8)).item()
+    with pytest.raises(ValueError, match="kv_bits 4"):
+        Attention(Qwen4Config(**_TINY_DEFAULTS), use_kernels=False, kv_bits=4)
+
+
+def test_an_8_bit_cache_keeps_packed_rows_and_about_the_same_logits():
+    """Prompt path, then compiled short calls with rewinds, at 8 bits against bfloat16 with the same weights. The
+    model's own quality at 8 bits is measured on the real weights, not here."""
+    ids = [5 + i % 50 for i in range(110)]
+    logits = {}
+    for bits in (0, 8):
+        model = _random_tiny(kv_bits=bits)
+        cache = model.make_cache(256)
+        first = model.forward(mx.array([ids[:7]]), cache)
+        logits[bits] = mx.concatenate([first, *_feed(model, cache, ids, 7)], axis=1).astype(mx.float32)
+        (st,) = _attention_states(cache)
+        assert (st.keys.dtype, st.keys.shape[-1]) == ((mx.uint32, 17) if bits else (mx.bfloat16, 64))
+    p, q = (mx.softmax(logits[b], axis=-1) for b in (0, 8))
+    assert (p * (mx.log(p) - mx.log(q))).sum(-1).max().item() < 1e-5
+    assert mx.array_equal(logits[0].argmax(-1), logits[8].argmax(-1)).item()

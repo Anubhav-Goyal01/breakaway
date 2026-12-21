@@ -62,6 +62,9 @@ class Qwen4Options:
     # Routed experts each layer keeps in memory, the rest read from the file when a token routes to them
     # (pool.py). 0: all of them. Needs load(), host_gather and compile_decode off.
     expert_slots: int = 0
+    # 8: attention keys and values kept at 8 bits (MLX affine, groups of 64), each row its packed values then its
+    # groups' bfloat16 scale and bias; 0: bfloat16.
+    kv_bits: int = 0
 
 
 # Up to this many rows a stacked product equals the separate products bit for bit. Past it MLX
@@ -405,6 +408,9 @@ def _rowwise_matmul(a: mx.array, b: mx.array, axis: int) -> mx.array:
     return mx.concatenate(rows, axis=axis)
 
 
+KV_GROUP = 64  # values per scale and bias in a kept key or value row, at kv_bits
+
+
 def _write(buf: mx.array, x: mx.array, start: int, axis: int) -> mx.array:
     """buf with x written at `start` along `axis` (in place when buf has no other user)."""
     return mx.slice_update(buf, x, mx.array([start], dtype=mx.int32), axes=(axis,))
@@ -413,9 +419,11 @@ def _write(buf: mx.array, x: mx.array, start: int, axis: int) -> mx.array:
 class Attention(nn.Module):
     """QSA: grouped-query attention over the positions the indexer picks."""
 
-    def __init__(self, c: Qwen4Config, use_kernels: bool = True):
+    def __init__(self, c: Qwen4Config, use_kernels: bool = True, kv_bits: int = 0):
         super().__init__()
-        self.use_kernels = use_kernels
+        if kv_bits not in (0, 8):
+            raise ValueError(f"kv_bits {kv_bits}: 0 (bfloat16) or 8")
+        self.use_kernels, self.kv_bits = use_kernels, kv_bits
         q = (c.group_size, c.bits)
         # q_proj also carries the output gate, hence the factor 2.
         self.q_proj = QLinear(c.hidden_size, 2 * c.num_attention_heads * c.head_dim, *q)
@@ -434,8 +442,13 @@ class Attention(nn.Module):
     def allocate(self, st: AttentionState, capacity: int, batch: int, dtype) -> None:
         """Every buffer for `capacity` positions (the runtime grows them later)."""
         T = capacity
-        st.keys = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
-        st.values = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
+        if self.kv_bits:
+            words = self.head_dim * self.kv_bits // 32 + self.head_dim // KV_GROUP
+            st.keys = mx.zeros((batch, self.n_kv, T, words), dtype=mx.uint32)
+            st.values = mx.zeros((batch, self.n_kv, T, words), dtype=mx.uint32)
+        else:
+            st.keys = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
+            st.values = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
         st.index_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
         st.block_keys = mx.zeros((batch, -(-T // self.indexer.r), self.indexer.dim), dtype=dtype)
 
@@ -472,6 +485,21 @@ class Attention(nn.Module):
         v = vf.reshape(B, S, self.n_kv, -1).transpose(0, 2, 1, 3)
         return self.rope(q, offset), self.rope(k, offset), v, gate
 
+    def _pack(self, x: mx.array) -> mx.array:
+        """Rows as kept in the cache: x itself, or at kv_bits its packed values then each group's scale and bias."""
+        if not self.kv_bits:
+            return x
+        w, scales, biases = mx.quantize(x, group_size=KV_GROUP, bits=self.kv_bits)
+        pairs = mx.stack([scales, biases], axis=-1).reshape(*scales.shape[:-1], -1).astype(mx.bfloat16)
+        return mx.concatenate([w, pairs.view(mx.uint32)], axis=-1)
+
+    def _unpack(self, rows: mx.array) -> mx.array:
+        if not self.kv_bits:
+            return rows
+        n = self.head_dim * self.kv_bits // 32
+        pairs = rows[..., n:].view(mx.bfloat16)
+        return mx.dequantize(rows[..., :n], pairs[..., 0::2], pairs[..., 1::2], group_size=KV_GROUP, bits=self.kv_bits)
+
     def __call__(self, x: mx.array, st: AttentionState, pos, n_blocks: int = 0) -> mx.array:
         """New tokens x at `pos`: an int on the prompt path, a (1,) array in a compiled step."""
         if isinstance(pos, mx.array):
@@ -484,22 +512,23 @@ class Attention(nn.Module):
             raise ValueError(f"cache full: {L} + {S} tokens > max_len {st.max_len}")
         proj = self._projections(x)
         q, k, v, gate = self._qkv(x, L, proj)
-        st.keys = _write(st.keys, k, L, axis=2)
-        st.values = _write(st.values, v, L, axis=2)
-        k, v = st.keys[:, :, : L + S], st.values[:, :, : L + S]
+        st.keys = _write(st.keys, self._pack(k), L, axis=2)
+        st.values = _write(st.values, self._pack(v), L, axis=2)
+        kept_k, kept_v = st.keys[:, :, : L + S], st.values[:, :, : L + S]
+        k, v = self._unpack(kept_k), self._unpack(kept_v)
 
         selection = self.indexer(x, st, L, proj[3])
         if selection is None:
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal" if S > 1 else None)
         elif S == 1:
-            out = self._attend_selected(q, k, v, *selection)
+            out = self._attend_selected(q, kept_k, kept_v, *selection)
         else:
             out = self._attend_selections(q, st, k, v, *selection)
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _attend_selections(self, q, st, k, v, tok, valid):
-        if self.use_kernels and q.shape[0] == 1:
+        if self.use_kernels and not self.kv_bits and q.shape[0] == 1:
             idx = mx.where(valid, tok, -1)[0]  # the kernel skips -1
             out = indexed_attention(q[0], st.keys[0], st.values[0], idx, self.scale)
             if out is not None:
@@ -512,8 +541,8 @@ class Attention(nn.Module):
         B, S, _ = x.shape
         proj = self._projections(x)
         q, k, v, gate = self._qkv(x, pos, proj)
-        st.keys = mx.slice_update(st.keys, k, pos, axes=(2,))
-        st.values = mx.slice_update(st.values, v, pos, axes=(2,))
+        st.keys = mx.slice_update(st.keys, self._pack(k), pos, axes=(2,))
+        st.values = mx.slice_update(st.values, self._pack(v), pos, axes=(2,))
         # Checking guesses, the indexer scores and picks per row as one-token calls do: near-tied
         # block scores rounded for a several-row call can pick other blocks.
         with rows_apart(keeping_steps() and S > 1):
@@ -521,9 +550,8 @@ class Attention(nn.Module):
         if selection is None:
             n = min(self.indexer.budget, st.max_len)
             mask = (index_range(n)[None] <= (pos + index_range(S))[:, None])[None, None]
-            out = mx.fast.scaled_dot_product_attention(
-                q, st.keys[:, :, :n], st.values[:, :, :n], scale=self.scale, mask=mask
-            )
+            k, v = self._unpack(st.keys[:, :, :n]), self._unpack(st.values[:, :, :n])
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         elif S == 1:
             out = self._attend_selected(q, st.keys, st.values, *selection)
         elif B == 1:
@@ -545,26 +573,26 @@ class Attention(nn.Module):
     def _attend_selected_rows(self, q, keys, values, tok, valid):
         """_attend_selected for S queries as S batch entries in one call. MLX picks its attention
         kernel by key count and head shape, not batch, so each row matches its own call bit for bit."""
-        if self.use_kernels and sparse_attend.rows_fit(q, keys, tok):
+        if self.use_kernels and not self.kv_bits and sparse_attend.rows_fit(q, keys, tok):
             return sparse_attend.attend_rows(q, keys, values, tok, valid, self.scale)
-        _, _, T, D = keys.shape
+        _, _, T, W = keys.shape
         first = index_range(0, self.n_kv * T, T).reshape(1, -1, 1)
         rows = first + tok[0][:, None, :]
-        k = mx.take(keys.reshape(-1, D), rows, axis=0)
-        v = mx.take(values.reshape(-1, D), rows, axis=0)
+        k = self._unpack(mx.take(keys.reshape(-1, W), rows, axis=0))
+        v = self._unpack(mx.take(values.reshape(-1, W), rows, axis=0))
         out = mx.fast.scaled_dot_product_attention(
             q.transpose(2, 1, 0, 3), k, v, scale=self.scale, mask=valid[0][:, None, None, :]
         )
         return out.transpose(2, 1, 0, 3)
 
     def _attend_selected(self, q, keys, values, tok, valid):
-        if self.use_kernels and sparse_attend.fits(q, keys, tok[:, :1]):
+        if self.use_kernels and not self.kv_bits and sparse_attend.fits(q, keys, tok[:, :1]):
             return sparse_attend.attend(q, keys, values, tok[:, :1], valid[:, :1], self.scale)
-        B, _, T, D = keys.shape
+        B, _, T, W = keys.shape
         first = index_range(0, B * self.n_kv * T, T).reshape(B, -1, 1)
         rows = first + tok[:, :1]
-        k = mx.take(keys.reshape(-1, D), rows, axis=0)
-        v = mx.take(values.reshape(-1, D), rows, axis=0)
+        k = self._unpack(mx.take(keys.reshape(-1, W), rows, axis=0))
+        v = self._unpack(mx.take(values.reshape(-1, W), rows, axis=0))
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
 
 
@@ -933,7 +961,7 @@ class DecoderLayer(nn.Module):
         if self.kind == "linear_attention":
             self.linear_attn = GatedDeltaNet(c, options.use_kernels)
         else:
-            self.self_attn = Attention(c, options.use_kernels)
+            self.self_attn = Attention(c, options.use_kernels, options.kv_bits)
         self.mlp = MoE(c, options.use_kernels)
         if table_rows is not None:
             self.ple = PLE(c, table_rows, c.ple_layer_ids.index(index + 1))

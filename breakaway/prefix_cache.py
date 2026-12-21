@@ -404,7 +404,7 @@ def load_engine(args) -> PrefixCache:
     path = Path(args.model_dir)
     package = package_for(path)
     # Sized on a model built without weights: arrays that are never evaluated take no memory.
-    probe = package.build(package.Config.from_file(path / "config.json"))
+    probe = package.build(package.Config.from_file(path / "config.json"), package.Options(kv_bits=args.kv_bits))
     lens = args.slot_lens or [args.max_len] * args.slots
     rows = min(sum(lens), args.held_cap or sum(lens))
     # The head checks its guesses in calls of several tokens; experts read from the file run one token a call.
@@ -418,11 +418,12 @@ def load_engine(args) -> PrefixCache:
         files = [*path.glob("model-0*.safetensors"), *([Path(mtp)] if mtp else [])]
         resident = fits(working_set, sum(f.stat().st_size for f in files), cache)
     if args.expert_slots:
-        model = load(path, options=package.Options(expert_slots=args.expert_slots, compile_decode=False))
+        options = package.Options(expert_slots=args.expert_slots, compile_decode=False, kv_bits=args.kv_bits)
+        model = load(path, options=options)
     elif resident:
-        model = load(path, options=package.Options(host_gather=False), map_host=False)
+        model = load(path, options=package.Options(host_gather=False, kv_bits=args.kv_bits), map_host=False)
     else:
-        model = load(path)
+        model = load(path, options=package.Options(kv_bits=args.kv_bits))
     head = None
     if mtp:
         head = load_mtp(model, Path(mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)

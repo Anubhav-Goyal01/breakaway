@@ -264,6 +264,7 @@ def test_the_server_leaves_the_draft_head_out(checkpoint, monkeypatch):
         snapshots=2,
         depth=2,
         draft_lm_head_bits=0,
+        kv_bits=0,
         route_after=0,
         log_divergence=False,
     )

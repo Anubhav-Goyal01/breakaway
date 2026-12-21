@@ -679,6 +679,8 @@ def main(argv=None, from_cli: bool = False):
         "main one has more, and mostly only its 65,536 likeliest tokens, for about 75 MB (0: the whole main "
         "lm_head); emitted tokens always use the whole main lm_head",
     )
+    # Attention keys and values at 8 bits, for measuring the compact cache; not a supported setting yet.
+    p.add_argument("--kv-bits", type=int, choices=(0, 8), default=0, help=argparse.SUPPRESS)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument(
         "--api-key",
