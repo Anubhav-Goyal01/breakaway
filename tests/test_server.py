@@ -2134,7 +2134,9 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
     model = build(Qwen4Config(**_TINY_DEFAULTS), Options(use_kernels=False))
     head = mtp.Qwen4MTP(model)
     package = SimpleNamespace(
-        build=lambda config: model, Config=SimpleNamespace(from_file=lambda p: None), Options=lambda **kw: None
+        build=lambda config, options=None: model,
+        Config=SimpleNamespace(from_file=lambda p: None),
+        Options=lambda **kw: None,
     )
     estimates = []
     monkeypatch.setattr(breakaway.models, "package_for", lambda path: package)
@@ -2155,6 +2157,7 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         snapshots=snapshots,
         mtp="head",
         draft_lm_head_bits=0,
+        kv_bits=0,
         depth=2,
         route_after=0,
         log_divergence=False,
@@ -2219,6 +2222,7 @@ def test_the_model_is_wired_only_when_short_of_memory(monkeypatch, tmp_path, wor
         held_cap=0,
         snapshots=0,
         mtp=None,
+        kv_bits=0,
         depth=2,
         route_after=0,
         log_divergence=False,
