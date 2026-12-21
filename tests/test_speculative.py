@@ -215,14 +215,15 @@ def _random_tiny(**options):
 
     model = build(Qwen4Config(**_TINY_DEFAULTS), Options(use_kernels=False, **options))
     mx.random.seed(1)
-    rand = lambda a: (
-        mx.random.randint(0, 2**31, a.shape).astype(a.dtype)
-        if a.dtype == mx.uint32
-        else (mx.random.normal(a.shape) * 0.05).astype(a.dtype)
-    )
-    model.update(tree_map(rand, model.parameters()))
+    model.update(tree_map(_random_like, model.parameters()))
     model.grow_by = 32
     return model
+
+
+def _random_like(a):
+    if a.dtype == mx.uint32:
+        return mx.random.randint(0, 2**31, a.shape).astype(a.dtype)
+    return (mx.random.normal(a.shape) * 0.05).astype(a.dtype)
 
 
 def _attention_states(cache):
@@ -339,3 +340,24 @@ def test_an_8_bit_cache_keeps_packed_rows_and_about_the_same_logits():
     p, q = (mx.softmax(logits[b], axis=-1) for b in (0, 8))
     assert (p * (mx.log(p) - mx.log(q))).sum(-1).max().item() < 1e-5
     assert mx.array_equal(logits[0].argmax(-1), logits[8].argmax(-1)).item()
+
+
+def test_the_draft_head_keeps_8_bit_rows_and_drafting_changes_no_greedy_token():
+    """At kv_bits=8 the draft head's attention cache is packed like the model's, and speculative greedy decoding gives
+    the model's own greedy tokens."""
+    from mlx.utils import tree_map
+
+    import breakaway.speculative as sp
+    from breakaway.models.qwen4.mtp import Qwen4MTP
+
+    model = _random_tiny(kv_bits=8)
+    head = Qwen4MTP(model)
+    mx.random.seed(2)
+    head.update(tree_map(_random_like, head.parameters()))
+    prompt = mx.array([[5 + i % 50 for i in range(40)]])
+    want = sp.greedy(model, prompt, 12, model.make_cache(128))
+    head_cache = head.make_cache(128)
+    tokens, _ = sp.speculative_greedy(model, head, prompt, 12, model.make_cache(128), head_cache)
+    assert tokens == want
+    (st,) = _attention_states(head_cache)
+    assert (st.keys.dtype, st.keys.shape[-1]) == (mx.uint32, 17)
