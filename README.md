@@ -312,6 +312,12 @@ on in its model settings.
   without it. The two paths round differently, so a near tie between two tokens can go either way.
 - Four quality tests in `tests/test_quality.py` are marked as expected failures. In each, the
   output agrees closely with mlx-lm's, but the perplexity gap is over its limit.
+- When a tool call's value contains the model's own tool-call tags (`<function=`, `<parameter=`,
+  `</parameter>` or `</tool_call>`), for example an edit to a file that documents the format, the
+  value can be cut short or merged with the next one. The format has no escaping, so mlx-lm, vLLM
+  and llama.cpp cut such values too.
+- Two tests in `tests/test_server.py` are marked as expected failures for this: a quoted call start
+  that takes in the next value, and a quoted `</tool_call>` that ends the value early.
 - If macOS drops the n-gram tables from memory during a session, the next long request can take
   about 3 seconds longer while they are read back from disk.
 - 16 GB hasn't run on a real 16 GB Mac yet. It was tested on a 48 GB Mac with the GPU memory limited
