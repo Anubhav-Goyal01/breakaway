@@ -23,21 +23,28 @@ and `serve` and `claude` pick its settings:
 | 36 GB | 4-bit | 34.5 GB | 68 GB | about 28 GB | 64K tokens | 6,144 tokens |
 | 32 GB | 3-bit | about 29 GB | 60 GB | about 20 GB | 64K tokens | 6,144 tokens |
 | 24 GB | 2-bit | about 25 GB | 52 GB | about 16 GB | 64K tokens | 2,048 tokens |
-| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 11 GB | 48K tokens | 2,048 tokens |
+| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 9 GB | 48K tokens | 2,048 tokens |
 
-The memory column is the peak on a long prompt, measured on the 48 GB Mac.
+The memory column comes from the 48 GB Mac, and not the same way for every row. For 48 GB it is what
+macOS counts for the server on a 32K-token prompt. For 24 and 32 GB it is the GPU memory in use at
+its peak on a prompt that fills the context. For 16 GB it is that peak over 40 minutes of a Claude
+Code session, with prompts up to 31,000 tokens. For 36 GB it is an estimate from an earlier session.
 
 A 16 GB Mac can't hold the whole 2-bit model in memory, so breakaway keeps the parts in use in
 memory and reads the rest from the SSD as it runs. It is slower: an estimated 11 to 14 tokens per
-second on a base M4 with 16 GB, and a minute or more before the first reply of a session. Later
-releases will make it faster.
+second on a base M4 with 16 GB, and a minute or more before the first reply of a session. Each
+reply also starts a few seconds later than on bigger Macs, because new text is read through all the
+expert layers on the SSD. Close other apps: the server needs about 9 of the 16 GB. Later releases
+will make it faster.
 
 The setups below 48 GB were tested on a 48 GB Mac. For 24 and 32 GB, the memory was measured against
-what a Mac of that size lets the GPU use, and each was run in a Claude Code session. For 16 GB, the
-memory was held to a 16 GB Mac's and measured on a 23,000-token prompt, where it ran at 24 tokens
-per second on the 48 GB Mac. The speeds above are estimates from that run (see Known issues). On a
-24 GB Mac the 2-bit model is slower and writes longer replies, so turns that use subagents take a
-while. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on macOS 27.2.
+what a Mac of that size lets the GPU use, and each was run in a Claude Code session. The 16 GB setup
+was tested on a 48 GB Mac with the GPU memory limited to what a 16 GB Mac allows. The rest of the
+Mac's memory was not limited. There, on a 20,000-token prompt, it wrote the same tokens as the whole
+model held in memory, and over 40 minutes of a Claude Code session it wrote 19 to 23 tokens per
+second. The speed given above for a base M4 is an estimate, not a measurement (see Known issues).
+On a 24 GB Mac the 2-bit model is slower and writes longer replies, so turns that use subagents take
+a while. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on macOS 27.2.
 Chips before the M5 haven't been tested on real hardware (see Known issues).
 
 <picture>
@@ -69,9 +76,10 @@ working memory, macOS counts about 30 GB for the server while it serves a 32K-to
 
 On a 16 GB Mac, macOS gives the GPU less memory than the 2-bit model needs. Most of the model is its
 expert layers, about 10 GB in the 2-bit file, and each token uses only a few of them. breakaway
-keeps as many as fit in memory and reads the others from the SSD when a token needs them. This
-doesn't change what the model writes. A long prompt uses nearly all of them, so each one reads the
-expert layers through once, a layer at a time. Speculative decoding is off on 16 GB Macs.
+keeps a fixed share of them in memory and reads the others from the SSD when a token needs them. It
+is the same model and the same weights; nothing is approximated. A long prompt uses nearly all of
+them, so each one reads through the expert layers on the SSD, a layer at a time. Speculative
+decoding is off on 16 GB Macs.
 
 ## Install
 
@@ -199,6 +207,9 @@ The options you are most likely to change (`breakaway serve --help` lists all of
   the server's defaults, where memory ran short. `auto` picks `resident` only when the
   model, its caches and a 4 GB margin fit in GPU memory, which should mean 64 GB of RAM or more.
   That hasn't been tested on a 64 GB Mac yet.
+- `--expert-slots` sets how many experts each layer keeps in memory. The rest are read from the
+  model file as tokens need them, and speculative decoding is off. The default, 0, keeps them all
+  in memory. `breakaway serve` sets it on 16 GB Macs.
 
 </details>
 
@@ -301,9 +312,10 @@ on in its model settings.
   output agrees closely with mlx-lm's, but the perplexity gap is over its limit.
 - If macOS drops the n-gram tables from memory during a session, the next long request can take
   about 3 seconds longer while they are read back from disk.
-- 16 GB hasn't run on a real 16 GB Mac yet. It was tested on a 48 GB Mac held to a 16 GB Mac's
-  memory, and its speed is estimated from that run: a base M4 with 16 GB has a slower GPU and SSD.
-  If you try it, please open an issue with what `breakaway doctor` prints and the speed you see.
+- 16 GB hasn't run on a real 16 GB Mac yet. It was tested on a 48 GB Mac with the GPU memory limited
+  to what a 16 GB Mac allows, and the rest of the Mac's memory was not limited. Its speed is an
+  estimate: a base M4 with 16 GB has a slower GPU and SSD. If you try it, close other apps first,
+  and please open an issue with what `breakaway doctor` prints and the speed you see.
 - Chips before the M5 (M1 to M4) haven't been tested on real hardware. They take a different path
   in a few kernels, the same switch mlx-lm makes for its attention kernel. Forced on the M5, that
   path passes its kernel tests, and its long-prompt output matches mlx-lm's on the same path bit for
