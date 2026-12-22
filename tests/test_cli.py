@@ -636,6 +636,7 @@ def test_sessions_started_together_start_one_server(monkeypatch, tmp_path, a_48g
     monkeypatch.setattr(cli, "STATE", tmp_path)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/true")
     monkeypatch.setattr(cli, "probe", lambda port: "breakaway" if up_at and time.monotonic() >= up_at[0] else None)
+    monkeypatch.setattr(cli, "server_header", lambda port: f"breakaway/{cli.__version__}")
     monkeypatch.setattr(cli.subprocess, "Popen", popen)
     monkeypatch.setattr(cli.subprocess, "call", lambda argv, env: time.sleep(0.5) or 0)
     monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
@@ -800,7 +801,7 @@ def test_a_stray_file_among_the_sessions_is_ignored(monkeypatch, tmp_path):
 def _fake_session(monkeypatch, tmp_path, call):
     monkeypatch.setattr(cli, "STATE", tmp_path)
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/true")
-    monkeypatch.setattr(cli, "probe", lambda port: "breakaway")
+    monkeypatch.setattr(cli, "server_header", lambda port: f"breakaway/{cli.__version__}")
     monkeypatch.setattr(cli.subprocess, "call", call)
     stopped = []
     monkeypatch.setattr(cli, "stop_server", lambda port: stopped.append(port) or True)
@@ -974,6 +975,21 @@ def test_a_users_own_settings_for_claude_are_merged_not_dropped(monkeypatch, tmp
     assert seen["model"] == "qwen4" and seen["env"]["MY_KEY"] == "1"
     assert seen["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080"
     assert seen["rest"] == ["-p", "hi"]
+
+
+@pytest.mark.parametrize("version, said", [("0.1.0", True), (cli.__version__, False)])
+def test_claude_says_when_the_running_server_is_another_version(
+    monkeypatch, tmp_path, a_48gb_mac, signals, capsys, version, said
+):
+    """After an upgrade a server started before it keeps running the old code. On stderr: `claude -p` is piped."""
+    _fake_session(monkeypatch, tmp_path, lambda argv, env: 0)
+    monkeypatch.setattr(cli, "server_header", lambda port: f"breakaway/{version}")
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(tmp_path / "qwen4"), "claude"])
+    out, err = capsys.readouterr()
+    assert e.value.code == 0 and out == ""
+    assert (f"is breakaway 0.1.0 and this is {cli.__version__}" in err and "`breakaway stop`" in err) == said
+    assert said or err == ""
 
 
 def test_claude_code_loads_every_tool_up_front(monkeypatch):

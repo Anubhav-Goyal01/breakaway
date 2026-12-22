@@ -153,19 +153,36 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
     return [str(model_dir), *head, *plan_args, *rest]
 
 
-def probe(port: int) -> str | None:
-    """What answers on the port: "breakaway", "other", or None for nothing."""
+def server_header(port: int) -> str | None:
+    """The Server header of what answers on the port, "" if it sends none or fails; None for nothing there."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:
         conn.request("HEAD", "/")
-        server = conn.getresponse().getheader("server", "")
+        return conn.getresponse().getheader("server", "")
     except ConnectionRefusedError:
         return None
     except (OSError, http.client.HTTPException):
-        return "other"
+        return ""
     finally:
         conn.close()
+
+
+def probe(port: int) -> str | None:
+    """What answers on the port: "breakaway", "other", or None for nothing."""
+    server = server_header(port)
+    if server is None:
+        return None
     return "breakaway" if server.startswith("breakaway/") else "other"
+
+
+def warn_of_another_version(port: int) -> None:
+    name, _, version = (server_header(port) or "").partition("/")
+    if name == "breakaway" and version != __version__:
+        print(
+            f"the server on port {port} is breakaway {version} and this is {__version__}. To restart it, run "
+            "`breakaway stop`, or press Ctrl-C where `breakaway serve` runs, then run `breakaway claude` again",
+            file=sys.stderr,
+        )
 
 
 def in_use(port: int) -> str:
@@ -366,6 +383,8 @@ def claude(args, rest: list[str]) -> None:
                 sys.exit(in_use(args.port))
             if running is None:
                 start_server(args)
+            else:
+                warn_of_another_version(args.port)
             (sessions(args.port) / str(os.getpid())).touch()
     except KeyboardInterrupt:
         sys.exit(130)
