@@ -316,8 +316,9 @@ on in its model settings.
   (0 turns the limit off).
 - At 32K tokens of context, greedy output with speculative decoding can differ from greedy output
   without it. The two paths round differently, so a near tie between two tokens can go either way.
-- Four quality tests in `tests/test_quality.py` are marked as expected failures. In each, the
-  output agrees closely with mlx-lm's, but the perplexity gap is over its limit.
+- Five quality tests in `tests/test_quality.py` are marked as expected failures. In each, the
+  output agrees closely with mlx-lm's, but the perplexity gap is over its limit. They cover prompts
+  read in pieces, short context, and speculative decoding at 8K and 64K tokens.
 - When a tool call's value contains the model's own tool-call tags (`<function=`, `<parameter=`,
   `</parameter>` or `</tool_call>`), for example an edit to a file that documents the format, the
   value can be cut short or merged with the next one. The format has no escaping, so mlx-lm cuts
