@@ -21,7 +21,7 @@ compare breakaway against [mlx-lm](https://github.com/ml-explore/mlx-lm) at the 
 and store about 4 GB of reference outputs in `~/.cache/breakaway/reference`. They were run on a
 48 GB Mac.
 
-CI runs seven model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
+CI runs six model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
 `.github/workflows/ci.yml`). The other files need a Mac GPU.
 
 - `test_quality.py` is the main correctness check. It runs a fixed text through both engines and
@@ -37,6 +37,9 @@ CI runs seven model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
   restoring a snapshot puts the cache back exactly.
 - `test_speculative.py` checks speculative decoding against plain decoding.
 - `test_server.py` checks the server with the official `anthropic` client.
+- `test_pool.py` checks the 16 GB setup, where routed experts are read from the file, against the
+  whole model held in memory, on a small generated model. It needs no weights but it needs a Mac:
+  MLX on Linux can't wrap host memory without copying it, so CI doesn't run this file.
 
 ## Benchmarks
 
