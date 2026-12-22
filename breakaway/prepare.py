@@ -47,6 +47,7 @@ FOLD_ONE = (
 )
 NEEDED = ("config.json", "model.safetensors.index.json", "model-0*.safetensors", *COPIED)
 PREPARED = "prepared"  # written last: a model folder that has it was prepared to the end
+STARTED = "preparing"  # there from before the first file is replaced until PREPARED is written
 NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 SHARD = re.compile(r"(.*\.ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases)")
 PLE_LAYER = re.compile(r"model\.layers\.(\d+)\.ple\.")
@@ -208,10 +209,35 @@ def write(weights: dict[str, mx.array], dst: Path) -> None:
     (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=1))
 
 
+def refuse_others_files(dst: Path) -> None:
+    """Stop if dst holds model files with no mark that breakaway wrote them: preparing would replace them."""
+    from breakaway.cli import STATE, home_relative
+
+    if (dst / PREPARED).exists() or (dst / STARTED).exists():
+        return
+    ours = {file.name for pattern in NEEDED for file in dst.glob(pattern)}
+    found = sorted(ours | {file.name for file in dst.glob("*.safetensors")})
+    if not found:
+        return
+    # Up to 0.1.6 a setup that stopped left no mark. In breakaway's own folder, files it names without a
+    # config.json, which is written last, are from one.
+    own = dst.absolute() == STATE / "qwen4" and not dst.is_symlink()
+    if own and ours.issuperset(found) and "config.json" not in ours:
+        print(f"replacing what an unfinished setup left in {home_relative(dst)}", flush=True)
+        return
+    names = ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
+    sys.exit(
+        f"{home_relative(dst)} has model files that breakaway can't tell are its own ({names}), and setup would "
+        "replace them. Nothing was changed. Choose an empty folder. If an earlier breakaway setup that stopped left "
+        "these files, delete them and run setup again."
+    )
+
+
 def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Path | None = None) -> None:
     """Write the prepared model to dst; delete_source deletes the source only if this call downloaded it.
     head: a folder with Unsloth's config.json and model-mtp.safetensors, for a source without an MTP head
     (default: downloaded from Unsloth's repo)."""
+    refuse_others_files(dst)
     dst.mkdir(parents=True, exist_ok=True)
     src = source_dir(source, local_only=True)
     downloaded = src is None
@@ -221,6 +247,7 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
     if free < need:
         sys.exit(f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available")
     src = src or source_dir(source)
+    (dst / STARTED).touch()
     # Another source's shards are named and counted differently: left beside these, they would all be loaded.
     for old in [*dst.glob("model-0*.safetensors"), dst / "model.safetensors.index.json", dst / "config.json"]:
         old.unlink(missing_ok=True)
@@ -230,6 +257,7 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
     else:
         prepare_from(src, dst)
     (dst / PREPARED).write_text(f"{source} {REVISIONS.get(source, '')}".strip() + "\n")
+    (dst / STARTED).unlink()
     if delete_source and downloaded:
         from huggingface_hub import scan_cache_dir
 

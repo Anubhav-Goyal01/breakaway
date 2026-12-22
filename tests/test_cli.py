@@ -260,6 +260,120 @@ def test_the_prepared_mark_is_written_only_once_preparing_ends(monkeypatch, tmp_
     assert (tmp_path / "out" / prepare.PREPARED).exists()
 
 
+@pytest.fixture
+def preparing(monkeypatch, tmp_path):
+    """prepare with the source in the cache and disk to spare, its writing left out."""
+    from types import SimpleNamespace
+
+    from breakaway import prepare
+
+    monkeypatch.setattr(cli, "STATE", tmp_path / ".breakaway")
+    monkeypatch.setattr(prepare, "source_dir", lambda source, local_only=False: tmp_path / "snapshot")
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
+    monkeypatch.setattr(prepare, "prepare_from", lambda src, dst: None)
+    return prepare
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        ["config.json", "model-00001-of-00002.safetensors", "model.safetensors.index.json"],
+        ["model-00001-of-00002.safetensors"],  # no config.json: maybe someone's unfinished copy
+        ["model.safetensors"],
+        ["config.json"],
+        ["tokenizer.json"],
+    ],
+)
+@pytest.mark.parametrize("force", [[], ["--force"]])
+def test_setup_leaves_a_folder_with_another_models_files_alone(monkeypatch, tmp_path, preparing, files, force):
+    """--force prepares breakaway's own model again: it doesn't let setup replace someone else's files."""
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    monkeypatch.setattr(cli, "servers", lambda: [])
+    monkeypatch.setattr(preparing, "source_dir", lambda *a, **k: pytest.fail("went on to the download"))
+    model = tmp_path / "theirs"
+    model.mkdir()
+    for name in files:
+        (model / name).write_text(name)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(model), "setup", *force])
+    assert files[0] in e.value.code and "Nothing was changed" in e.value.code
+    assert {f.name: f.read_text() for f in model.iterdir()} == {name: name for name in files}
+
+
+def test_setup_uses_a_folder_with_other_kinds_of_files(tmp_path, preparing):
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / ".DS_Store").write_text("")
+    (model / "notes.txt").write_text("mine")
+    preparing.prepare(model)
+    assert (model / preparing.PREPARED).exists() and (model / "notes.txt").read_text() == "mine"
+
+
+def test_an_interrupted_setup_can_be_run_again(monkeypatch, tmp_path, preparing):
+    """The mark is there before the first file is replaced, so a stop at any point after leaves a folder known
+    as breakaway's, and it goes once the model is prepared."""
+    model = tmp_path / "elsewhere"
+    shard = model / "model-00001-of-00007.safetensors"
+    unlink = preparing.Path.unlink
+
+    def marked_first(path, missing_ok=False):
+        assert (model / preparing.STARTED).exists()
+        unlink(path, missing_ok=missing_ok)
+
+    def interrupted(src, dst):
+        shard.write_text("")
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(preparing.Path, "unlink", marked_first)
+        m.setattr(preparing, "prepare_from", interrupted)
+        for _ in range(2):
+            with pytest.raises(KeyboardInterrupt):
+                preparing.prepare(model)
+    assert shard.exists() and not (model / preparing.PREPARED).exists()
+    preparing.prepare(model)
+    assert [f.name for f in model.iterdir()] == [preparing.PREPARED]
+
+
+def test_a_download_that_stops_does_not_claim_the_folder(monkeypatch, tmp_path, preparing):
+    def stopped(source, local_only=False):
+        return None if local_only else sys.exit("download failed")
+
+    monkeypatch.setattr(preparing, "source_dir", stopped)
+    with pytest.raises(SystemExit, match="download failed"):
+        preparing.prepare(tmp_path / "qwen4")
+    assert not any((tmp_path / "qwen4").iterdir())
+
+
+def test_a_setup_an_older_version_left_unfinished_is_resumed_in_the_default_folder(tmp_path, preparing, capsys):
+    """Up to 0.1.6 nothing marked it. Only breakaway writes in ~/.breakaway/qwen4, and config.json comes last."""
+    model = tmp_path / ".breakaway" / "qwen4"
+    model.mkdir(parents=True)
+    shard = model / "model-00001-of-00007.safetensors"
+    shard.write_text("")
+    preparing.prepare(model)
+    assert not shard.exists() and (model / preparing.PREPARED).exists()
+    assert "replacing what an unfinished setup left" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name, linked", [("config.json", False), ("model.safetensors", False), ("notes.txt", True)])
+def test_a_model_put_in_the_default_folder_is_left_alone(tmp_path, preparing, name, linked):
+    """A whole model copied there, weights under a name setup never writes, or the folder linked to where another
+    program keeps its weights."""
+    model = tmp_path / ".breakaway" / "qwen4"
+    model.parent.mkdir()
+    files = tmp_path / "theirs" if linked else model
+    files.mkdir()
+    if linked:
+        model.symlink_to(files)
+    (files / name).write_text("{}")
+    shard = files / "model-00001-of-00002.safetensors"
+    shard.write_text("")
+    with pytest.raises(SystemExit, match="can't tell are its own"):
+        preparing.prepare(model)
+    assert shard.exists()
+
+
 def test_a_prepared_model_that_fails_to_load_leaves_no_config(monkeypatch, tmp_path):
     """config.json is what serve looks for: it must not mark a folder whose model doesn't load."""
     import breakaway.load
@@ -914,6 +1028,7 @@ def test_a_converted_checkpoint_is_copied_without_vision_and_with_the_mtp_head(m
     stale = [dst / f"model-0000{i}-of-00007.safetensors" for i in range(1, 8)]  # the 4-bit's, on a Mac now 24 GB
     for f in stale:
         f.write_text("")
+    (dst / prepare.PREPARED).write_text(" ".join(prepare.SOURCES[4]))
     prepare.prepare(dst, prepare.SOURCES[2][0], head=head)
 
     assert not any(f.exists() for f in stale)
