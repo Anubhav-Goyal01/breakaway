@@ -15,7 +15,7 @@ PHASES = ["prefill", "decode0"]
 def recorded(capture, phase, name):
     keys = [k for k in capture if k.startswith(f"{phase}/{name}/call/")]
     if not keys:
-        pytest.skip(f"{phase}/{name} not in capture")
+        pytest.fail(f"{phase}/{name} not in capture")
     return {k.split("/call/")[1]: capture[k] for k in keys}
 
 

@@ -25,19 +25,20 @@ def _indexer_call(use_kernels=False):
     return lambda: ix(mx.zeros((1, S, c.hidden_size), dtype=mx.bfloat16), st, PAST, qk)
 
 
-def test_a_long_prompt_scores_its_blocks_a_few_rows_at_a_time():
+ON_GPU = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the block choice's kernel runs on the GPU")
+
+
+@pytest.mark.parametrize("use_kernels", [False, pytest.param(True, marks=ON_GPU)])
+def test_a_long_prompt_scores_its_blocks_a_few_rows_at_a_time(use_kernels):
     """A 2,048-token piece 8,192 tokens in: all its scores at once are heads x rows x blocks in
     float32, 64 MB here and gigabytes in a long context. The rows are scored in parts."""
-    call = _indexer_call()
+    call = _indexer_call(use_kernels)
     full = 4 * HEADS * S * (PAST + S) // 4
     mx.reset_peak_memory()
     before = mx.get_active_memory()
     tok, valid = call()
     mx.eval(tok, valid)
     assert mx.get_peak_memory() - before < full / 2
-
-
-ON_GPU = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the block choice's kernel runs on the GPU")
 
 
 @pytest.mark.parametrize(

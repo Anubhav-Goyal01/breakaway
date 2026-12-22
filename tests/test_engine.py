@@ -193,9 +193,11 @@ def test_growing_cache_matches_full_allocation(qwen4_with, ids):
     assert mx.array_equal(a, b).item()
 
 
-def test_decode_memory_stays_bounded(qwen4, ids):
+@pytest.mark.parametrize("split", [False, True])
+def test_decode_memory_stays_bounded(qwen4, ids, split):
     """Every decode step's peak memory stays small, the budget-crossing step included. This
     catches unread state left queued, each queued step holding a buffer copy."""
+    assert qwen4.splits_steps
     cache = qwen4.make_cache(32768)
     y = mx.argmax(qwen4.forward(ids[:, :2000], cache)[:, -1:], -1)
     mx.eval(y)
@@ -205,7 +207,12 @@ def test_decode_memory_stays_bounded(qwen4, ids):
         base = mx.get_active_memory()
         mx.reset_peak_memory()
         pos = cache.position
-        y = mx.argmax(qwen4.forward(y, cache), -1)
+        if split:  # as _step_after runs the served model
+            carry = qwen4.begin_step(y, cache)
+            mx.async_eval(carry)
+            y = mx.argmax(qwen4.finish_step(carry, y, cache), -1)
+        else:
+            y = mx.argmax(qwen4.forward(y, cache), -1)
         mx.eval(y)
         mx.synchronize()
         worst = max(worst, ((mx.get_peak_memory() - base) / 1e6, pos))
@@ -213,27 +220,28 @@ def test_decode_memory_stays_bounded(qwen4, ids):
     assert worst[0] < 64, worst
 
 
-def test_prompt_memory_does_not_grow_with_length(qwen4, ids):
-    """Through engine.prefill in 512-token chunks, the prompt pass's memory peak must not grow
-    with prompt length: 4,096 tokens may use at most 25% more than 1,024."""
+@pytest.mark.parametrize("chunk, short, long, max_len", [(512, 1024, 4096, 8192), (2048, 2048, 8192, 16384)])
+def test_prompt_memory_does_not_grow_with_length(qwen4, ids, chunk, short, long, max_len):
+    """Through engine.prefill, in chunks of 512 and of 2,048, the served size, the prompt pass's memory
+    peak must not grow with prompt length: four times the tokens may use at most 25% more."""
     from breakaway.engine import prefill
 
     text = ids[0].tolist()
     mx.eval(qwen4.forward(ids[:, :64], qwen4.make_cache(64)))  # weights resident first
     growth = {}
-    for n in (1024, 4096):
+    for n in (short, long):
         tokens = mx.array((text * (n // len(text) + 1))[:n])[None]
-        cache = qwen4.make_cache(8192)
+        cache = qwen4.make_cache(max_len)
         mx.synchronize()
         mx.clear_cache()
         base = mx.get_active_memory()
         mx.reset_peak_memory()
-        prefill(qwen4, tokens, cache, chunk=512)
+        prefill(qwen4, tokens, cache, chunk=chunk)
         mx.synchronize()
         growth[n] = (mx.get_peak_memory() - base) / 1e6
         del cache
-    print(f"\nprompt peak growth: {growth[1024]:.0f} MB at 1,024 tokens, {growth[4096]:.0f} MB at 4,096")
-    assert growth[4096] <= 1.25 * growth[1024], growth
+    print(f"\nprompt peak growth: {growth[short]:.0f} MB at {short:,} tokens, {growth[long]:.0f} MB at {long:,}")
+    assert growth[long] <= 1.25 * growth[short], growth
 
 
 @pytest.mark.parametrize("compiled", [True, False])

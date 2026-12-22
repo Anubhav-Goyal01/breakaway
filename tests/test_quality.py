@@ -50,11 +50,14 @@ def _live_long(request, ids):
     return base
 
 
-KNOWN_MISS = pytest.mark.xfail(strict=True, reason="perplexity over its bar; listed in the README's Known issues")
+def known_perplexity_miss(diff, limit):
+    """The one expected failure, called last so every other bar is checked first."""
+    assert diff > limit, "perplexity is within its bar now: assert it, and update the README's Known issues"
+    pytest.xfail(f"perplexity {diff:.5f} over its bar {limit:.5f}; listed in the README's Known issues")
 
 
 @pytest.mark.parametrize(
-    "chunk", [0, pytest.param(512, marks=KNOWN_MISS)], ids=["prompt_in_one_call", "prompt_in_chunks_of_512"]
+    "chunk", [0, 2048, 512], ids=["prompt_in_one_call", "prompt_in_chunks_of_2048", "prompt_in_chunks_of_512"]
 )
 def test_within_noise_floor(request, chunk, qwen4_path):
     frozen = frozen_reference(qwen4_path)
@@ -82,12 +85,13 @@ def test_within_noise_floor(request, chunk, qwen4_path):
         print("%-20s %12.6f %12.6f %12.6f" % (k, got[k], f[k], limit))
 
     assert got["top1_agreement"] >= limits["top1_agreement"]
-    assert got["perplexity_abs_diff"] <= limits["perplexity_abs_diff"]
     assert got["kl_mean"] <= limits["kl_mean"]
     assert got["kl_p99"] <= limits["kl_p99"]
+    if chunk == 512:
+        known_perplexity_miss(got["perplexity_abs_diff"], limits["perplexity_abs_diff"])
+    assert got["perplexity_abs_diff"] <= limits["perplexity_abs_diff"]
 
 
-@KNOWN_MISS
 def test_short_context_within_noise_floor(request, qwen4_path):
     """Positions 100 to 399, below the indexer budget, where the compiled decode step rounds
     differently from the plain path, must stay within data/noise_floor_short.json's bar."""
@@ -116,8 +120,9 @@ def test_short_context_within_noise_floor(request, qwen4_path):
     for k, limit in limits.items():
         print("%-20s %12.6f %12.6f %12.6f" % (k, q[k], f[k], limit))
     assert q["top1_agreement"] >= limits["top1_agreement"], q
-    for k in ("perplexity_abs_diff", "kl_mean", "kl_p99"):
+    for k in ("kl_mean", "kl_p99"):
         assert q[k] <= limits[k], (k, q)
+    known_perplexity_miss(q["perplexity_abs_diff"], limits["perplexity_abs_diff"])
 
 
 def test_long_context_within_noise_floor(request, qwen4_path):
@@ -170,7 +175,7 @@ def test_long_context_within_noise_floor(request, qwen4_path):
         assert d <= bar["perplexity_abs_diff_max_per_window"][str(P)], ("perplexity_abs_diff", P, ppl)
 
 
-@pytest.mark.parametrize("per_call", [pytest.param(2, marks=KNOWN_MISS), pytest.param(3, marks=KNOWN_MISS)])
+@pytest.mark.parametrize("per_call", [2, 3])
 def test_checking_guesses_within_noise_floor(request, per_call, qwen4_path):
     """Tokens checked per_call at a time keeping per-token state, as speculative decoding at depth
     per_call - 1 checks guesses. It must still pass the main and long bars."""
@@ -189,12 +194,22 @@ def test_checking_guesses_within_noise_floor(request, per_call, qwen4_path):
         base, teacher_forced_logprobs(our_step(ours, keep_steps=True), ids, floor["prefill"], per_call=per_call), ids
     )
     bar = floor["bar"]
+    line = "checking guesses%s: top1 %.4f (bar %.4f) kl_mean %.5f (bar %.5f) kl_p99 %.4f (bar %.4f)"
+    print()
     print(
-        "\nchecking guesses: top1 %.4f ppl diff %.5f kl_mean %.5f kl_p99 %.4f"
-        % (got["top1_agreement"], got["perplexity_abs_diff"], got["kl_mean"], got["kl_p99"])
+        line
+        % (
+            "",
+            got["top1_agreement"],
+            bar["top1_agreement_min"],
+            got["kl_mean"],
+            bar["kl_mean_max"],
+            got["kl_p99"],
+            bar["kl_p99_max"],
+        )
     )
+    print("  ppl diff %.5f (bar %.5f)" % (got["perplexity_abs_diff"], bar["perplexity_abs_diff_max"]))
     assert got["top1_agreement"] >= bar["top1_agreement_min"]
-    assert got["perplexity_abs_diff"] <= bar["perplexity_abs_diff_max"]
     assert got["kl_mean"] <= bar["kl_mean_max"]
     assert got["kl_p99"] <= bar["kl_p99_max"]
 
@@ -208,7 +223,16 @@ def test_checking_guesses_within_noise_floor(request, per_call, qwen4_path):
     )
     q, lbar = quality_windows(lbase, lgot), long["bar"]
     print(
-        "checking guesses, long: top1 %.4f kl_mean %.5f kl_p99 %.4f" % (q["top1_agreement"], q["kl_mean"], q["kl_p99"])
+        line
+        % (
+            ", long",
+            q["top1_agreement"],
+            lbar["top1_agreement_min"],
+            q["kl_mean"],
+            lbar["kl_mean_max"],
+            q["kl_p99"],
+            lbar["kl_p99_max"],
+        )
     )
     assert q["top1_agreement"] >= lbar["top1_agreement_min"], q
     assert q["kl_mean"] <= lbar["kl_mean_max"] and q["kl_p99"] <= lbar["kl_p99_max"], q
@@ -216,3 +240,4 @@ def test_checking_guesses_within_noise_floor(request, per_call, qwen4_path):
         d = quality_windows([b], [o])["perplexity_abs_diff"]
         print("  window %6d: ppl diff %.5f (bar %.5f)" % (P, d, lbar["perplexity_abs_diff_max_per_window"][str(P)]))
         assert d <= lbar["perplexity_abs_diff_max_per_window"][str(P)], (P, d)
+    known_perplexity_miss(got["perplexity_abs_diff"], bar["perplexity_abs_diff_max"])

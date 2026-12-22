@@ -914,6 +914,7 @@ def test_random_tool_calls_come_back_as_given(chat, quoting):
 
 QUOTED_TAG = pytest.mark.xfail(
     strict=True,
+    raises=AssertionError,
     reason="a quoted tag of the call format moves where a value or the call ends; listed in the README's Known issues",
 )
 
@@ -2169,17 +2170,25 @@ def test_a_client_gone_while_tokens_flow_stops_the_reply(chat, qwen4_path):
         srv.shutdown()
 
 
-def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat):
+def test_a_cancelled_prefill_feeds_no_more_chunks(qwen4, head, chat, monkeypatch):
+    from breakaway import speculative as sp
     from breakaway.prefix_cache import PrefixCache
 
     engine = PrefixCache(qwen4, head, 8192, chunk=256)
     ids = chat.encode([{"role": "user", "content": "word " * 900}])
-    cancel = threading.Event()
-    cancel.set()
+    cancel, feed, fed = threading.Event(), sp.feed, []
+
+    def feed_then_cancel(*a, **k):
+        fed.append(1)
+        cancel.set()
+        return feed(*a, **k)
+
+    monkeypatch.setattr(sp, "feed", feed_then_cancel)
     stream, hit = engine.start(ids, 8, None, 0, cancel=cancel)
-    assert stream is None and hit == 0 and not engine.entries
+    assert stream is None and hit == 0
+    assert len(fed) == 1 and [len(e.ids) for e in engine.entries] == [256]
     stream, hit = engine.start(ids, 8, None, 0)  # the engine is still usable
-    assert next(stream) is not None
+    assert hit == 256 and next(stream) is not None
     stream.close()
 
 

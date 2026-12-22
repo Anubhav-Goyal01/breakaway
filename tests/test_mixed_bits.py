@@ -85,7 +85,7 @@ def test_only_layers_of_equal_bits_stack():
     assert same_quantization([a, b]) and not same_quantization([a, c])
     with pytest.raises(ValueError, match="differ"):
         stack_in_place([a, c])
-    stack_in_place([a, b])
+    assert [x.shape[0] for x in stack_in_place([a, b])] == [16, 16, 16]
 
 
 def test_the_config_reads_per_layer_quantization():

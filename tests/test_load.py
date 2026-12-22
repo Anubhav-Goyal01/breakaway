@@ -83,7 +83,8 @@ def test_model_type_picks_the_package(qwen4_path):
 
 def test_mapped_host_tables_match_in_memory(pair, qwen4_path):
     """Host tables mapped from the file give the rows held in memory, bit for bit, via the
-    model's CPU gather. That mapping is the default load's only difference from the test pair."""
+    model's CPU gather. The default load reads the same rows on the host instead;
+    tests/test_host_gather.py checks that path."""
     import gc
 
     import mlx.core as mx

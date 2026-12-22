@@ -155,9 +155,10 @@ def test_speculative_greedy_leaves_greedy_only_at_near_ties(qwen4, batched_head,
     assert margin <= allowed
 
 
-def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path):
-    """Without exact_short_calls, wherever a two-token checking call's top token differs from the
-    one-token call's, the one-token top-1 minus top-2 logit must be within the frozen margin."""
+@pytest.mark.parametrize("S", [2, 3])
+def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path, S):
+    """Without exact_short_calls, wherever the top token of a checking call of S tokens differs from
+    the one-token call's, the one-token top-1 minus top-2 logit must be within the frozen margin."""
     spec = json.loads((floor_dir(qwen4_path) / "guess_check_margin.json").read_text())
     ids = eval_ids("long_eval_ids.json")
     flipped = []
@@ -165,11 +166,10 @@ def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path):
         a, b = qwen4.make_cache(), qwen4.make_cache()
         for c in (a, b):
             mx.eval(prefill(qwen4, mx.array(ids[:start])[None], c))
-        for p in range(start, start + n, 2):
-            va = qwen4.forward(mx.array([ids[p : p + 2]]), a, keep_steps=True)[0].astype(mx.float32)
-            vb = mx.concatenate([qwen4.forward(mx.array([[t]]), b) for t in ids[p : p + 2]], axis=1)[0].astype(
-                mx.float32
-            )
+        for p in range(start, start + n, S):
+            call = ids[p : min(p + S, start + n)]
+            va = qwen4.forward(mx.array([call]), a, keep_steps=True)[0].astype(mx.float32)
+            vb = mx.concatenate([qwen4.forward(mx.array([[t]]), b) for t in call], axis=1)[0].astype(mx.float32)
             top2 = mx.topk(vb, 2, axis=-1)
             flip = mx.argmax(va, -1) != mx.argmax(vb, -1)
             margins = (top2.max(-1) - top2.min(-1)).tolist()
@@ -181,10 +181,10 @@ def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path):
     assert worst[1] <= spec["allowed_margin"], worst
 
 
-def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed):
+def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed, depth):
     """speculative_sample as a straight loop, each round built after the last one's result is
     read. The reference for the pipelined loop: same keys per round, so the same tokens."""
-    from breakaway.speculative import accept_or_resample_candidates, candidates, draw_candidate
+    from breakaway.speculative import _drop, accept_or_resample_candidates, candidates, draw_candidate
 
     cache, head_cache = model.make_cache(8192), head.make_cache(8192)
     key = mx.random.key(seed)
@@ -200,33 +200,42 @@ def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed):
     pending_h, pending_ids, out = hidden[:, -1:], t, [t.item()]
     while len(out) < n:
         key, k_draft, k_check, k_bonus = mx.random.split(key, 4)
-        q_idx, q = candidates(head.forward(pending_ids, head_cache, inputs=(pending_h,))[:, -1], sampling)
-        d = draw_candidate(q_idx, q, mx.random.split(k_draft, 1)[0])[:, None]
+        draft_keys = mx.random.split(k_draft, depth)
+        h, last, guesses, qs = pending_h, pending_ids, [], []
+        for i in range(depth):
+            scores, h = head.forward(last, head_cache, inputs=(h,), with_hidden=True)
+            h = h[:, -1:]
+            qs.append(candidates(scores[:, -1], sampling))
+            last = draw_candidate(*qs[-1], draft_keys[i])[:, None]
+            guesses.append(last)
+        _drop(head_cache, depth - 1)  # the rows of chained guesses
+        d = mx.concatenate(guesses, axis=1)
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         p_idx, p = candidates(logits, sampling)
-        accepted, replacement = accept_or_resample_candidates(p_idx[:, 0], p[:, 0], q_idx, q, d[:, 0], k_check)
-        bonus = draw_candidate(p_idx[:, 1], p[:, 1], k_bonus)
-        if accepted.item():
-            out += [d.item(), bonus.item()]
-            t = bonus[:, None]
-            pending_h, pending_ids = hidden, mx.concatenate([d, t], axis=1)
-        else:
-            model.keep(cache, 1)
-            out.append(replacement.item())
-            t = replacement[:, None]
-            pending_h, pending_ids = hidden[:, :1], t
+        q_idx, q = (mx.stack(part, axis=1) for part in zip(*qs))
+        accepted, replacement = accept_or_resample_candidates(p_idx[:, :depth], p[:, :depth], q_idx, q, d, k_check)
+        bonus = draw_candidate(p_idx[:, depth], p[:, depth], k_bonus)
+        k = 0
+        while k < depth and accepted[0, k].item():
+            k += 1
+        if k < depth:
+            model.keep(cache, k + 1)
+        t = replacement[:, k : k + 1] if k < depth else bonus[:, None]
+        out += [*d[0].tolist()[:k], t.item()]
+        pending_h, pending_ids = hidden[:, : k + 1], mx.concatenate([d[:, :k], t], axis=1) if k else t
     return out[:n]
 
 
+@pytest.mark.parametrize("depth", [1, 2])
 @pytest.mark.parametrize("seed", [0, 1])
-def test_pipelined_speculative_sample_draws_the_same_tokens(qwen4, batched_head, seed):
+def test_pipelined_speculative_sample_draws_the_same_tokens(qwen4, batched_head, seed, depth):
     """speculative_sample builds the next round before reading this one's result
     and rolls back on a reject: the same tokens as one round at a time."""
     from breakaway.speculative import Sampling, speculative_sample
 
     ours = qwen4
     prompt = mx.array(eval_ids()[:2116])[None]
-    want = _sample_one_round_at_a_time(ours, batched_head, prompt, 64, Sampling(), seed)
+    want = _sample_one_round_at_a_time(ours, batched_head, prompt, 64, Sampling(), seed, depth)
     got, stats = speculative_sample(
         ours,
         batched_head,
@@ -236,9 +245,9 @@ def test_pipelined_speculative_sample_draws_the_same_tokens(qwen4, batched_head,
         ours.make_cache(8192),
         batched_head.make_cache(8192),
         seed=seed,
-        depth=1,  # the reference guesses one token a round
+        depth=depth,
     )
-    assert stats.rounds > stats.accepted > 0  # both kinds of round happened
+    assert 0 < stats.accepted < stats.rounds * depth  # guesses accepted and rejected
     assert got == want
 
 
@@ -375,6 +384,7 @@ def test_the_server_at_depth_2_emits_plain_greedys_tokens(exact, mtp_head):
     ids = eval_ids()[:2116]
     stream, _ = engine.start(ids, 96, None, 0)
     assert list(stream) == _greedy_after(exact, ids, 96)
+    assert 0 < engine.stats.accepted < engine.stats.rounds * 2  # guesses accepted and rejected
 
 
 def test_the_server_takes_depth_1_or_2():
