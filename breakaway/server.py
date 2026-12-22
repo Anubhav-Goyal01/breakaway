@@ -579,6 +579,7 @@ def stuck_on_unreadable(messages: list[dict]) -> bool:
         return (
             m["role"] == "user"
             and isinstance(m["content"], list)
+            and bool(m["content"])
             and all(b.get("type") == "tool_result" for b in m["content"])
         )
 

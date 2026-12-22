@@ -1035,6 +1035,17 @@ def test_two_unreadable_calls_in_a_row_end_the_retries():
     )
 
 
+def test_a_message_with_no_blocks_is_not_a_tool_result():
+    from breakaway.server import answers_tool_calls, stuck_on_unreadable
+
+    refused = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "unreadable_tool_call"}]}
+    result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t"}]}
+    empty = {"role": "user", "content": []}
+    assert stuck_on_unreadable([refused, result, refused, result]) and answers_tool_calls([refused, result])
+    assert not stuck_on_unreadable([refused, result, refused, empty]) and not answers_tool_calls([refused, empty])
+    assert not stuck_on_unreadable([refused, empty, refused, result])
+
+
 def test_a_call_with_a_close_in_its_value_and_none_after_it_is_not_run(chat):
     """The value may have ended at the close, with text after it."""
     _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
