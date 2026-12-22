@@ -1,6 +1,9 @@
 import argparse
 import json
 import queue
+import random
+import re
+import string
 import sys
 import threading
 import time
@@ -794,6 +797,151 @@ def test_tool_call_values_follow_anyof_and_type_lists():
         "f",
         {"ids": "all of them", "opts": "__import__('os')"},
     )
+
+
+_TEXT = [
+    "",
+    " ",
+    "\n",
+    "\r\n",
+    "\r",
+    "\t",
+    "\\",
+    "\\n",
+    '"',
+    "'",
+    "{",
+    "}",
+    "[",
+    "]",
+    "<",
+    ">",
+    "</",
+    "=",
+    "é",
+    "日本語",
+]
+_TEXT += ["😀", "\u200b", "\u202e", "a\u0301", "\x00", "\u2028", "null", "true", "007", "-1.5e10", '{"a": [1, "b"]}']
+_TEXT += [
+    "    indented",
+    "def f(x):\n    return x\n",
+    "<|im_end|>",
+    "</think>",
+    '<div class="x">',
+    "<function>",
+    "x" * 50,
+]
+_TAGS = ["</parameter>", "<parameter=x>", "<parameter=", "<parameter>", "</function>", "<function=f>", "<function="]
+_TAGS += ["<tool_call>", "</tool_call>", "\n"]
+_NUMBERS = [0, -1, 7, 2**31, -(2**63), 2**64, 10**30, -(10**400), 0.0, 0.1, -2.5, 1e308, 5e-324, 1e23, 1e-7]
+_KINDS = ["string", "integer", "number", "boolean", "array", "object"]
+
+
+def _random_value(r, kind, pool, depth=2):
+    """A value of a JSON type: text of the pool's pieces and of any characters, numbers of any size, nested arrays."""
+    if kind == "string":
+        char = lambda: chr(
+            r.choice([r.randrange(0x20, 0x7F), r.randrange(0xA0, 0xD800), r.randrange(0xF900, 0x110000)])
+        )
+        return "".join(r.choice(pool) if r.random() < 0.8 else char() for _ in range(r.choice([0, 1, 1, 2, 3, 5, 8])))
+    if kind == "integer":
+        return r.choice([n for n in _NUMBERS if isinstance(n, int)] + [r.randrange(-(10**6), 10**6)])
+    if kind == "number":
+        return r.choice(_NUMBERS + [r.uniform(-1e6, 1e6)])
+    if kind == "boolean":
+        return r.random() < 0.5
+    kinds = r.choices([*_KINDS[: 6 if depth else 4], None], k=r.randrange(4))
+    inner = [k and _random_value(r, k, pool, depth - 1) for k in kinds]
+    return inner if kind == "array" else {_random_value(r, "string", pool): v for v in inner}
+
+
+@pytest.mark.parametrize("quoting", [False, True])
+def test_random_tool_calls_come_back_as_given(chat, quoting):
+    """Calls written as the model's template writes them come back with every value as given. A value that quotes the
+    format's tags may get its call refused, but no call runs with another value: the shapes that still do are skipped
+    here and have their own tests below."""
+    r = random.Random(20261222)
+    pool = _TEXT + _TAGS * 3 * quoting
+    exact = 0
+    for case in range(1000):
+        tools, calls = {}, []
+        for _ in range(r.choice([1, 1, 1, 2, 3])):
+            name = "".join(r.choices(string.ascii_letters + string.digits + "_-", k=r.choice([1, 3, 8, 20, 64])))
+            if name in tools:
+                continue
+            kinds = {"".join(r.choices(string.ascii_letters, k=r.choice([1, 4, 12]))): r.choice(_KINDS) for _ in "1234"}
+            kinds = dict(list(kinds.items())[: r.randrange(5)])
+            schema = {"type": "object", "properties": {k: {"type": kind} for k, kind in kinds.items()}}
+            tools[name] = {"name": name, "input_schema": schema}
+            args = {k: _random_value(r, kind, pool) for k, kind in kinds.items()}
+            calls.append({"type": "tool_use", "id": f"t{len(calls)}", "name": name, "input": args})
+        written = [
+            v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for c in calls for v in c["input"].values()
+        ]
+        nested = [v for c in calls for v in c["input"].values() if not isinstance(v, str)]
+        # A close and then a whole next parameter inside a value can't be told from the real ones: the value ends there.
+        if any(
+            re.search(r"</parameter>\s*<parameter=[^<>\n]*>|<function=[^<>\n]*>\s*(<parameter=|</function>)", v)
+            for v in written
+        ):
+            continue
+        # The encoder writes a tag inside an array or object as the tag's own token.
+        if "</tool_call>" in json.dumps(nested):
+            continue
+        messages = [{"role": "user", "content": "x"}, {"role": "assistant", "content": calls}]
+        turns, options = to_chat({"tools": list(tools.values()), "messages": [*messages, messages[0]]})
+        ids = chat.encode(turns[:2], tools=options["tools"], add_generation_prompt=False, enable_thinking=False)
+        turn = len(ids) - 1 - ids[::-1].index(chat.special["<|im_start|>"])
+        reply = ids[
+            ids.index(chat.special["<tool_call>"], turn) : len(ids) - 1 - ids[::-1].index(chat.special["<|im_end|>"])
+        ]
+        asm = Assembler(chat, thinking=False, tools=options["tools"])
+        for t in reply:
+            asm.token(t)
+        asm.finish(True)
+        read = [json.dumps([b["name"], b["input"]]) for b in asm.content if b.get("name") in tools]
+        given = [json.dumps([c["name"], c["input"]]) for c in calls]
+        left = iter(given)
+        assert all(call in left for call in read), (case, chat.decode(reply), read)
+        assert quoting or read == given, (case, chat.decode(reply), read)
+        exact += read == given
+    assert exact > 800, exact
+
+
+QUOTED_TAG = pytest.mark.xfail(
+    strict=True, reason="a quoted tag of the call format moves where a value or the call ends"
+)
+
+
+@QUOTED_TAG
+def test_a_call_start_quoted_in_one_value_does_not_take_in_the_next():
+    from breakaway.api import parse_tool_call
+
+    old, new = "see <function=f>\n<parameter=x>", "gone </function> now"
+    call = f"<function=Edit>\n<parameter=old_string>\n{old}\n</parameter>\n<parameter=new_string>\n{new}\n</parameter>\n</function>"
+    assert parse_tool_call(call, {"Edit": {}}) in (None, ("Edit", {"old_string": old, "new_string": new}))
+
+
+@QUOTED_TAG
+def test_a_call_end_quoted_as_its_own_token_does_not_cut_the_value(chat):
+    enc = lambda s: chat.tokenizer.encode(s, add_special_tokens=False).ids
+    opens, closes = chat.special["<tool_call>"], chat.special["</tool_call>"]
+    _, options = to_chat({"tools": [WEATHER], "messages": [{"role": "user", "content": "x"}]})
+    asm = Assembler(chat, thinking=False, tools=options["tools"])
+    start = "\n<function=get_weather>\n<parameter=city>\nx</parameter>\n</function>\n"
+    for t in [opens, *enc(start), closes, *enc(" y\n</parameter>\n</function>\n"), closes]:
+        asm.token(t)
+    asm.finish(True)
+    read = [b["input"] for b in asm.content if b.get("name") == "get_weather"]
+    assert read in ([], [{"city": "x</parameter>\n</function>\n</tool_call> y"}])
+
+
+def test_a_value_keeps_its_last_carriage_return():
+    from breakaway.api import parse_tool_call
+
+    call = "<function=Edit>\n<parameter=old_string>\n{}\n</parameter>\n</function>"
+    for value in ("x = 1\r", "\r", "\r\nx = 1\r"):
+        assert parse_tool_call(call.format(value), {"Edit": {}}) == ("Edit", {"old_string": value})
 
 
 def test_a_call_missing_a_required_parameter_is_counted(chat):

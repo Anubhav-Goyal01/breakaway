@@ -413,8 +413,11 @@ _IN_VALUE = re.compile(
 
 
 def _strip_newline(v: str) -> str:
-    v = v[2:] if v.startswith("\r\n") else v[1:] if v.startswith("\n") else v
-    return v[:-2] if v.endswith("\r\n") else v[:-1] if v.endswith("\n") else v
+    # Only a value that starts with \r\n was written with \r\n line ends; in any other, a last \r is the value's own.
+    if v.startswith("\r\n"):
+        return v[2:-2] if v.endswith("\r\n") else v[2:-1] if v.endswith("\n") else v[2:]
+    v = v[1:] if v.startswith("\n") else v
+    return v[:-1] if v.endswith("\n") else v
 
 
 def _value_end(body: str, start: int) -> int:
