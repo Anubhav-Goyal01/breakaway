@@ -21,7 +21,7 @@ compare breakaway against [mlx-lm](https://github.com/ml-explore/mlx-lm) at the 
 and store about 4 GB of reference outputs in `~/.cache/breakaway/reference`. They were run on a
 48 GB Mac.
 
-CI runs six model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
+CI runs seven model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
 `.github/workflows/ci.yml`). The other files need a Mac GPU.
 
 - `test_quality.py` is the main correctness check. It runs a fixed text through both engines and
