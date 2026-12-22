@@ -2392,6 +2392,7 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         draft_lm_head_bits=0,
         kv_bits=0,
         depth=2,
+        copy_drafts=False,
         route_after=0,
         log_divergence=False,
         expert_slots=0,
@@ -2458,6 +2459,7 @@ def test_the_model_is_wired_only_when_short_of_memory(monkeypatch, tmp_path, wor
         mtp=None,
         kv_bits=0,
         depth=2,
+        copy_drafts=False,
         route_after=0,
         log_divergence=False,
         expert_slots=0,
@@ -2470,5 +2472,17 @@ def test_round_times_count_every_round_with_an_accepted_guess_as_accepted():
     """At depth 2 a round can accept 2 guesses: it is an accepted round too."""
     from breakaway.server import _round_times
 
-    log = [(0.0, 2), (0.030, 0), (0.050, 1), (0.060, 2), (0.090, 0)]
+    log = [(t, k, False) for t, k in [(0.0, 2), (0.030, 0), (0.050, 1), (0.060, 2), (0.090, 0)]]
     assert _round_times(log) == {"round_after_ok_ms": 30.0, "round_after_miss_ms": 20.0}
+
+
+def test_round_times_keep_copy_rounds_apart():
+    from breakaway.server import _round_times
+
+    log = [(0.0, 2, False), (0.030, 7, True), (0.070, 0, True), (0.095, 1, False), (0.120, 0, False), (0.140, 0, False)]
+    assert _round_times(log) == {
+        "round_after_ok_ms": 25.0,
+        "round_after_miss_ms": 20.0,
+        "round_after_copy_ms": 25.0,
+        "copy_round_ms": 35.0,
+    }

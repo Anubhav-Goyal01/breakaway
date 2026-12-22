@@ -247,8 +247,11 @@ def _speculate(
     if n is not None and n < 1:
         return
     stats.pending = pending
+    first = t.item()
+    if copies is not None:
+        copies.append(first)
     if n == 1:
-        yield t.item()
+        yield first
         return
     defer = getattr(model, "deferring", None)
     if defer is not None:
@@ -276,10 +279,7 @@ def _speculate(
 
     # t goes out before the first round is built: a rollback mark held while that round ran would make its first
     # write copy every cache array.
-    first = t.item()
     shortlist.saw([first])
-    if copies is not None:
-        copies.append(first)
     yield first
     cur = round_(t, pending, t, next_keys())
     cur.fill()

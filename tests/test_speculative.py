@@ -5,12 +5,14 @@ from functools import partial
 import mlx.core as mx
 import numpy as np
 import pytest
-from mlx.utils import tree_flatten, tree_map
+from mlx.utils import tree_flatten, tree_map, tree_map_with_path
 
 import breakaway.speculative as sp
+from breakaway.copy_drafts import COPIED, CopyDrafts
 from breakaway.models.qwen4 import Options, build
 from breakaway.models.qwen4.config import Qwen4Config
 from breakaway.models.qwen4.mtp import DRAFT_VOCAB, Qwen4MTP, load_mtp
+from breakaway.prefix_cache import PrefixCache, cache_bytes
 from breakaway.runtime import scoring_shortlist, shortlisting
 from breakaway.speculative import (
     Sampling,
@@ -138,6 +140,7 @@ def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
 
 class _CountingCache:
     max_len = 64
+    capacity = property(lambda self: self.max_len)
 
     def __init__(self):
         self.position, self.pending, self.restores = 0, None, []
@@ -493,3 +496,265 @@ def test_the_draft_head_keeps_8_bit_rows_and_drafting_changes_no_greedy_token():
     assert tokens == want
     (st,) = _attention_states(head_cache)
     assert (st.keys.dtype, st.keys.shape[-1]) == (mx.uint32, 17)
+
+
+class _OneCopy:
+    """Copies for a model that counts up: one, once `at` tokens are out, wrong at position k (COPIED: nowhere)."""
+
+    def __init__(self, at, k, vocab=11):
+        self.at, self.k, self.vocab = at, k, vocab
+        self.tokens, self.proposed, self.accepted = [], False, []
+
+    def append(self, token):
+        self.tokens.append(token)
+
+    def propose(self):
+        if self.proposed or len(self.tokens) < self.at:
+            return []
+        self.proposed = True
+        ids = [(self.tokens[-1] + 1 + i) % self.vocab for i in range(COPIED)]
+        if self.k < COPIED:
+            ids[self.k] = (ids[self.k] + 1) % self.vocab
+        return ids
+
+    def observe(self, accepted):
+        self.accepted.append(accepted)
+
+
+@pytest.mark.parametrize("close", [False, True])
+@pytest.mark.parametrize("k", range(COPIED + 1))
+def test_a_stream_can_stop_anywhere_in_a_copied_run(k, close):
+    """By its token limit or closed, as at an end token: the tokens, both caches and the index agree. The first
+    round gives tokens 2 to 4, and the copy the k + 1 after them."""
+    for n in range(1, 16):
+        m, h, copies, stats = _Counting(), _Counting(), _OneCopy(2, k), sp.Stats()
+        cache, head_cache = m.make_cache(), h.make_cache()
+        stream = sp.speculative_greedy_stream(
+            m, h, mx.array([[1, 2, 3]]), cache, head_cache, stats=stats, n=None if close else n, copies=copies
+        )
+        tokens = [next(stream) for _ in range(n)] if close else list(stream)
+        stream.close()
+        assert tokens == copies.tokens == [(4 + i) % 11 for i in range(n)]
+        assert cache.position == 3 + n - 1 and head_cache.position == cache.position - 1
+        assert copies.accepted == ([k] if n > 4 else [])
+        assert (stats.copy_rounds, stats.copy_accepted) == ((1, k) if n > 4 else (0, 0))
+        assert stats.accepted == k * (n > 4) + 2 * (stats.rounds - stats.copy_rounds)
+
+
+@pytest.mark.parametrize("capacity, rounds", [(13, 0), (14, 1)])
+def test_a_copy_needs_room_in_the_rows_allocated(capacity, rounds):
+    """The prompt and the first round take 6 rows, a copy 8."""
+    m, h, stats = _Counting(), _Counting(), sp.Stats()
+    cache = m.make_cache()
+    cache.max_len = capacity
+    copies = _OneCopy(2, COPIED)
+    prompt = mx.array([[1, 2, 3]])
+    tokens = list(sp.speculative_greedy_stream(m, h, prompt, cache, h.make_cache(), stats=stats, n=6, copies=copies))
+    assert tokens == [4, 5, 6, 7, 8, 9] and stats.copy_rounds == rounds
+
+
+def test_tokens_of_copy_rounds_count_for_the_shortlist_too(monkeypatch):
+    seen, saw = [], sp._Shortlist.saw
+    monkeypatch.setattr(sp._Shortlist, "saw", lambda self, tokens: seen.extend(tokens) or saw(self, tokens))
+    m, h, copies = _Counting(), _Counting(), _OneCopy(2, COPIED)
+    prompt = mx.array([[1, 2, 3]])
+    tokens = list(sp.speculative_greedy_stream(m, h, prompt, m.make_cache(), h.make_cache(), n=20, copies=copies))
+    assert copies.accepted == [COPIED] and seen[: len(tokens)] == tokens
+
+
+class _RandomCopies:
+    """Every other round, tokens drawn from the table's own chain with some uniform ones among them."""
+
+    def __init__(self, p):
+        self.p, self.rng, self.turn = p, np.random.default_rng(5), 0
+
+    def append(self, token):
+        self.last = token
+
+    def propose(self):
+        self.turn += 1
+        ids, t = [], self.last
+        for _ in range(COPIED * (self.turn % 2)):
+            t = int(self.rng.integers(9) if self.rng.random() < 0.2 else self.rng.choice(9, p=self.p[t]))
+            ids.append(t)
+        return ids
+
+    def observe(self, accepted):
+        pass
+
+
+@pytest.mark.parametrize("top_k", [6, 0])
+def test_sampling_follows_the_model_with_copied_guesses(monkeypatch, top_k):
+    target, guess = np.random.default_rng(0).normal(size=(2, 9, 9)).astype(np.float32)
+    s, n, stats = Sampling(1.0, top_k, 0.95), 12_000, sp.Stats()
+    m, h = _Table(target), _Table(guess)
+    monkeypatch.setattr(_CountingCache, "max_len", n + 16)
+    p = np.array(probabilities(m.logits, s)).astype(np.float64)
+    copies = _RandomCopies(p / p.sum(axis=1, keepdims=True))
+    prompt = mx.array([[0, 1]])
+    tokens = list(
+        sp.speculative_sample_stream(m, h, prompt, s, m.make_cache(), h.make_cache(), stats=stats, n=n, copies=copies)
+    )
+    assert 0 < stats.copy_accepted < COPIED * stats.copy_rounds
+    seen = np.zeros((9, 9))
+    np.add.at(seen, ([1, *tokens[:-1]], tokens), 1)
+    rows = seen.sum(axis=1, keepdims=True)
+    assert np.all(np.abs(seen / rows - p) < 4.5 * np.sqrt(p * (1 - p) / rows) + 1e-6)
+
+
+class _Scripted:
+    """A real model or head, its caches and hidden states its own, whose scores pick each row's token + step."""
+
+    def __init__(self, part, step=1):
+        self.part, self.step = part, step
+
+    def __getattr__(self, name):
+        return getattr(self.part, name)
+
+    def forward(self, ids, cache, last_logits=False, **kw):
+        out = self.part.forward(ids, cache, last_logits=last_logits, **kw)
+        logits, hidden = out if kw.get("with_hidden") else (out, None)
+        V = self.part.vocab_size
+        ids = ids[:, -1:] if last_logits else ids
+        logits = mx.depends(10.0 * (((ids + self.step) % V)[..., None] == mx.arange(V)), logits)
+        return logits if hidden is None else (logits, hidden)
+
+
+@pytest.fixture(scope="module")
+def filled():
+    """A tiny model with a linear-attention layer, n-gram embeddings and random weights, and its head."""
+    small = {"vocab_size": 512, "eos_token_id": 3, "ngram_vocab_size_base": 1000, "num_experts_per_tok": 2}
+    m = build(Qwen4Config(**{**_TINY_DEFAULTS, **small}), Options(use_kernels=False))
+    h, rng = Qwen4MTP(m), np.random.default_rng(7)
+
+    def fill(name, a):
+        if a.dtype == mx.uint32:
+            return mx.array(rng.integers(0, 2**32, a.shape, dtype=np.uint32))
+        if name.endswith(("scales", "biases")):
+            x = rng.normal(0, 0.02, a.shape)
+        else:
+            x = 1 + 0.1 * rng.normal(size=a.shape) if a.ndim == 1 else 0.2 * rng.normal(size=a.shape)
+        return mx.array(x.astype(np.float32)).astype(a.dtype)
+
+    for part in (m, h):
+        part.update(tree_map_with_path(fill, part.parameters()))
+    return m, h
+
+
+def _held(cache, head_cache, pending):
+    """All that later tokens read: recurrent state, the rows up to each position (of blocks, the complete ones) and
+    the head's pending row."""
+    rows = [
+        mx.take(getattr(obj, name), mx.arange(c.position // every), axis=axis)
+        for c in (cache, head_cache)
+        for obj, name, axis, every in c._positional
+    ]
+    arrays = [*cache.kept_arrays(), *head_cache.kept_arrays(), *rows, pending]
+    return [np.array(a.astype(mx.float32) if mx.issubdtype(a.dtype, mx.floating) else a) for a in arrays]
+
+
+@pytest.mark.parametrize("head_step", [1, 2], ids=["right_head", "wrong_head"])
+@pytest.mark.parametrize("prompt", [30, 80], ids=["prompt_path", "compiled"])
+def test_state_after_a_copy_is_that_of_the_tokens_kept(filled, prompt, head_step):
+    """Stopped at each token of a copy, at the end of one with k accepted, and rounds later: the state is that of a
+    fresh run over the same tokens."""
+    m, h = _Scripted(filled[0]), _Scripted(filled[1], head_step)
+    ids = [5 + i * 7 % 90 for i in range(prompt)]
+    first = 4 if head_step == 1 else 2  # tokens out when the copy is proposed
+    stops = [(k, k + 1) for k in range(COPIED + 1)] + [(COPIED, j) for j in range(1, COPIED + 1)]
+    stops += [(k, k + 6) for k in range(COPIED + 1)]
+    for k, more in stops:
+        cache, head_cache = m.make_cache(256), h.make_cache(256)
+        stats, copies = sp.Stats(), _OneCopy(2, k, 512)
+        stream = sp.speculative_greedy_stream(m, h, mx.array([ids]), cache, head_cache, stats=stats, copies=copies)
+        tokens = [next(stream) for _ in range(first + more)]
+        stream.close()
+        assert tokens == [ids[-1] + 1 + i for i in range(first + more)] and copies.accepted == [k]
+        want_cache, want_head = m.make_cache(256), h.make_cache(256)
+        _, pending = sp.feed(m, h, mx.array([ids + tokens[:-1]]), want_cache, want_head)
+        assert (cache.position, head_cache.position) == (want_cache.position, want_head.position)
+        for got, want in zip(_held(cache, head_cache, stats.pending), _held(want_cache, want_head, pending)):
+            off = 0.05 * np.linalg.norm(want) if want.dtype.kind == "f" else 0  # token ids are exact
+            assert np.linalg.norm(got - want) <= off, (k, more, got.shape)
+
+
+def test_the_estimate_counts_the_steps_a_copy_records(filled):
+    """One buffer a slot can still hold a view of, and one for the running round."""
+    m = filled[0]
+    cache = m.make_cache(64)
+    m.forward(mx.array([[5] * (COPIED + 1)]), cache, keep_steps=True)
+    steps = sum(a.nbytes for a in cache.pending[2])
+    assert cache_bytes(m, 1, 64, 2, COPIED) - cache_bytes(m, 1, 64, 2) == 2 * steps
+
+
+START, AFTER, OTHER = list(range(100, 120)), list(range(200, 207)), list(range(300, 307))
+
+
+def test_a_copy_follows_the_longest_match_and_the_newest_on_ties():
+    context = START + AFTER + [2] + START[6:] + OTHER
+    assert CopyDrafts(context + START).propose() == AFTER
+    assert CopyDrafts(context + [3] + START[6:]).propose() == OTHER
+    assert CopyDrafts(context + [3] + START[8:]).propose() == OTHER  # 12 tokens
+    assert CopyDrafts(context + [3] + START[9:]).propose() == []  # 11
+
+
+def test_copies_have_one_length():
+    assert CopyDrafts([]).propose() == CopyDrafts(START).propose() == []
+    assert CopyDrafts(START + AFTER[:3] + START).propose() == AFTER[:3] + START[:4]
+    assert CopyDrafts([5, 6, 7] * 10).propose() == [5, 6, 7, 5, 6, 7, 5]
+
+
+def test_copies_pause_after_misses_in_a_row():
+    copies = CopyDrafts([5, 6, 7] * 10)
+    for accepted in (0, 0, 0, 1, 0, 0, 0):
+        copies.observe(accepted)
+    assert copies.propose()
+    copies.observe(0)
+    assert [bool(copies.propose()) for _ in range(9)] == [False] * 8 + [True]
+
+
+def test_tokens_indexed_at_once_or_one_by_one_give_the_same_copies():
+    rng = np.random.default_rng(0)
+    phrases = rng.integers(0, 50, (4, 20))
+    ids = phrases[rng.integers(0, 4, 100)].flatten().tolist()
+    grown, half = CopyDrafts([]), CopyDrafts(ids[:1000])
+    found = 0
+    for i, t in enumerate(ids):
+        grown.append(t)
+        if i >= 1000:
+            half.append(t)
+            if i % 7 == 0:
+                copy = CopyDrafts(ids[: i + 1]).propose()
+                assert copy == half.propose() == grown.propose()
+                found += bool(copy)
+    assert found
+
+
+@pytest.mark.parametrize("tight", [False, True])
+def test_requests_with_copies_on_and_off_give_the_same_tokens(filled, tight):
+    """The prompt repeats its start, and the model continues it up to 60. Then a prefix hit, a cut and a cancel."""
+    from threading import Event
+
+    m, h = _Scripted(filled[0]), _Scripted(filled[1], 2)
+    ids, n = list(range(5, 61)) + list(range(5, 31)), 40
+    max_len = len(ids) + n + 2 if tight else 512
+    engines = [PrefixCache(m, h, max_len=max_len, chunk=16, slots=1, copy_drafts=on) for on in (True, False)]
+    for engine in engines:
+        stream, _ = engine.start(ids, n, None, 0)
+        assert list(stream) == list(range(31, 31 + n))
+    on, off = engines
+    assert 0 < on.stats.copy_accepted <= on.stats.accepted and on.stats.rounds < off.stats.rounds
+    assert off.copies is None and off.stats.copy_rounds == 0
+
+    stream, hit = on.start(ids, n, None, 0)
+    out = [next(stream) for _ in range(12)]
+    stream.close()
+    assert hit > 0 and on.stats.copy_rounds > 0
+    fed = [out[-1], 7, 8, 9]
+    stream = on.resume(len(ids) + len(out) + 3, fed, 4, None, 0)
+    assert list(stream) == [10, 11, 12, 13]
+    assert on.copies.ids == ids + out + fed[1:] + [10, 11, 12, 13]
+
+    copies, cancel = on.copies, Event()
+    cancel.set()
+    assert on.start(ids, n, None, 0, cancel=cancel) == (None, 0) and on.copies is copies

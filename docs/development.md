@@ -35,7 +35,7 @@ CI runs six model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
 - `test_kernels.py` checks each custom GPU kernel against the MLX operations it replaces.
 - `test_engine.py` checks that the compiled decode step matches the uncompiled one, and that
   restoring a snapshot puts the cache back exactly.
-- `test_speculative.py` checks speculative decoding against plain decoding.
+- `test_speculative.py` checks speculative decoding, with guesses from the draft head and copied from the context.
 - `test_server.py` checks the server with the official `anthropic` client.
 - `test_pool.py` checks the 16 GB setup, where routed experts are read from the file, against the
   whole model held in memory, on a small generated model. It needs no weights but it needs a Mac:
