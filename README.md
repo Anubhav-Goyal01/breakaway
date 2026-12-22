@@ -25,34 +25,32 @@ and `serve` and `claude` pick its settings:
 | 24 GB | 2-bit | about 25 GB | 52 GB | about 16 GB | 64K tokens | 2,048 tokens |
 | 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 9.5 GB | 64K tokens | 2,048 tokens |
 
-**16 GB Macs: it works, but it is slow, and it isn't well tested yet.**
+**16 GB support is new. It is slow and hasn't been tested much yet.**
 
-- It wrote about 21 tokens per second on our 48 GB Mac with a memory limit. A real 16 GB Mac will
-  probably be slower.
-- A step that uses a subagent, a helper agent Claude Code starts, can take more than 20 minutes and
-  may not finish. We stopped one after 20 minutes, before it was done.
-- No full coding session has finished on it.
-- It has not been tested on a real 16 GB Mac.
+We tested it on a 48 GB Mac with the GPU memory limited to what a 16 GB Mac allows. It wrote about 21
+tokens per second there. We expect 9 to 12 on a base M4 with 16 GB, but we haven't tried it on a real
+one.
+
+Claude Code sometimes starts subagents to help with a task. These can take more than 20 minutes on
+this setup and may not finish. We stopped one after 20 minutes, and we haven't completed a full
+coding session yet.
+
+The 2-bit model is too big for a 16 GB Mac's GPU memory, so breakaway reads part of it from the SSD
+while it runs. We expect the first reply of a session to take about a minute on a base M4. Later
+replies also start more slowly than on bigger Macs. The model used up to about 9.5 GB of GPU memory
+in our test, so close your other apps first.
 
 The memory column comes from the 48 GB Mac, and not the same way for every row. For 48 GB it is what
 macOS counts for the server on a 32K-token prompt. For 24 and 32 GB it is the GPU memory in use at
 its peak on a prompt that fills the context. For 16 GB it is that peak on a 63,529-token prompt.
 For 36 GB it is an estimate from an earlier session.
 
-A 16 GB Mac can't hold the whole 2-bit model in memory, so breakaway keeps the parts in use in
-memory and reads the rest from the SSD as it runs. We estimate 9 to 12 tokens per second on a base M4
-with 16 GB, and about a minute before the first reply of a session. Neither has been measured on
-that Mac. Later replies also take longer to start than on bigger Macs, because new text is read
-through all the expert layers on the SSD. Close other apps: the model used up to about 9.5 GB of GPU
-memory in our test.
-
 The setups below 48 GB were tested on a 48 GB Mac. For 24 and 32 GB, the memory was measured against
-what a Mac of that size lets the GPU use, and each was run in a Claude Code session. The 16 GB setup
-was tested on a 48 GB Mac with the GPU memory limited to what a 16 GB Mac allows. The rest of the
-Mac's memory was not limited. There, on a 20,000-token prompt, the first 64 tokens it wrote were the
-same as with the whole model held in memory. In a 32-minute Claude Code session it wrote 14 to 24
-tokens per second, with a median of 21. Two coding steps finished in that session. The third, which
-used a subagent, was cut off after 20 minutes.
+what a Mac of that size lets the GPU use, and each was run in a Claude Code session. For 16 GB only
+the GPU memory was limited, not the rest of the Mac's memory. On a 20,000-token prompt, the first 64
+tokens it wrote were the same as with the whole model held in memory. In a 32-minute Claude Code
+session it finished two coding steps and wrote 14 to 24 tokens per second.
+
 On a 24 GB Mac the 2-bit model is slower and writes longer replies, so turns that use subagents take
 a while. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on macOS 27.2.
 Chips before the M5 haven't been tested on real hardware (see Known issues).
@@ -328,13 +326,9 @@ on in its model settings.
   that takes in the next value, and a quoted `</tool_call>` that ends the value early.
 - If macOS drops the n-gram tables from memory during a session, the next long request can take
   about 3 seconds longer while they are read back from disk.
-- On 16 GB Macs breakaway is slow, and no full coding session has finished. A step that uses a
-  subagent, a helper agent Claude Code starts, can take more than 20 minutes and may not finish. We
-  stopped one after 20 minutes, before it was done. breakaway hasn't run on a real 16 GB Mac yet. It
-  was tested on a 48 GB Mac with the GPU memory limited to what a 16 GB Mac allows, and the rest of
-  the Mac's memory was not limited. The speed given for a base M4 is an estimate. If you try it,
-  close other apps first, and please open an issue with what `breakaway doctor` prints and the speed
-  you see.
+- 16 GB support hasn't been tested on a real 16 GB Mac. It is slow, and tasks that use subagents may
+  not finish. If you try it, please open an issue with the speed you see and the output of
+  `breakaway doctor`.
 - Chips before the M5 (M1 to M4) haven't been tested on real hardware. They take a different path
   in a few kernels, the same switch mlx-lm makes for its attention kernel. Forced on the M5, that
   path passes its kernel tests, and its long-prompt output matches mlx-lm's on the same path bit for
