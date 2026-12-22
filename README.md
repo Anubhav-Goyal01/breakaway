@@ -29,8 +29,8 @@ and `serve` and `claude` pick its settings:
 
 - It wrote about 21 tokens per second on our 48 GB Mac with a memory limit. A real 16 GB Mac will
   probably be slower.
-- Subagents, the helper agents Claude Code starts, can hang. A step that used one was cut
-  off after 20 minutes, before it finished.
+- A step that uses a subagent, a helper agent Claude Code starts, can take more than 20 minutes and
+  may not finish. We stopped one after 20 minutes, before it was done.
 - No full coding session has finished on it.
 - It has not been tested on a real 16 GB Mac.
 
@@ -328,11 +328,13 @@ on in its model settings.
   that takes in the next value, and a quoted `</tool_call>` that ends the value early.
 - If macOS drops the n-gram tables from memory during a session, the next long request can take
   about 3 seconds longer while they are read back from disk.
-- On 16 GB Macs breakaway is slow, subagents can hang, and no full coding session has finished. One
-  subagent step was cut off after 20 minutes. It hasn't run on a real 16 GB Mac yet. It was tested on
-  a 48 GB Mac with the GPU memory limited to what a 16 GB Mac allows, and the rest of the Mac's
-  memory was not limited. The speed given for a base M4 is an estimate. If you try it, close other
-  apps first, and please open an issue with what `breakaway doctor` prints and the speed you see.
+- On 16 GB Macs breakaway is slow, and no full coding session has finished. A step that uses a
+  subagent, a helper agent Claude Code starts, can take more than 20 minutes and may not finish. We
+  stopped one after 20 minutes, before it was done. breakaway hasn't run on a real 16 GB Mac yet. It
+  was tested on a 48 GB Mac with the GPU memory limited to what a 16 GB Mac allows, and the rest of
+  the Mac's memory was not limited. The speed given for a base M4 is an estimate. If you try it,
+  close other apps first, and please open an issue with what `breakaway doctor` prints and the speed
+  you see.
 - Chips before the M5 (M1 to M4) haven't been tested on real hardware. They take a different path
   in a few kernels, the same switch mlx-lm makes for its attention kernel. Forced on the M5, that
   path passes its kernel tests, and its long-prompt output matches mlx-lm's on the same path bit for
