@@ -48,12 +48,12 @@ def test_host_rows_are_the_graph_rows(S):
             assert (host >= 0).all() and (host < e._np_rows).all()
 
 
-def test_host_gathered_rows_give_the_same_logits(pair, qwen4_with, qwen4_path):
+def test_host_gathered_rows_give_the_same_logits(pair, pair_with, qwen4_path):
     """A model whose n-gram tables were handed to the host gives the in-memory pair's logits bit
     for bit, on a chunked prompt and then on greedy one-token calls."""
 
     _, ours, _ = pair
-    host = qwen4_with(host_gather=True, stack_projections=True)
+    host = pair_with(host_gather=True, stack_projections=True)
     freed = host.detach_host_tables(qwen4_path)
     assert freed > 10e9  # the tables MLX no longer wraps
     ids = eval_ids()[:700]
@@ -69,15 +69,15 @@ def test_host_gathered_rows_give_the_same_logits(pair, qwen4_with, qwen4_path):
         t = mx.argmax(la[:, -1:], axis=-1)
 
 
-def _host_model(qwen4_with, qwen4_path):
-    host = qwen4_with(host_gather=True, stack_projections=True)
+def _host_model(pair_with, qwen4_path):
+    host = pair_with(host_gather=True, stack_projections=True)
     if not getattr(host, "_host_layers", None):
         host.detach_host_tables(qwen4_path)
     return host
 
 
 @pytest.mark.parametrize("sampled", [False, True])
-def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_path, sampled, mtp_path):
+def test_deferred_gathers_change_no_speculative_token(pair, pair_with, qwen4_path, sampled, mtp_path):
     """Speculative decoding on a host-gather model defers each round's gather. Tokens, rounds and
     acceptances match the in-memory pair, greedy and sampled, deferring on or off."""
 
@@ -85,7 +85,7 @@ def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_pa
     from breakaway.models.qwen4.mtp import load_mtp
 
     _, ours, _ = pair
-    host = _host_model(qwen4_with, qwen4_path)
+    host = _host_model(pair_with, qwen4_path)
     ids = eval_ids()[:700]
     prompt = mx.array(ids)[None]
 
@@ -110,13 +110,13 @@ def test_deferred_gathers_change_no_speculative_token(pair, qwen4_with, qwen4_pa
 
 
 @pytest.mark.parametrize("start", [0, 1, 300])
-def test_pages_read_ahead_are_the_gathers_pages(qwen4_with, qwen4_path, monkeypatch, start):
+def test_pages_read_ahead_are_the_gathers_pages(pair_with, qwen4_path, monkeypatch, start):
     """The background read-ahead asks for the rows the prompt's own gathers will ask for, from the
     history at `start`, in order and in blocks."""
     from breakaway.engine import prefill
     from breakaway.tables import PageReader
 
-    host = _host_model(qwen4_with, qwen4_path)
+    host = _host_model(pair_with, qwen4_path)
     ids = eval_ids()[:700]
     asked, gathered = [], []
     monkeypatch.setattr(PageReader, "read_ahead", lambda self, blocks, cancel: asked.extend(b.copy() for b in blocks()))
@@ -132,13 +132,13 @@ def test_pages_read_ahead_are_the_gathers_pages(qwen4_with, qwen4_path, monkeypa
 
 @pytest.mark.parametrize("gather", [False, True])
 @pytest.mark.parametrize("P", [700, 2100])
-def test_split_step_is_the_one_step(pair, qwen4_with, qwen4_path, gather, P):
+def test_split_step_is_the_one_step(pair, pair_with, qwen4_path, gather, P):
     """A one-token step run as layer 0 and then the rest gives the single compiled step's logits
     and cache bit for bit, step after step, below and above the indexer budget."""
     from breakaway.engine import prefill
 
     _, ours, _ = pair
-    model = _host_model(qwen4_with, qwen4_path) if gather else ours
+    model = _host_model(pair_with, qwen4_path) if gather else ours
     prompt = mx.array(eval_ids()[:P])[None]
     a, b = model.make_cache(4096), model.make_cache(4096)
     t = mx.argmax(prefill(model, prompt, a)[:, -1:], axis=-1)
@@ -153,7 +153,7 @@ def test_split_step_is_the_one_step(pair, qwen4_with, qwen4_path, gather, P):
 
 
 @pytest.mark.parametrize("sampled", [False, True])
-def test_deferred_gathers_change_no_plain_token(pair, qwen4_with, qwen4_path, sampled, monkeypatch):
+def test_deferred_gathers_change_no_plain_token(pair, pair_with, qwen4_path, sampled, monkeypatch):
     """Plain decoding on a host-gather model builds each step before reading the token it needs.
     Tokens match the in-memory pair, and a stream closed early leaves the cache as building after
     the read does."""
@@ -161,7 +161,7 @@ def test_deferred_gathers_change_no_plain_token(pair, qwen4_with, qwen4_path, sa
     from breakaway import speculative as sp
 
     _, ours, _ = pair
-    host = _host_model(qwen4_with, qwen4_path)
+    host = _host_model(pair_with, qwen4_path)
     prompt = mx.array(eval_ids()[:700])[None]
 
     def run(model, n=None, take=None):

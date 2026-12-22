@@ -122,20 +122,20 @@ def test_the_head_drafts_with_a_4bit_lm_head_only_when_the_main_one_has_more_bit
 
 
 @pytest.fixture(scope="module")
-def batched_head(pair, mtp_path):
+def batched_head(qwen4, mtp_path):
     from breakaway.models.qwen4.mtp import load_mtp
 
-    return load_mtp(pair[1], mtp_path, bits=4)
+    return load_mtp(qwen4, mtp_path, bits=4)
 
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
-def test_speculative_greedy_leaves_greedy_only_at_near_ties(pair, batched_head, text, qwen4_path, depth):
+def test_speculative_greedy_leaves_greedy_only_at_near_ties(qwen4, batched_head, text, qwen4_path, depth):
     """Without exact_short_calls, speculative greedy may leave plain greedy only where greedy's
     top two logits were within the frozen margin (data/guess_check_margin.json)."""
     from breakaway.speculative import greedy, speculative_greedy
 
-    ours = pair[1]
+    ours = qwen4
     allowed = json.loads((floor_dir(qwen4_path) / "guess_check_margin.json").read_text())["allowed_margin"]
     prompt = mx.array(json.loads((DATA / text).read_text())[:2116])[None]
     plain = greedy(ours, prompt, 128, ours.make_cache(8192))
@@ -219,12 +219,12 @@ def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed):
 
 
 @pytest.mark.parametrize("seed", [0, 1])
-def test_pipelined_speculative_sample_draws_the_same_tokens(pair, batched_head, seed):
+def test_pipelined_speculative_sample_draws_the_same_tokens(qwen4, batched_head, seed):
     """speculative_sample builds the next round before reading this one's result
     and rolls back on a reject: the same tokens as one round at a time."""
     from breakaway.speculative import Sampling, speculative_sample
 
-    ours = pair[1]
+    ours = qwen4
     prompt = mx.array(eval_ids()[:2116])[None]
     want = _sample_one_round_at_a_time(ours, batched_head, prompt, 64, Sampling(), seed)
     got, stats = speculative_sample(
@@ -325,12 +325,12 @@ def test_short_calls_are_row_by_row(exact, ids, position):
 
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
-def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(pair, batched_head, depth):
+def test_chained_speculative_sample_draws_the_same_tokens_however_it_ends(qwen4, batched_head, depth):
     """Chained sampled guesses take keys from the seed in round order, so an early stop draws a
     prefix of a longer stream. Closing mid-round leaves the cache at the tokens yielded."""
     from breakaway.speculative import Sampling, Stats, speculative_sample, speculative_sample_stream
 
-    ours = pair[1]
+    ours = qwen4
     prompt = mx.array(eval_ids()[:2116])[None]
     long, stats = speculative_sample(
         ours,
