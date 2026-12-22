@@ -23,26 +23,28 @@ and `serve` and `claude` pick its settings:
 | 36 GB | 4-bit | 34.5 GB | 68 GB | about 28 GB | 64K tokens | 6,144 tokens |
 | 32 GB | 3-bit | about 29 GB | 60 GB | about 20 GB | 64K tokens | 6,144 tokens |
 | 24 GB | 2-bit | about 25 GB | 52 GB | about 16 GB | 64K tokens | 2,048 tokens |
-| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 9 GB | 64K tokens | 2,048 tokens |
+| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 9.5 GB | 64K tokens | 2,048 tokens |
 
 The memory column comes from the 48 GB Mac, and not the same way for every row. For 48 GB it is what
 macOS counts for the server on a 32K-token prompt. For 24 and 32 GB it is the GPU memory in use at
-its peak on a prompt that fills the context. For 16 GB it is that peak over 40 minutes of a Claude
-Code session, with prompts up to 31,000 tokens. For 36 GB it is an estimate from an earlier session.
+its peak on a prompt that fills the context. For 16 GB it is that peak on a 63,529-token prompt.
+For 36 GB it is an estimate from an earlier session.
 
 A 16 GB Mac can't hold the whole 2-bit model in memory, so breakaway keeps the parts in use in
 memory and reads the rest from the SSD as it runs. It is slower: an estimated 9 to 12 tokens per
 second on a base M4 with 16 GB, and a minute or more before the first reply of a session. Each
 reply also starts a few seconds later than on bigger Macs, because new text is read through all the
-expert layers on the SSD. Close other apps: the server needs about 9 of the 16 GB. Later releases
+expert layers on the SSD. Close other apps: the server needs about 9.5 of the 16 GB. Later releases
 will make it faster.
 
 The setups below 48 GB were tested on a 48 GB Mac. For 24 and 32 GB, the memory was measured against
 what a Mac of that size lets the GPU use, and each was run in a Claude Code session. The 16 GB setup
 was tested on a 48 GB Mac with the GPU memory limited to what a 16 GB Mac allows. The rest of the
 Mac's memory was not limited. There, on a 20,000-token prompt, it wrote the same tokens as the whole
-model held in memory, and over 40 minutes of a Claude Code session it wrote 19 to 23 tokens per
-second. The speed given above for a base M4 is an estimate, not a measurement (see Known issues).
+model held in memory, and in a 32-minute Claude Code session it wrote 14 to 24 tokens per second,
+with a median of 21. On 16 GB a step that uses a subagent is slow: one was still running after 20
+minutes on the 48 GB test Mac, and it will take longer on a base M4. The speed given above for a
+base M4 is an estimate, not a measurement (see Known issues).
 On a 24 GB Mac the 2-bit model is slower and writes longer replies, so turns that use subagents take
 a while. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on macOS 27.2.
 Chips before the M5 haven't been tested on real hardware (see Known issues).
