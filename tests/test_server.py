@@ -1176,11 +1176,29 @@ def test_two_unreadable_calls_in_a_row_end_the_retries():
     assert not stuck_on_unreadable([ask, refused, result, ran, result, refused, result])
     assert not stuck_on_unreadable([ask, {"role": "assistant", "content": "plain"}, ask, refused, result])
     assert not stuck_on_unreadable([ask, refused, result, refused, result, ask])
-    typed = {"role": "user", "content": [result["content"][0], {"type": "text", "text": "try the other file"}]}
-    assert not stuck_on_unreadable([ask, refused, result, refused, typed])
+    assert not stuck_on_unreadable([ask, refused, result, ask, refused, result])
     assert not stuck_on_unreadable(
         [ask, refused, result, {**refused, "content": [{"type": "tool_use", "name": None}]}, result]
     )
+
+
+def test_system_messages_and_text_beside_a_result_do_not_hide_a_stuck_model():
+    """Claude Code sends its own notes as system messages, and as text blocks in the message with the tool results."""
+    from breakaway.server import stuck_on_unreadable
+
+    refused = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "unreadable_tool_call"}]}
+    block = {"type": "tool_result", "tool_use_id": "t", "content": "No such tool", "is_error": True}
+    result = {"role": "user", "content": [block]}
+    noted = {"role": "user", "content": [block, {"type": "text", "text": "Respond with text only."}]}
+    ask = {"role": "user", "content": [{"type": "text", "text": "go"}]}
+    for note in ({"role": "system", "content": "x"}, {"role": "system", "content": [{"type": "text", "text": "x"}]}):
+        assert stuck_on_unreadable([ask, note, refused, result, refused, result, note])
+        assert stuck_on_unreadable([ask, refused, result, note, refused, result])
+        assert not stuck_on_unreadable([ask, note, refused, result, note])
+        assert not stuck_on_unreadable([ask, refused, result, note, ask, refused, result])
+    assert stuck_on_unreadable([ask, refused, noted, refused, noted])
+    assert stuck_on_unreadable([ask, refused, result, result, refused, noted])
+    assert not stuck_on_unreadable([ask, refused, result, refused, noted, ask])
 
 
 def test_a_message_with_no_blocks_is_not_a_tool_result():
