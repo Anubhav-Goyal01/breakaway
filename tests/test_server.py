@@ -757,6 +757,9 @@ def test_a_quoted_parameter_with_a_new_name_still_ends_the_value():
 
     text = "<function=Write><parameter=content>a <parameter=x>1</parameter>\n<parameter=y>2</parameter></function>"
     assert parse_tool_call(text, {"Write": {}}) == ("Write", {"content": "a <parameter=x>1", "y": "2"})
+    text = "<function=Edit>\n<parameter=old_string>\n{}\n</parameter>\n<parameter=new_string>\nn\n</parameter>\n</function>"
+    read = {"old_string": "a", "x": "b", "new_string": "n"}
+    assert parse_tool_call(text.format("a\n</parameter>\n<parameter=x>\nb"), {"Edit": {}}) == ("Edit", read)
 
 
 def test_text_after_the_last_parameter_does_not_lose_it():
@@ -858,9 +861,10 @@ def _random_value(r, kind, pool, depth=2):
 @pytest.mark.parametrize("quoting", [False, True])
 def test_random_tool_calls_come_back_as_given(chat, quoting):
     """Calls written as the model's template writes them come back with every value as given. A value that quotes the
-    format's tags may get its call refused, but no call runs with another value: the shapes that still do are skipped
-    here and have their own tests below."""
-    r = random.Random(20261222)
+    format's tags may get its call refused, but no call runs with another value. The shapes that still do are skipped
+    here: a close and a whole next parameter, which reads as a real one and is kept that way in
+    test_a_quoted_parameter_with_a_new_name_still_ends_the_value, and the two expected failures below."""
+    r = random.Random(0)
     pool = _TEXT + _TAGS * 3 * quoting
     exact = 0
     for case in range(1000):
@@ -909,7 +913,8 @@ def test_random_tool_calls_come_back_as_given(chat, quoting):
 
 
 QUOTED_TAG = pytest.mark.xfail(
-    strict=True, reason="a quoted tag of the call format moves where a value or the call ends"
+    strict=True,
+    reason="a quoted tag of the call format moves where a value or the call ends; listed in the README's Known issues",
 )
 
 
