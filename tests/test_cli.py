@@ -576,6 +576,19 @@ def test_the_disk_check_works_before_there_is_a_download_cache(monkeypatch, tmp_
     assert asked == [tmp_path, tmp_path]
 
 
+def test_a_model_can_be_prepared_from_a_local_folder(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from breakaway import prepare
+
+    src, model = tmp_path / "mine", tmp_path / "qwen4"
+    _cached_copy(src)
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
+    monkeypatch.setattr(prepare, "prepare_converted", lambda src, dst, head: None)
+    prepare.prepare(model, str(src), head=src)
+    assert (model / prepare.PREPARED).read_text().strip() == str(src)
+
+
 def test_a_full_disk_points_to_what_cut_off_downloads_left(monkeypatch, tmp_path, preparing, downloading):
     from types import SimpleNamespace
 
