@@ -424,7 +424,7 @@ def load_engine(args) -> PrefixCache:
     # The head checks its guesses in calls of several tokens; experts read from the file run one token a call.
     mtp = None if args.expert_slots else args.mtp
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
-    # The depth-2 rounds' two steps fit in the margin; a copy's do not.
+    # The two steps of a depth-2 round are left to the margin; a copy's are large enough to count.
     steps = COPIED if mtp and args.copy_drafts else 0
     cache = sum(cache_bytes(part, len(lens), rows, args.snapshots, steps) for part in parts)
     del probe, parts

@@ -2352,13 +2352,15 @@ def test_a_snapshot_at_turn_end_serves_a_prompt_that_starts_another_message_ther
     assert out == reply(fresh(), follow_up)[0]
 
 
-def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeypatch, tmp_path):
+@pytest.mark.parametrize("copy_drafts", [False, True])
+def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeypatch, tmp_path, copy_drafts):
     """load_engine's estimate against the arrays real slots hold: full length, all snapshots and the pinned one."""
     from types import SimpleNamespace
 
     import breakaway.load
     import breakaway.models
     from breakaway import prefix_cache
+    from breakaway.copy_drafts import COPIED
     from breakaway.models.qwen4 import Options, build, mtp
     from breakaway.models.qwen4.config import Qwen4Config
 
@@ -2392,12 +2394,13 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         draft_lm_head_bits=0,
         kv_bits=0,
         depth=2,
-        copy_drafts=False,
+        copy_drafts=copy_drafts,
         route_after=0,
         log_divergence=False,
         expert_slots=0,
     )
     engine = prefix_cache.load_engine(args)
+    assert engine.copy_drafts is copy_drafts
     engine.chunk = 16
     for first in (1, 2):  # a conversation in each slot, with more chunk ends than snapshots to keep
         ids = [first] + [5 + i % 50 for i in range(100)]
@@ -2409,6 +2412,8 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         assert len(slot.entries) == snapshots + 1 and slot.pin == 20
         kept = [a for e in (slot.empty, *slot.entries) for state in (e.main, e.head) for a in state.arrays]
         held += slot.cache.nbytes + slot.head_cache.nbytes + sum({id(a): a.nbytes for a in kept}.values())
+    if copy_drafts:  # the steps a copy records: a buffer a slot, and one for the running round
+        held += (slots + 1) * COPIED * sum(a.nbytes for a in engine.cache.kept_arrays())
     assert estimates == [held]
 
 
