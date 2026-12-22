@@ -564,27 +564,24 @@ def answers_tool_calls(messages: list[dict]) -> bool:
 
 
 def stuck_on_unreadable(messages: list[dict]) -> bool:
-    """Whether the conversation ends in two rounds in a row of a call that couldn't be read and the client's refusal:
-    the turn then ends as text, so a model stuck on one call doesn't use up the client's steps. A message from the
-    user in between starts over."""
-
-    def refused(m):
-        return (
-            m["role"] == "assistant"
-            and isinstance(m["content"], list)
-            and any(b.get("type") == "tool_use" and str(b.get("name")).startswith(UNREADABLE) for b in m["content"])
-        )
-
-    def results(m):
-        return (
-            m["role"] == "user"
-            and isinstance(m["content"], list)
-            and bool(m["content"])
-            and all(b.get("type") == "tool_result" for b in m["content"])
-        )
-
-    last = messages[-4:]
-    return len(last) == 4 and refused(last[0]) and results(last[1]) and refused(last[2]) and results(last[3])
+    """Whether the last two replies each made a call that couldn't be read and each got its tool result: the turn then
+    ends as text, so a model stuck on one call doesn't use up the client's steps. A user message with no tool result
+    starts over."""
+    rounds, answered = 0, False
+    for m in reversed(messages):
+        blocks = m["content"] if isinstance(m["content"], list) else []
+        if m["role"] == "user":
+            answered = any(b.get("type") == "tool_result" for b in blocks)
+            if not answered:
+                return False
+        elif m["role"] == "assistant":
+            calls = [str(b.get("name")) for b in blocks if b.get("type") == "tool_use"]
+            if not answered or not any(name.startswith(UNREADABLE) for name in calls):
+                return False
+            rounds, answered = rounds + 1, False
+            if rounds == 2:
+                return True
+    return False
 
 
 @dataclass(frozen=True)
