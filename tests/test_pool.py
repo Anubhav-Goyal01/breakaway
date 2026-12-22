@@ -76,10 +76,6 @@ def decode(model, cache, logits, n: int) -> tuple[list, list]:
     return out, seen
 
 
-def misses(model) -> int:
-    return sum(int((p.expert_in >= 0).sum()) for p in model._pools)
-
-
 def test_slots_hold_the_files_rows_and_the_least_recent_goes_first(checkpoint):
     index = safetensors_index(checkpoint)
     files = {file: open(file, "rb") for file in {e["file"] for e in index.values()}}
@@ -112,8 +108,15 @@ def test_mlx_reads_the_slots_in_place(checkpoint):
     assert np.any(p.rows["down_proj", "weight"][slot])
 
 
-def test_one_token_calls_match_the_resident_model_bit_for_bit(checkpoint):
+def test_one_token_calls_match_the_resident_model_bit_for_bit(checkpoint, monkeypatch):
     full, ours = resident(checkpoint), pooled(checkpoint)
+    routed, ensure = [set() for _ in ours._pools], pool.LayerPool.ensure
+
+    def recording(self, ids):
+        routed[self.li].update(ids.reshape(-1).tolist())
+        return ensure(self, ids)
+
+    monkeypatch.setattr(pool.LayerPool, "ensure", recording)
     ids = tokens(40)
     caches = full.make_cache(512), ours.make_cache(512)
     for t in ids:
@@ -124,8 +127,7 @@ def test_one_token_calls_match_the_resident_model_bit_for_bit(checkpoint):
     (want, want_logits), (got, got_logits) = (decode(m, c, x, 48) for m, c, x in zip((full, ours), caches, (a, b)))
     assert got == want and len(set(want)) > 4
     assert all(np.array_equal(x, y) for x, y in zip(got_logits, want_logits))
-    held = [set(p.expert_in.tolist()) for p in ours._pools]
-    assert all(len(h) == SLOTS for h in held), "the pools never filled, so nothing was evicted"
+    assert all(len(r) > SLOTS for r in routed), "a layer routed no more experts than it has slots: nothing was evicted"
 
 
 @pytest.mark.parametrize("start", [0, 64, 70], ids=["empty_cache", "from_a_chunk_end", "from_inside_a_chunk"])
