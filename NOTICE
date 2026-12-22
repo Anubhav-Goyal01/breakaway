@@ -56,6 +56,9 @@ oMLX (https://github.com/jundot/omlx), 0.8.5
   breakaway/kernels/norm_rope.py: the q/k norm and RoPE fusion of prep_qk (attn_fused.py).
   breakaway/kernels/moe_tail.py: reading prompt expert outputs through the inverse order (moe_routes.py).
   breakaway/tables.py: reading a prompt's missing table pages in parallel ahead of the copy.
+  breakaway/models/qwen4/pool.py: keeping some of each layer's routed experts in memory slots and
+    reading the rest from the checkpoint file as tokens route to them (moe_expert_offload.py, as
+    of oMLX 0.8.8).
 
 transformers (https://github.com/huggingface/transformers)
   Copyright The HuggingFace Team. Apache License 2.0; its text is in LICENSES/Apache-2.0.txt.
@@ -68,6 +71,11 @@ vLLM (https://github.com/vllm-project/vllm) and SGLang (https://github.com/sgl-p
   breakaway/models/qwen4/mtp.py: the MTP head's layout (SGLang's qwen4_exp_mtp.py, vLLM's
     Qwen4ExpMTP).
   breakaway/api.py: the tool-call text format, as vLLM's qwen3_coder parser reads it.
+
+llama.cpp (https://github.com/ggml-org/llama.cpp)
+  MIT License. Followed, no code copied:
+  breakaway/models/qwen4/pool.py: reading experts past the OS file cache with F_NOCACHE, as its
+    MoE cache does.
 
 MIT License (MLX, mlx-lm):
 

@@ -358,7 +358,7 @@ Tests, benchmarks and how to add a model are in [docs/development.md](https://gi
   Macs use.
 - [oMLX](https://github.com/jundot/omlx) and [llama.cpp](https://github.com/ggml-org/llama.cpp):
   keeping only some expert layers in memory and reading the rest from the SSD, as breakaway does on
-  16 GB Macs, follows oMLX's expert offload and llama.cpp's expert cache. No code from either is
+  16 GB Macs, follows oMLX's MoE expert offload and llama.cpp's MoE cache. No code from either is
   included for it.
 - [transformers](https://github.com/huggingface/transformers) (Apache-2.0): the chat template is
   rendered in the same Jinja environment transformers uses.
