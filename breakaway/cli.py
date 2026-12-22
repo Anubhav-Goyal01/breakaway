@@ -549,7 +549,7 @@ def main(argv=None) -> None:
         help=f"where the model is kept (default {home_relative(MODEL_DIR)})",
     )
     sub = p.add_subparsers(dest="command", required=True)
-    s = sub.add_parser("setup", help="download and prepare the model (52 to 68 GB free disk by Mac size while it runs)")
+    s = sub.add_parser("setup", help="download and prepare the model (52 to 70 GB free disk by Mac size while it runs)")
     s.add_argument("--keep-download", action="store_true", help="keep the downloaded files in the Hugging Face cache")
     s.add_argument("--force", action="store_true", help="prepare the model again even if it is set up")
     s = sub.add_parser(

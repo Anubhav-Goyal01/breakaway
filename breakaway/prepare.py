@@ -28,7 +28,7 @@ SOURCES = {
 }
 REVISIONS = dict(SOURCES.values())
 # With Unsloth's MTP head for the 3-bit and 2-bit, whose repos have none.
-DOWNLOAD_BYTES = {SOURCES[4][0]: 34e9, SOURCES[3][0]: 30e9, SOURCES[2][0]: 26e9}
+DOWNLOAD_BYTES = {SOURCES[4][0]: 35e9, SOURCES[3][0]: 30e9, SOURCES[2][0]: 26e9}
 HEAD = ("config.json", "model-mtp.safetensors")  # what a checkpoint without an MTP head takes from Unsloth's
 SHARD_BYTES = 5e9
 TOKENIZER = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json")
@@ -237,7 +237,7 @@ def short_of_space(source: str, dst: Path, fetch: int, copy: int) -> list[str]:
     hub = next(folder for folder in (hub, *hub.parents) if folder.exists())
     hub_free, dst_free = shutil.disk_usage(hub).free, shutil.disk_usage(dst).free
     # Two APFS volumes on one disk are two devices that share, and report, the same free space.
-    if not fetch or hub.stat().st_dev == dst.stat().st_dev or hub_free == dst_free:
+    if hub.stat().st_dev == dst.stat().st_dev or hub_free == dst_free:
         disks = [("on this disk", fetch + copy, dst_free)]
     else:
         disks = [
