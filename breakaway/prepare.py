@@ -209,6 +209,26 @@ def write(weights: dict[str, mx.array], dst: Path) -> None:
     (dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=1))
 
 
+def hub_folder(source: str) -> Path:
+    """Where the Hugging Face cache keeps the repo."""
+    from huggingface_hub import constants
+    from huggingface_hub.file_download import repo_folder_name
+
+    return Path(constants.HF_HUB_CACHE) / repo_folder_name(repo_id=source, repo_type="model")
+
+
+def finished_bytes(source: str) -> int:
+    """How much of the download is in the cache already. Files cut off partway don't count: the hub names each
+    try's partial file anew, so it downloads them again from the start."""
+    snapshot = hub_folder(source) / "snapshots" / REVISIONS.get(source, "main")
+    files = {file for pattern in NEEDED for file in snapshot.glob(pattern) if file.is_file()}
+    return sum(file.stat().st_size for file in files)
+
+
+def partial_bytes(source: str) -> int:
+    return sum(file.stat().st_size for file in (hub_folder(source) / "blobs").glob("*.incomplete"))
+
+
 def refuse_others_files(dst: Path) -> None:
     """Stop if dst holds model files with no mark that breakaway wrote them: preparing would replace them."""
     from breakaway.cli import STATE, home_relative
@@ -242,14 +262,27 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
     src = source_dir(source, local_only=True)
     downloaded = src is None
     size = DOWNLOAD_BYTES.get(source, DOWNLOAD_BYTES[REPO])
-    need = 2 * size if downloaded else size
+    # Another source's shards are named and counted differently: left beside these, they would all be loaded.
+    replaced = [*dst.glob("model-0*.safetensors"), dst / "model.safetensors.index.json", dst / "config.json"]
+    fetch = max(size - finished_bytes(source), 0) if downloaded else 0
+    # The replaced files go once the download is there, so their space counts for the copy only.
+    copy = max(size - sum(old.lstat().st_size for old in replaced if old.exists()), 0)
+    need = fetch + copy
     free = shutil.disk_usage(dst).free
     if free < need:
-        sys.exit(f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available")
+        message = f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available"
+        if downloaded and (partial := partial_bytes(source)) >= 1e9:
+            from breakaway.cli import home_relative
+
+            blobs = home_relative(hub_folder(source) / "blobs")
+            message += (
+                f". Downloads that were cut off left {partial / 1e9:.0f} GB that can't be resumed: with no download "
+                f"running, you can delete the .incomplete files in {blobs}"
+            )
+        sys.exit(message)
     src = src or source_dir(source)
     (dst / STARTED).touch()
-    # Another source's shards are named and counted differently: left beside these, they would all be loaded.
-    for old in [*dst.glob("model-0*.safetensors"), dst / "model.safetensors.index.json", dst / "config.json"]:
+    for old in replaced:
         old.unlink(missing_ok=True)
     (dst / PREPARED).unlink(missing_ok=True)
     if (source in REVISIONS and source != REPO) or (Path(source).is_dir() and converted(src)):

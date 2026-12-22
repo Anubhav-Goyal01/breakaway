@@ -374,6 +374,72 @@ def test_a_model_put_in_the_default_folder_is_left_alone(tmp_path, preparing, na
     assert shard.exists()
 
 
+@pytest.fixture
+def downloading(monkeypatch, tmp_path, preparing):
+    """prepare with a 1000-byte source that isn't in the cache in full; its cached files go in the folder given."""
+    from huggingface_hub import constants
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setitem(preparing.DOWNLOAD_BYTES, preparing.REPO, 1000)
+    monkeypatch.setattr(
+        preparing, "source_dir", lambda source, local_only=False: None if local_only else tmp_path / "snapshot"
+    )
+    repo = tmp_path / "hub" / "models--unsloth--Qwen4-35B-A3B-MLX-4bit"
+    (repo / "blobs").mkdir(parents=True)
+    (repo / "snapshots" / preparing.REVISION).mkdir(parents=True)
+    return repo
+
+
+def _needs(monkeypatch, prepare, dst, need):
+    """prepare(dst) stops with a byte less than need free, its files untouched, and goes on with need."""
+    from types import SimpleNamespace
+
+    before = sorted(dst.iterdir()) if dst.exists() else []
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=need - 1))
+    with pytest.raises(SystemExit, match="needs about"):
+        prepare.prepare(dst)
+    assert sorted(dst.iterdir()) == before
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=need))
+    prepare.prepare(dst)
+
+
+def test_the_disk_check_counts_the_files_already_downloaded(monkeypatch, tmp_path, preparing, downloading):
+    """The rerun after a download that stopped needs room for the rest of it and the copy. A file cut off partway
+    is downloaded again in full, so it saves nothing."""
+    (downloading / "blobs" / "aa").write_bytes(b"x" * 400)
+    (downloading / "blobs" / "bb.1a2b3c4d.incomplete").write_bytes(b"x" * 300)
+    snapshot = downloading / "snapshots" / preparing.REVISION
+    (snapshot / "model-00001-of-00002.safetensors").symlink_to(downloading / "blobs" / "aa")
+    (snapshot / "README.md").write_bytes(b"x" * 50)  # not one of the files setup downloads
+    _needs(monkeypatch, preparing, tmp_path / "qwen4", 600 + 1000)
+
+
+def test_the_disk_check_counts_the_files_it_will_replace(monkeypatch, tmp_path, preparing, downloading):
+    """They are deleted after the download and before the copy is written."""
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / preparing.STARTED).touch()
+    (model / "model-00001-of-00007.safetensors").write_bytes(b"x" * 700)
+    _needs(monkeypatch, preparing, model, 1000 + 300)
+    (model / "model-00001-of-00007.safetensors").write_bytes(b"x" * 700)
+    monkeypatch.setattr(preparing, "source_dir", lambda source, local_only=False: tmp_path / "snapshot")
+    _needs(monkeypatch, preparing, model, 300)
+
+
+def test_a_full_disk_points_to_what_cut_off_downloads_left(monkeypatch, tmp_path, preparing, downloading):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(preparing.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+    with pytest.raises(SystemExit) as e:
+        preparing.prepare(tmp_path / "qwen4")
+    assert ".incomplete" not in e.value.code
+    with open(downloading / "blobs" / "bb.1a2b3c4d.incomplete", "wb") as f:
+        f.truncate(3 * 10**9)  # sparse
+    with pytest.raises(SystemExit) as e:
+        preparing.prepare(tmp_path / "qwen4")
+    assert "left 3 GB" in e.value.code and ".incomplete files in" in e.value.code
+
+
 def test_a_prepared_model_that_fails_to_load_leaves_no_config(monkeypatch, tmp_path):
     """config.json is what serve looks for: it must not mark a folder whose model doesn't load."""
     import breakaway.load
