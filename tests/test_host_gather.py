@@ -100,7 +100,7 @@ def test_deferred_gathers_change_no_speculative_token(pair, pair_with, qwen4_pat
         return list(g), stats.rounds, stats.accepted
 
     want = run(ours)
-    assert want[1] > want[2] > 0  # accepted and rejected rounds both happened
+    assert want[1] * sp.DEPTH > want[2] > 0  # accepted and rejected guesses both happened
     assert run(host) == want
     object.__setattr__(host, "deferring", None)  # each round waits for its tokens while it is built, as before
     try:
