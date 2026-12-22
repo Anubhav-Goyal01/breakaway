@@ -48,6 +48,7 @@ FOLD_ONE = (
 NEEDED = ("config.json", "model.safetensors.index.json", "model-0*.safetensors", *COPIED)
 PREPARED = "prepared"  # written last: a model folder that has it was prepared to the end
 STARTED = "preparing"  # there from before the first file is replaced until PREPARED is written
+STARTED_TEXT = "breakaway setup is writing a model here\n"  # a file or folder of that name without it isn't setup's
 NGRAM_CONSTANTS = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
 SHARD = re.compile(r"(.*\.ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases)")
 PLE_LAYER = re.compile(r"model\.layers\.(\d+)\.ple\.")
@@ -251,49 +252,64 @@ def short_of_space(source: str, dst: Path, fetch: int, copy: int) -> list[str]:
     ]
 
 
-def refuse_others_files(dst: Path) -> None:
-    """Stop if dst holds model files with no mark that breakaway wrote them: preparing would replace them."""
+def replaced_files(dst: Path) -> list[Path]:
+    """What setup removes from dst before it writes. Another source's shards are named and counted differently: left
+    beside the new ones, they would all be loaded. The rest could be links, and writing would go through them."""
+    return [file for pattern in NEEDED for file in dst.glob(pattern)]
+
+
+def refuse_others_files(dst: Path) -> bool:
+    """Stop if dst holds model files with no mark that breakaway wrote them: preparing would replace them. True if
+    they are what an older version's unfinished setup left."""
     from breakaway.cli import STATE, home_relative
 
-    if (dst / PREPARED).exists() or (dst / STARTED).exists():
-        return
-    ours = {file.name for pattern in NEEDED for file in dst.glob(pattern)}
-    found = sorted(ours | {file.name for file in dst.glob("*.safetensors")})
+    started = dst / STARTED
+    if (dst / PREPARED).is_file() or (started.is_file() and started.read_bytes() == STARTED_TEXT.encode()):
+        return False
+    ours = {file.name for file in replaced_files(dst)}
+    others = {file.name for pattern in ("*.safetensors", PREPARED, STARTED) for file in dst.glob(pattern)}
+    found = sorted(ours | others)
     if not found:
-        return
+        return False
     # Up to 0.1.6 a setup that stopped left no mark. In breakaway's own folder, files it names without a
     # config.json, which is written last, are from one.
     own = dst.absolute() == STATE / "qwen4" and not dst.is_symlink()
     if own and ours.issuperset(found) and "config.json" not in ours:
-        print(f"replacing what an unfinished setup left in {home_relative(dst)}", flush=True)
-        return
+        return True
     names = ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
     sys.exit(
-        f"{home_relative(dst)} has model files that breakaway can't tell are its own ({names}), and setup would "
+        f"{home_relative(dst)} has files that breakaway can't tell are its own ({names}), and setup would "
         "replace them. Nothing was changed. Choose an empty folder. If an earlier breakaway setup that stopped left "
         "these files, delete them and run setup again."
     )
+
+
+def refuse_to_read_from(dst: Path, folders: list[Path]) -> None:
+    """Stop if a file to be read from the folders is in dst, itself or through a link: it would be removed first."""
+    from breakaway.cli import home_relative
+
+    files = [file.resolve() for folder in folders for pattern in NEEDED for file in folder.glob(pattern)]
+    if any(folder.exists() and folder.samefile(dst) for folder in (*folders, *(file.parent for file in files))):
+        sys.exit(f"setup would replace files in {home_relative(dst)} that it has to read: choose another folder")
 
 
 def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Path | None = None) -> None:
     """Write the prepared model to dst; delete_source deletes the source only if this call downloaded it.
     head: a folder with Unsloth's config.json and model-mtp.safetensors, for a source without an MTP head
     (default: downloaded from Unsloth's repo)."""
+    from breakaway.cli import home_relative
+
     refuse_others_files(dst)
     dst.mkdir(parents=True, exist_ok=True)
     src = source_dir(source, local_only=True)
     downloaded = src is None
     size = DOWNLOAD_BYTES.get(source, DOWNLOAD_BYTES[REPO])
-    # Another source's shards are named and counted differently: left beside these, they would all be loaded.
-    replaced = [*dst.glob("model-0*.safetensors"), dst / "model.safetensors.index.json", dst / "config.json"]
     fetch = max(size - finished_bytes(source), 0) if downloaded else 0
     # The replaced files go once the download is there, so their space counts for the copy only.
-    copy = max(size - sum(old.lstat().st_size for old in replaced if old.exists()), 0)
+    copy = max(size - sum(old.lstat().st_size for old in replaced_files(dst)), 0)
     if short := short_of_space(source, dst, fetch, copy):
         message = "; ".join(short)
         if downloaded and (partial := partial_bytes(source)) >= 1e9:
-            from breakaway.cli import home_relative
-
             blobs = home_relative(hub_folder(source) / "blobs")
             message += (
                 f". Downloads that were cut off left {partial / 1e9:.0f} GB that can't be resumed: with no download "
@@ -301,12 +317,19 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
             )
         sys.exit(message)
     src = src or source_dir(source)
-    (dst / STARTED).touch()
-    for old in replaced:
-        old.unlink(missing_ok=True)
+    as_is = (source in REVISIONS and source != REPO) or (Path(source).is_dir() and converted(src))
+    if as_is:
+        head = head or source_dir(REPO, patterns=HEAD)
+    # Again: the download can take hours, and another program may have put a model in dst since.
+    if refuse_others_files(dst):
+        print(f"replacing what an unfinished setup left in {home_relative(dst)}", flush=True)
+    refuse_to_read_from(dst, [src, head] if as_is else [src])
+    (dst / STARTED).write_text(STARTED_TEXT)
+    for old in replaced_files(dst):
+        old.unlink()
     (dst / PREPARED).unlink(missing_ok=True)
-    if (source in REVISIONS and source != REPO) or (Path(source).is_dir() and converted(src)):
-        prepare_converted(src, dst, head or source_dir(REPO, patterns=HEAD))
+    if as_is:
+        prepare_converted(src, dst, head)
     else:
         prepare_from(src, dst)
     (dst / PREPARED).write_text(f"{source} {REVISIONS.get(source, '')}".strip() + "\n")

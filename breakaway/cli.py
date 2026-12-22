@@ -63,7 +63,7 @@ def prepared_bits(model_dir: Path | None) -> int | None:
     from breakaway.prepare import PREPARED, SOURCES
 
     marker = model_dir / PREPARED if model_dir else None
-    if not marker or not marker.exists():
+    if not marker or not marker.is_file():
         return None
     source = (marker.read_text().split() or [SOURCES[4][0]])[0]  # marked before sources were recorded: the 4-bit
     return next((bits for bits, (repo, _) in SOURCES.items() if repo == source), None)
@@ -332,7 +332,7 @@ def setup(args) -> None:
 
     bits = plan(machine()[2])[0]
     on_disk = prepared_bits(args.model_dir)  # None from a folder of the user's own: theirs to keep
-    set_up = (args.model_dir / PREPARED).exists() and on_disk in (None, bits) and complete(args.model_dir)
+    set_up = (args.model_dir / PREPARED).is_file() and on_disk in (None, bits) and complete(args.model_dir)
     if set_up and not args.force:
         print(f"already set up in {home_relative(args.model_dir)} (pass --force to prepare it again)")
         return

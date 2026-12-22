@@ -13,6 +13,12 @@ def no_gpu_limit(monkeypatch):
     monkeypatch.setattr(cli, "gpu_limit", lambda: None)
 
 
+@pytest.fixture(autouse=True)
+def own_state(monkeypatch, tmp_path):
+    """Setup's lock, and anything else breakaway keeps, away from the real ~/.breakaway."""
+    monkeypatch.setattr(cli, "STATE", tmp_path / ".breakaway")
+
+
 def test_claude_gets_the_tested_settings_under_the_users_own(monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "high")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
@@ -267,7 +273,6 @@ def preparing(monkeypatch, tmp_path):
 
     from breakaway import prepare
 
-    monkeypatch.setattr(cli, "STATE", tmp_path / ".breakaway")
     monkeypatch.setattr(prepare, "source_dir", lambda source, local_only=False: tmp_path / "snapshot")
     monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=1e12))
     monkeypatch.setattr(prepare, "prepare_from", lambda src, dst: None)
@@ -298,6 +303,86 @@ def test_setup_leaves_a_folder_with_another_models_files_alone(monkeypatch, tmp_
         cli.main(["--model-dir", str(model), "setup", *force])
     assert files[0] in e.value.code and "Nothing was changed" in e.value.code
     assert {f.name: f.read_text() for f in model.iterdir()} == {name: name for name in files}
+
+
+@pytest.mark.parametrize("model_files", [True, False])
+@pytest.mark.parametrize("name, text", [("preparing", None), ("preparing", "my notes"), ("prepared", None)])
+def test_a_folder_or_file_named_like_a_mark_is_not_one(monkeypatch, tmp_path, preparing, name, text, model_files):
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    monkeypatch.setattr(cli, "servers", lambda: [])
+    monkeypatch.setattr(preparing, "source_dir", lambda *a, **k: pytest.fail("went on to the download"))
+    model = tmp_path / "theirs"
+    model.mkdir()
+    if model_files:
+        _cached_copy(model)
+    if text is None:
+        (model / name).mkdir()
+    else:
+        (model / name).write_text(text)
+    before = sorted(model.iterdir())
+    with pytest.raises(SystemExit, match="can't tell are its own"):
+        cli.main(["--model-dir", str(model), "setup"])
+    assert sorted(model.iterdir()) == before and (text is None or (model / name).read_text() == text)
+
+
+def test_a_model_put_in_the_folder_during_the_download_is_left_alone(monkeypatch, tmp_path, preparing, downloading):
+    model = tmp_path / "qwen4"
+
+    def download(source, local_only=False):
+        if local_only:
+            return None
+        (model / "config.json").write_text("theirs")
+        return tmp_path / "snapshot"
+
+    monkeypatch.setattr(preparing, "source_dir", download)
+    with pytest.raises(SystemExit, match="can't tell are its own"):
+        preparing.prepare(model)
+    assert {f.name: f.read_text() for f in model.iterdir()} == {"config.json": "theirs"}
+
+
+def test_a_shard_that_arrives_during_the_download_is_replaced_too(monkeypatch, tmp_path, preparing, downloading):
+    """In a folder marked as breakaway's: left there, it would be loaded beside the new ones."""
+    model = tmp_path / "qwen4"
+    model.mkdir()
+    (model / preparing.PREPARED).write_text("")
+    shard = model / "model-00001-of-00007.safetensors"
+
+    def download(source, local_only=False):
+        if local_only:
+            return None
+        shard.write_text("")
+        return tmp_path / "snapshot"
+
+    monkeypatch.setattr(preparing, "source_dir", download)
+    preparing.prepare(model)
+    assert not shard.exists()
+
+
+def test_setup_does_not_write_through_a_link(monkeypatch, tmp_path, preparing):
+    model, mine = tmp_path / "qwen4", tmp_path / "mine.jinja"
+    model.mkdir()
+    (model / preparing.PREPARED).write_text("")
+    mine.write_text("mine")
+    (model / "chat_template.jinja").symlink_to(mine)
+    monkeypatch.setattr(preparing, "prepare_from", lambda src, dst: (dst / "chat_template.jinja").write_text("new"))
+    preparing.prepare(model)
+    assert mine.read_text() == "mine" and (model / "chat_template.jinja").read_text() == "new"
+
+
+@pytest.mark.parametrize("inside", ["source", "head", "linked file"])
+def test_setup_does_not_remove_files_it_has_to_read(monkeypatch, tmp_path, preparing, inside):
+    model, other = tmp_path / "qwen4", tmp_path / "other"
+    _cached_copy(model)
+    _cached_copy(other, skip={"tokenizer.json"})
+    (model / preparing.PREPARED).write_text("")
+    if inside == "linked file":
+        (other / "tokenizer.json").symlink_to(model / "tokenizer.json")
+    source, head = (model if inside == name else other for name in ("source", "head"))
+    monkeypatch.setattr(preparing, "source_dir", lambda source, local_only=False: preparing.Path(source))
+    before = sorted(model.iterdir())
+    with pytest.raises(SystemExit, match="that it has to read"):
+        preparing.prepare(model, str(source), head=head)
+    assert sorted(model.iterdir()) == before
 
 
 def test_setup_uses_a_folder_with_other_kinds_of_files(tmp_path, preparing):
@@ -418,10 +503,12 @@ def test_the_disk_check_counts_the_files_it_will_replace(monkeypatch, tmp_path, 
     """They are deleted after the download and before the copy is written."""
     model = tmp_path / "qwen4"
     model.mkdir()
-    (model / preparing.STARTED).touch()
-    (model / "model-00001-of-00007.safetensors").write_bytes(b"x" * 700)
+    (model / preparing.STARTED).write_text(preparing.STARTED_TEXT)
+    (model / "model-00001-of-00007.safetensors").write_bytes(b"x" * 600)
+    (model / "model-mtp.safetensors").write_bytes(b"x" * 100)
     _needs(monkeypatch, preparing, model, 1000 + 300)
-    (model / "model-00001-of-00007.safetensors").write_bytes(b"x" * 700)
+    (model / "model-00001-of-00007.safetensors").write_bytes(b"x" * 600)
+    (model / "model-mtp.safetensors").write_bytes(b"x" * 100)
     monkeypatch.setattr(preparing, "source_dir", lambda source, local_only=False: tmp_path / "snapshot")
     _needs(monkeypatch, preparing, model, 300)
 
