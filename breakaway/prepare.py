@@ -9,6 +9,7 @@ Thuul's files are already in that layout and carry no MTP head: they get Unsloth
 import argparse
 import fcntl
 import json
+import os
 import re
 import shutil
 import sys
@@ -425,7 +426,20 @@ def main(argv=None) -> None:
     p.add_argument("--source", default=REPO, help=f"a Hugging Face repo or a local folder (default {REPO})")
     p.add_argument("--delete-source", action="store_true", help="delete the downloaded checkpoint afterwards")
     args = p.parse_args(argv)
-    prepare(args.dst, args.source, args.delete_source)
+    source = os.path.expanduser(args.source)  # shells leave the ~ in --source=~/model as it is
+    if not Path(source).is_dir():
+        from huggingface_hub.utils import HFValidationError, validate_repo_id
+
+        from breakaway.cli import home_relative
+
+        takes = "--source takes a local folder or a Hugging Face repo (owner/name)"
+        if Path(source).exists():
+            sys.exit(f"{home_relative(source)} is a file: {takes}")
+        try:
+            validate_repo_id(source)
+        except HFValidationError:
+            sys.exit(f"{home_relative(source)} doesn't exist: {takes}")
+    prepare(args.dst, source, args.delete_source)
 
 
 if __name__ == "__main__":

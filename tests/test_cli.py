@@ -589,6 +589,43 @@ def test_a_model_can_be_prepared_from_a_local_folder(monkeypatch, tmp_path):
     assert (model / prepare.PREPARED).read_text().strip() == str(src)
 
 
+@pytest.mark.parametrize(
+    "source, problem",
+    [
+        ("/gone/model", "/gone/model doesn't exist"),
+        ("~/gone", "~/gone doesn't exist"),
+        ("./gone", "./gone doesn't exist"),
+        ("../gone", "../gone doesn't exist"),
+        ("models/gone/4bit", "models/gone/4bit doesn't exist"),
+        ("models/gone/", "models/gone/ doesn't exist"),
+        ("models/file", "models/file is a file"),
+    ],
+)
+def test_a_source_that_is_no_folder_and_no_repo_stops_setup_first(monkeypatch, tmp_path, preparing, source, problem):
+    monkeypatch.setattr(preparing, "source_dir", lambda *a, **k: pytest.fail("went on to the download"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "file").write_text("")
+    with pytest.raises(SystemExit) as e:
+        preparing.main(["qwen4", "--source", source])
+    assert e.value.code.startswith(f"{problem}: ")
+    assert [f.name for f in tmp_path.iterdir()] == ["models"]
+
+
+@pytest.mark.parametrize("source, used", [("models/gone", "models/gone"), ("~/mine", "{home}/mine")])
+def test_a_repo_or_a_folder_under_home_is_a_source(monkeypatch, tmp_path, preparing, source, used):
+    """models/gone could be a repo, so the hub is asked."""
+    used = used.format(home=tmp_path)
+    asked = []
+    monkeypatch.setattr(preparing, "prepare", lambda dst, source, delete_source: asked.append(source))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "mine").mkdir()
+    preparing.main(["qwen4", "--source", source])
+    assert asked == [used]
+
+
 def test_a_full_disk_points_to_what_cut_off_downloads_left(monkeypatch, tmp_path, preparing, downloading):
     from types import SimpleNamespace
 
