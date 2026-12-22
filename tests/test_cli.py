@@ -426,6 +426,50 @@ def test_the_disk_check_counts_the_files_it_will_replace(monkeypatch, tmp_path, 
     _needs(monkeypatch, preparing, model, 300)
 
 
+@pytest.mark.parametrize(
+    "hub_free, model_free, short",
+    [
+        (1000, 1001, []),
+        (999, 5000, ["hub"]),
+        (5000, 999, ["model"]),
+        (998, 999, ["hub", "model"]),
+        (1500, 1500, ["this disk"]),  # two volumes sharing one disk's space
+    ],
+)
+def test_the_download_and_the_model_are_checked_on_their_own_disks(
+    monkeypatch, tmp_path, preparing, downloading, hub_free, model_free, short
+):
+    from types import SimpleNamespace
+
+    hub, model = tmp_path / "hub", tmp_path / "model"
+    model.mkdir()
+    stat = preparing.Path.stat
+
+    def on_two_disks(path, **options):
+        if path == model or hub in (path, *path.parents):
+            return SimpleNamespace(st_dev=1 if path == model else 2, st_mode=stat(path, **options).st_mode)
+        return stat(path, **options)
+
+    monkeypatch.setattr(preparing.Path, "stat", on_two_disks)
+    monkeypatch.setattr(
+        preparing.shutil, "disk_usage", lambda path: SimpleNamespace(free=model_free if path == model else hub_free)
+    )
+    lines = preparing.short_of_space(preparing.REPO, model, 1000, 1000)
+    assert len(lines) == len(short) and all(name in line for name, line in zip(short, lines, strict=True))
+
+
+def test_the_disk_check_works_before_there_is_a_download_cache(monkeypatch, tmp_path, preparing):
+    from types import SimpleNamespace
+
+    from huggingface_hub import constants
+
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "none" / "hub"))
+    asked = []
+    monkeypatch.setattr(preparing.shutil, "disk_usage", lambda path: asked.append(path) or SimpleNamespace(free=2000))
+    assert preparing.short_of_space(preparing.REPO, tmp_path, 1000, 1000) == []
+    assert asked == [tmp_path, tmp_path]
+
+
 def test_a_full_disk_points_to_what_cut_off_downloads_left(monkeypatch, tmp_path, preparing, downloading):
     from types import SimpleNamespace
 

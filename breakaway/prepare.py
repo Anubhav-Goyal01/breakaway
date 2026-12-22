@@ -229,6 +229,28 @@ def partial_bytes(source: str) -> int:
     return sum(file.stat().st_size for file in (hub_folder(source) / "blobs").glob("*.incomplete"))
 
 
+def short_of_space(source: str, dst: Path, fetch: int, copy: int) -> list[str]:
+    """What the download and the copy need that their disks don't have, a line for each disk that is short."""
+    from breakaway.cli import home_relative
+
+    hub = hub_folder(source)
+    hub = next(folder for folder in (hub, *hub.parents) if folder.exists())
+    hub_free, dst_free = shutil.disk_usage(hub).free, shutil.disk_usage(dst).free
+    # Two APFS volumes on one disk are two devices that share, and report, the same free space.
+    if not fetch or hub.stat().st_dev == dst.stat().st_dev or hub_free == dst_free:
+        disks = [("on this disk", fetch + copy, dst_free)]
+    else:
+        disks = [
+            (f"for the download on the disk with {home_relative(hub)}", fetch, hub_free),
+            (f"for the model on the disk with {home_relative(dst)}", copy, dst_free),
+        ]
+    return [
+        f"needs about {need / 1e9:.0f} GB free {where}, {free / 1e9:.0f} GB available"
+        for where, need, free in disks
+        if free < need
+    ]
+
+
 def refuse_others_files(dst: Path) -> None:
     """Stop if dst holds model files with no mark that breakaway wrote them: preparing would replace them."""
     from breakaway.cli import STATE, home_relative
@@ -267,10 +289,8 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
     fetch = max(size - finished_bytes(source), 0) if downloaded else 0
     # The replaced files go once the download is there, so their space counts for the copy only.
     copy = max(size - sum(old.lstat().st_size for old in replaced if old.exists()), 0)
-    need = fetch + copy
-    free = shutil.disk_usage(dst).free
-    if free < need:
-        message = f"needs about {need / 1e9:.0f} GB free on this disk, {free / 1e9:.0f} GB available"
+    if short := short_of_space(source, dst, fetch, copy):
+        message = "; ".join(short)
         if downloaded and (partial := partial_bytes(source)) >= 1e9:
             from breakaway.cli import home_relative
 
