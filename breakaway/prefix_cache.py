@@ -47,6 +47,7 @@ class PrefixCache:
         slot_lens=None,
         held_cap=None,
         depth=DEPTH,
+        copy_drafts=False,
     ):
         import mlx.core as mx
 
@@ -58,6 +59,8 @@ class PrefixCache:
         if depth not in (1, 2):
             raise ValueError(f"depth: 1 or 2, not {depth!r}")
         self.depth = depth
+        self.copy_drafts = copy_drafts and head is not None
+        self.copies = None  # the current request's CopyDrafts
         self.keep_windows = False  # _divergence: keep the tokens around the split (--log-divergence)
         # slot_lens: slots of different sizes (a long one for the conversation, a short one for
         # side requests); else `slots` slots of max_len.
@@ -228,6 +231,7 @@ class PrefixCache:
         """A token stream for the reply to ids (sampling None: greedy), and how many prompt tokens came from the cache.
         The last snapshot is taken at turn_end when given, else at P - 1."""
         from breakaway import speculative as sp
+        from breakaway.copy_drafts import CopyDrafts
         from breakaway.engine import prefill
 
         if cancel is not None and cancel.is_set():
@@ -308,6 +312,7 @@ class PrefixCache:
             else:
                 prefill(self.model, x[:, a : P - 1], self.cache, self.chunk)
         self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]
+        self.copies = CopyDrafts(ids) if self.copy_drafts else None
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
 
     def resume(self, position: int, tokens: list, n: int, sampling, seed: int):
@@ -335,6 +340,9 @@ class PrefixCache:
                 prefill(self.model, x[:, :-1], self.cache, self.chunk)
         elif self.head:
             pending = self.stats.pending
+        if self.copies is not None:
+            for t in tokens[1:]:  # tokens[0] came from the last stream
+                self.copies.append(t)
         return self._stream(x[:, -1:], n, sampling, seed, pending)
 
     def _stream(self, last, n: int, sampling, seed: int, pending):
@@ -358,6 +366,7 @@ class PrefixCache:
                 n=n,
                 pending=pending,
                 depth=self.depth,
+                copies=self.copies,
             )
         return sp.speculative_greedy_stream(
             self.model,
@@ -369,6 +378,7 @@ class PrefixCache:
             n=n,
             pending=pending,
             depth=self.depth,
+            copies=self.copies,
         )
 
 
@@ -380,21 +390,25 @@ def fits(working_set: int, model_bytes: int, cache_bytes: int) -> bool:
     return model_bytes + cache_bytes + MARGIN <= working_set
 
 
-def cache_bytes(model, slots: int, rows: int, snapshots: int) -> int:
-    """What `slots` slots take with `rows` cache rows in all, for a model or draft head built without weights."""
+def cache_bytes(model, slots: int, rows: int, snapshots: int, steps: int = 0) -> int:
+    """What `slots` slots take with `rows` cache rows in all, for a model or draft head built without weights.
+
+    steps: how many tokens' states a round records for keep()."""
     from breakaway.runtime import Cache
 
     # 64 and 128 rows: a field with a row per few positions holds a whole number of them.
     one, two = (sum(a.nbytes for a in Cache(n, model.new_states(n)).arrays()) for n in (64, 128))
     per_row = (two - one) // 64
     fixed = one - 64 * per_row
-    # A slot keeps its live state, the empty one, the pinned one and the snapshots.
-    return rows * per_row + fixed * slots * (snapshots + 3)
+    # A slot keeps its live state, the empty one, the pinned one and the snapshots. The live state can be a view of
+    # all the steps its last round recorded, and the round in flight records as many again.
+    return rows * per_row + fixed * (slots * (snapshots + 3) + (slots + 1) * steps)
 
 
 def load_engine(args) -> PrefixCache:
     import mlx.core as mx
 
+    from breakaway.copy_drafts import COPIED
     from breakaway.load import load
     from breakaway.models import package_for
     from breakaway.models.qwen4.mtp import Qwen4MTP, load_mtp
@@ -410,7 +424,9 @@ def load_engine(args) -> PrefixCache:
     # The head checks its guesses in calls of several tokens; experts read from the file run one token a call.
     mtp = None if args.expert_slots else args.mtp
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
-    cache = sum(cache_bytes(part, len(lens), rows, args.snapshots) for part in parts)
+    # The depth-2 rounds' two steps fit in the margin; a copy's do not.
+    steps = COPIED if mtp and args.copy_drafts else 0
+    cache = sum(cache_bytes(part, len(lens), rows, args.snapshots, steps) for part in parts)
     del probe, parts
     working_set = mx.device_info().get("max_recommended_working_set_size", 0)
     resident = args.tables == "resident"
@@ -438,6 +454,7 @@ def load_engine(args) -> PrefixCache:
         route_after=args.route_after,
         slot_lens=args.slot_lens,
         held_cap=args.held_cap or None,
+        copy_drafts=args.copy_drafts,
     )
     engine.keep_windows = args.log_divergence
     if working_set and not fits(working_set, in_use, cache):

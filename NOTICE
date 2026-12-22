@@ -59,6 +59,13 @@ oMLX (https://github.com/jundot/omlx), 0.8.5
   breakaway/models/qwen4/pool.py: keeping some of each layer's routed experts in memory slots and
     reading the rest from the checkpoint file as tokens route to them (moe_expert_offload.py).
 
+oMLX (https://github.com/jundot/omlx), 0.8.8
+  Copyright 2025 oMLX contributors. Apache License 2.0; its text is in LICENSES/Apache-2.0.txt.
+  Ported:
+  breakaway/copy_drafts.py: from omlx/patches/mlx_lm_mtp/context_copy.py (the three-token index, the
+    longest-match search and the pause after misses), changed to copies of one length. oMLX credits
+    the matching rule to TensorFold's SuffixLookupProposer (MIT License).
+
 transformers (https://github.com/huggingface/transformers)
   Copyright The HuggingFace Team. Apache License 2.0; its text is in LICENSES/Apache-2.0.txt.
   breakaway/chat.py: _environment and _Generation reproduce the chat template environment of

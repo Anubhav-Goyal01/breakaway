@@ -168,6 +168,8 @@ def _job_info(engine, think: dict, logs: list) -> dict:
         info.update(
             rounds=sum(x["rounds"] for x in logs),
             accepted=sum(x["accepted"] for x in logs),
+            copy_rounds=sum(x["copy_rounds"] for x in logs),
+            copy_accepted=sum(x["copy_accepted"] for x in logs),
             **_round_times(sum((x["round_log"] for x in logs), [])),
         )
     return info
@@ -178,18 +180,27 @@ def _stats_of(engine) -> dict:
     st = getattr(engine, "stats", None) if engine.head is not None else None
     if st is None:
         return {}
-    return dict(rounds=st.rounds, accepted=st.accepted, round_log=list(st.round_log or []))
+    return dict(
+        rounds=st.rounds,
+        accepted=st.accepted,
+        copy_rounds=st.copy_rounds,
+        copy_accepted=st.copy_accepted,
+        round_log=list(st.round_log or []),
+    )
 
 
 def _round_times(log) -> dict:
-    """Median round time (ms) after an accepted and after a rejected round."""
-    pairs = list(zip(log or [], (log or [])[1:]))
-    out = {}
-    for key, ok in (("round_after_ok_ms", True), ("round_after_miss_ms", False)):
-        ts = [t1 - t0 for (t0, prev), (t1, _) in pairs if (prev > 0) == ok]
-        if ts:
-            out[key] = round(statistics.median(ts) * 1e3, 2)
-    return out
+    """Median time (ms) of a copy round, and of the draft head's rounds after a copy, an accepted and a rejected one."""
+    times = {"round_after_ok_ms": [], "round_after_miss_ms": [], "round_after_copy_ms": [], "copy_round_ms": []}
+    for (t0, accepted, after_copy), (t1, _, copy) in zip(log or [], (log or [])[1:]):
+        if copy:
+            key = "copy_round_ms"
+        elif after_copy:
+            key = "round_after_copy_ms"
+        else:
+            key = "round_after_ok_ms" if accepted else "round_after_miss_ms"
+        times[key].append(t1 - t0)
+    return {key: round(statistics.median(ts) * 1e3, 2) for key, ts in times.items() if ts}
 
 
 # ---- HTTP ---------------------------------------------------------------------------------
@@ -711,6 +722,7 @@ def main(argv=None, from_cli: bool = False):
         default=DEPTH,
         help=f"guesses the head chains a round (default: {DEPTH})",
     )
+    p.add_argument("--copy-drafts", action="store_true", help=argparse.SUPPRESS)
     p.add_argument(
         "--log-divergence",
         action="store_true",
