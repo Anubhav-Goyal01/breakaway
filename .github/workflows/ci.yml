@@ -33,7 +33,7 @@ jobs:
       # Metal kernels and the model files aren't available here: these files run on the CPU.
       - run: >-
           uv run --locked pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_indexer.py
-          tests/test_load.py tests/test_cli.py
+          tests/test_load.py tests/test_cli.py tests/test_speculative.py
         env:
           BREAKAWAY_DEVICE: cpu
       # With the tokenizer; the tests that need the weights are skipped (tests/conftest.py).

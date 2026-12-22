@@ -46,7 +46,7 @@ jobs:
           snapshot_download(repo, revision=revision, allow_patterns=[*TOKENIZER, 'config.json'], local_dir='tokenizer')"
       - run: >-
           uv run --no-sync pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_indexer.py
-          tests/test_load.py tests/test_cli.py
+          tests/test_load.py tests/test_cli.py tests/test_speculative.py
         env:
           BREAKAWAY_DEVICE: cpu
       - run: uv run --no-sync pytest -q tests/test_server.py

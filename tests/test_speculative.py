@@ -5,12 +5,12 @@ from functools import partial
 import mlx.core as mx
 import numpy as np
 import pytest
-from mlx.utils import tree_map
+from mlx.utils import tree_flatten, tree_map
 
 import breakaway.speculative as sp
 from breakaway.models.qwen4 import Options, build
 from breakaway.models.qwen4.config import Qwen4Config
-from breakaway.models.qwen4.mtp import DRAFT_VOCAB, Qwen4MTP
+from breakaway.models.qwen4.mtp import DRAFT_VOCAB, Qwen4MTP, load_mtp
 from breakaway.runtime import scoring_shortlist, shortlisting
 from breakaway.speculative import (
     Sampling,
@@ -310,3 +310,11 @@ def test_the_shipped_shortlist_has_every_special_and_single_byte_token():
     kept = np.unpackbits(np.load(DRAFT_VOCAB))
     assert (kept.size, kept.sum()) == (VOCAB_SIZE, 65536)
     assert kept[:256].all() and kept[248044:248077].all()
+
+
+@pytest.mark.parametrize("bits,scored", [(4, 65536), (None, None)])
+def test_only_a_head_with_its_own_lm_head_bits_loads_the_shipped_shortlist(monkeypatch, bits, scored):
+    m, h = _tiny()
+    monkeypatch.setattr("breakaway.models.qwen4.mtp.read_mtp_tensors", lambda path: dict(tree_flatten(h.parameters())))
+    ids = load_mtp(m, "", draft_lm_head_bits=bits).draft_ids
+    assert (ids if ids is None else ids.size) == scored

@@ -14,7 +14,7 @@ from breakaway.prefix_cache import DEPTH
 from breakaway.runtime import shortlisting
 
 BLOCK = 128
-MISS_LIMIT = 0.03  # a token the head cannot guess costs about a guess; past this share of them the full head is faster
+MISS_LIMIT = 0.03  # below the estimated break-even, 4.5 to 6%: a token the head cannot guess costs about a guess
 MISS_WINDOW = 128
 
 
@@ -318,13 +318,12 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
 
 
 class _Shortlist:
-    """Decides, round by round, whether the head scores only its draft_ids: not while many of the stream's recent
-    tokens are outside them. It starts at the limit, so one such token early in a reply is enough to stop using them."""
+    """Whether a round scores only the head's draft_ids: not while many of the stream's recent tokens are outside."""
 
     def __init__(self, head, allowed: bool = True):
         self.ids = getattr(head, "draft_ids", None) if allowed else None
         self.known = getattr(head, "shortlisted", b"")
-        self.misses = MISS_LIMIT  # running share of tokens outside draft_ids
+        self.misses = MISS_LIMIT  # running share of tokens outside draft_ids; at the limit, so an early one stops it
 
     @property
     def on(self) -> bool:

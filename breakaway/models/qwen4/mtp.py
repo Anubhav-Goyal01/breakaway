@@ -4,6 +4,7 @@ Row p pairs the main model's state h_p (before its final mixer) with t_{p+1} and
 as in SGLang's qwen4_exp_mtp.py and vLLM's Qwen4ExpMTP.
 """
 
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -169,4 +170,6 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: i
         kept = np.unpackbits(np.load(DRAFT_VOCAB))
         if kept.size == main.vocab_size:
             head.set_shortlist(kept)
+        else:
+            print(f"breakaway: no draft token list for a vocabulary of {main.vocab_size}", file=sys.stderr, flush=True)
     return head
