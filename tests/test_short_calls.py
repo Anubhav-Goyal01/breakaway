@@ -104,13 +104,16 @@ def test_speculative_greedy_equals_greedy(exact, mtp_head, text, depth):
 
 def test_the_head_drafts_with_a_4bit_lm_head_only_when_the_main_one_has_more_bits(exact, mtp_head):
     """load_mtp(draft_lm_head_bits=4) scores guesses with a 4-bit copy of a wider lm_head and
-    leaves the main one untouched. On a 4-bit file it uses the main lm_head."""
+    leaves the main one untouched. On a 4-bit file it uses the main lm_head. The shortlist copies that head's rows."""
     from mlx.utils import tree_flatten
 
     lm = exact.lm_head
     draft = mtp_head.__dict__.get("_draft_lm_head")
     names = {k for k, _ in tree_flatten(mtp_head.parameters())}
-    assert not any("draft" in k for k in names)
+    assert not any("draft" in k or "short" in k for k in names)
+    ids, short = mtp_head.draft_ids, mtp_head._short_lm_head
+    for name in ("weight", "scales", "biases"):
+        assert mx.array_equal(short[name], (draft or lm)[name][ids]).item()
     if lm.bits <= 4:
         assert draft is None
         return

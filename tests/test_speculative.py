@@ -1,9 +1,17 @@
 """Speculative decoding's sampling math, on small vocabularies: no checkpoint needed."""
 
+from functools import partial
+
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_map
 
+import breakaway.speculative as sp
+from breakaway.models.qwen4 import Options, build
+from breakaway.models.qwen4.config import Qwen4Config
+from breakaway.models.qwen4.mtp import DRAFT_VOCAB, Qwen4MTP
+from breakaway.runtime import scoring_shortlist, shortlisting
 from breakaway.speculative import (
     Sampling,
     _top_p,
@@ -13,6 +21,8 @@ from breakaway.speculative import (
     draw_candidate,
     probabilities,
 )
+
+from .test_ngram import _TINY_DEFAULTS, VOCAB_SIZE
 
 
 def test_accepted_or_resampled_token_is_distributed_as_p():
@@ -113,7 +123,6 @@ def test_accept_or_resample_on_candidates_is_distributed_as_p():
 def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
     """top_k=0: candidates are the whole vocabulary, so the round must not match ids
     pairwise (vocab x vocab). A stub model and head with a small vocabulary."""
-    import breakaway.speculative as sp
 
     def refuse(*args, **kwargs):
         raise AssertionError("pairwise candidate step used without top_k")
@@ -164,8 +173,6 @@ class _Counting:
 def test_the_head_has_a_row_for_every_kept_token_but_the_last(depth, n, close):
     """Stopped after n tokens or closed after them, the head's cache is one row behind the model's: the last row
     waits as the pending one, paired with the next token."""
-    import breakaway.speculative as sp
-
     m, h = _Counting(), _Counting()
     cache, head_cache = m.make_cache(), h.make_cache()
     stream = sp.speculative_greedy_stream(
@@ -178,22 +185,19 @@ def test_the_head_has_a_row_for_every_kept_token_but_the_last(depth, n, close):
     assert head_cache.position == cache.position - 1
 
 
+def _tiny():
+    c = Qwen4Config(**{**_TINY_DEFAULTS, "layer_types": ("full_attention",) * 2, "ple_layer_ids": ()})
+    m = build(c, Options(use_kernels=False))
+    return m, Qwen4MTP(m)
+
+
 def test_the_first_round_runs_without_copying_the_cache():
     """A rollback mark holds the cache's arrays, and MLX copies an array it writes while another reference holds
     it. The first round must not run while one is held."""
-    import breakaway.speculative as sp
-    from breakaway.models.qwen4 import Options, build
-    from breakaway.models.qwen4.config import Qwen4Config
-    from breakaway.models.qwen4.mtp import Qwen4MTP
-
-    from .test_ngram import _TINY_DEFAULTS
-
-    c = Qwen4Config(**{**_TINY_DEFAULTS, "layer_types": ("full_attention",) * 2, "ple_layer_ids": ()})
-    m = build(c, Options(use_kernels=False))
-    h = Qwen4MTP(m)
+    m, h = _tiny()
     cache, head_cache = m.make_cache(65536), h.make_cache(65536)
     m.grow(cache, 65536)
-    prompt = mx.random.randint(0, c.vocab_size, (1, 256))
+    prompt = mx.random.randint(0, m.vocab_size, (1, 256))
     _, pending = sp.feed(m, h, prompt[:, :-1], cache, head_cache)
     mx.eval(pending, cache.arrays(), head_cache.arrays())
     size = sum(a.nbytes for a in cache.arrays())
@@ -202,3 +206,107 @@ def test_the_first_round_runs_without_copying_the_cache():
     stream = sp.speculative_greedy_stream(m, h, prompt[:, -1:], cache, head_cache, n=8, pending=pending)
     assert len(list(stream)) == 8
     assert mx.get_peak_memory() - before < size / 2
+
+
+class _Table(_Counting):
+    """A model whose scores depend only on the last token; as a head it can score a shortlist."""
+
+    def __init__(self, logits, draft_ids=None):
+        self.logits, self.widths = mx.array(logits), set()
+        if draft_ids:
+            self.draft_ids = mx.array(draft_ids, dtype=mx.uint32)
+            self.shortlisted = bytes(i in draft_ids for i in range(len(logits)))
+
+    def forward(self, ids, cache, keep_steps=False, with_hidden=False, inputs=(), last_logits=False):
+        _, hidden = super().forward(ids, cache, keep_steps, True)
+        logits = self.logits[ids]
+        if scoring_shortlist():
+            logits = logits[..., self.draft_ids]
+        if with_hidden:  # a guess, not a row fed to the cache
+            self.widths.add(logits.shape[-1])
+        return (logits, hidden) if with_hidden else logits
+
+
+def test_greedy_output_holds_while_the_shortlist_turns_on_and_off(monkeypatch):
+    """Every token follows from the one before, and most stretches leave the shortlist for a while."""
+    monkeypatch.setattr(sp, "MISS_WINDOW", 2)
+    monkeypatch.setattr(sp, "MISS_LIMIT", 0.5)
+    successor = 10.0 * np.roll(np.eye(12, dtype=np.float32), 1, axis=1)
+    m, h = _Table(successor), _Table(successor, [2, 3, 4, 5, 6, 11])
+    tokens, stats = sp.speculative_greedy(m, h, mx.array([[0, 1]]), 48, m.make_cache(), h.make_cache())
+    assert tokens == [(2 + i) % 12 for i in range(48)]
+    assert h.widths == {6, 12}
+    assert 0 < stats.accepted < 2 * stats.rounds
+
+
+@pytest.mark.parametrize("sampling", [None, Sampling(1.0, 4, 0.95)])
+def test_every_right_guess_from_the_shortlist_is_accepted(sampling):
+    """The text is all even tokens, which are the shortlist: a guess left as a shortlist index would be wrong."""
+    successor = 10.0 * np.roll(np.eye(12, dtype=np.float32), 2, axis=1)
+    m, h = _Table(successor), _Table(successor, [0, 2, 4, 6, 8, 10])
+    run = partial(sp.speculative_sample, sampling=sampling) if sampling else sp.speculative_greedy
+    tokens, stats = run(m, h, mx.array([[0, 2]]), 31, cache=m.make_cache(), head_cache=h.make_cache())
+    assert tokens == [(4 + 2 * i) % 12 for i in range(31)]
+    assert h.widths == {6} and stats.accepted == 2 * stats.rounds
+
+
+@pytest.mark.parametrize("top_k", [6, 0])
+def test_sampling_follows_the_model_when_its_tokens_are_outside_the_shortlist(monkeypatch, top_k):
+    """The model puts about half its probability on tokens the head cannot guess."""
+    monkeypatch.setattr(sp, "MISS_LIMIT", 2.0)
+    rng = np.random.default_rng(0)
+    target, guess = rng.normal(size=(2, 9, 9)).astype(np.float32)
+    draft_ids, s, n = [1, 3, 4, 8], Sampling(1.0, top_k, 0.95), 12_000
+    m, h = _Table(target), _Table(guess, draft_ids)
+    monkeypatch.setattr(_CountingCache, "max_len", n + 8)
+    tokens, stats = sp.speculative_sample(m, h, mx.array([[0, 1]]), n, s, m.make_cache(), h.make_cache())
+    assert h.widths == ({4} if top_k else {9})
+    p = np.array(probabilities(m.logits, s))
+    seen = np.zeros((9, 9))
+    np.add.at(seen, ([1, *tokens[:-1]], tokens), 1)
+    assert 0.2 < seen[:, draft_ids].sum() / n < 0.8 and stats.accepted > 0
+    rows = seen.sum(axis=1, keepdims=True)
+    assert np.all(np.abs(seen / rows - p) < 4.5 * np.sqrt(p * (1 - p) / rows) + 1e-6)
+
+
+def test_text_outside_the_shortlist_turns_it_off_early():
+    head = _Table(np.zeros((4, 4), np.float32), [0, 1])
+    inside, outside = sp._Shortlist(head), sp._Shortlist(head)
+    inside.saw([0] * 100 + [2] + [1] * 20)
+    outside.saw([0] * 10 + [2])
+    assert inside.on and not outside.on
+    outside.saw([0] * 200)
+    assert outside.on
+
+
+def test_a_shortlisted_head_gives_the_same_scores_for_the_tokens_it_keeps():
+    """Full and shortlisted calls alternate on one compiled head."""
+    m, h = _tiny()
+
+    def filled(a):
+        if a.dtype == mx.uint32:
+            return mx.random.randint(0, 2**32 - 1, a.shape, dtype=a.dtype)
+        return mx.random.normal(a.shape).astype(a.dtype) / 16
+
+    for part in (m.lm_head, h):
+        part.update(tree_map(filled, part.parameters()))
+    kept = np.zeros(m.vocab_size, np.uint8)
+    kept[[5, 6, 900, 70_001, m.vocab_size - 1]] = 1
+    h.set_shortlist(kept)
+    hidden = mx.random.normal((1, 1, 4 * 64)).astype(mx.bfloat16)
+
+    def scores(on):
+        with shortlisting(on):
+            return h.forward(mx.array([[7]]), h.make_cache(64), inputs=(hidden,), with_hidden=True)[0]
+
+    full = scores(False)
+    assert len(set(full[0, 0, h.draft_ids].tolist())) > 1
+    assert mx.isfinite(full).all()
+    assert mx.array_equal(scores(True), full[..., h.draft_ids])
+    assert mx.array_equal(scores(False), full)
+
+
+def test_the_shipped_shortlist_has_every_special_and_single_byte_token():
+    kept = np.unpackbits(np.load(DRAFT_VOCAB))
+    assert (kept.size, kept.sum()) == (VOCAB_SIZE, 65536)
+    assert kept[:256].all() and kept[248044:248077].all()

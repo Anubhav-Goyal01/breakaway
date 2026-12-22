@@ -11,8 +11,11 @@ import mlx.core as mx
 
 from breakaway.engine import PREFILL_CHUNK, prefill
 from breakaway.prefix_cache import DEPTH
+from breakaway.runtime import shortlisting
 
 BLOCK = 128
+MISS_LIMIT = 0.03  # a token the head cannot guess costs about a guess; past this share of them the full head is faster
+MISS_WINDOW = 128
 
 
 @dataclass(frozen=True)
@@ -234,7 +237,7 @@ class _Round:
     fill: object = lambda: None  # deferred host gathers (Qwen4.deferring), run before the round is dispatched
 
 
-def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n, depth):
+def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n, depth, shortlist):
     """The pipelined round loop after the first token t: of depth guesses, k accepted yield k + 1 tokens."""
     if n is not None and n < 1:
         return
@@ -265,7 +268,9 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
 
     # t goes out before the first round is built: a rollback mark held while that round ran would make its first
     # write copy every cache array.
-    yield t.item()
+    first = t.item()
+    shortlist.saw([first])
+    yield first
     cur = round_(t, pending, t, next_keys())
     cur.fill()
     mx.async_eval(cur.wait)
@@ -278,6 +283,7 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
             nxt = round_(cur.nexts[:, depth:], cur.hidden, mx.concatenate([cur.d, cur.nexts[:, depth:]], axis=1), keys)
         mx.eval(cur.wait)
         k, out = cur.read()
+        shortlist.saw(out)
         if stats.round_log is not None:
             stats.round_log.append((time.perf_counter(), k))
         stats.rounds += 1
@@ -311,13 +317,35 @@ def _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, st
         mx.async_eval(cur.wait)
 
 
-def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick):
-    """depth guesses, each from the head's hidden state and the guess before; their rows are dropped."""
-    q, hh = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=True)
-    ds = [pick(q[:, -1], 0)]
-    for i in range(1, depth):
-        q, hh = head.forward(ds[-1], head_cache, inputs=(hh[:, -1:],), with_hidden=True)
-        ds.append(pick(q[:, -1], i))
+class _Shortlist:
+    """Decides, round by round, whether the head scores only its draft_ids: not while many of the stream's recent
+    tokens are outside them. It starts at the limit, so one such token early in a reply is enough to stop using them."""
+
+    def __init__(self, head, allowed: bool = True):
+        self.ids = getattr(head, "draft_ids", None) if allowed else None
+        self.known = getattr(head, "shortlisted", b"")
+        self.misses = MISS_LIMIT  # running share of tokens outside draft_ids
+
+    @property
+    def on(self) -> bool:
+        return self.ids is not None and self.misses < MISS_LIMIT
+
+    def saw(self, tokens: list) -> None:
+        if self.ids is not None:
+            for t in tokens:
+                self.misses += (1 - self.known[t] - self.misses) / MISS_WINDOW
+
+
+def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shortlist):
+    """depth guesses, each from the head's hidden state and the guess before; their rows are dropped.
+
+    pick(scores, ids, i) draws guess i; ids are the tokens the scores are for (None: every token in order)."""
+    ds, ids = [], shortlist.ids if shortlist.on else None
+    with shortlisting(ids is not None):
+        for i in range(depth):
+            q, hh = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=True)
+            ds.append(pick(q[:, -1], ids, i))
+            pending_ids, pending_h = ds[-1], hh[:, -1:]
     _drop(head_cache, depth - 1)
     return mx.concatenate(ds, axis=1)
 
@@ -347,12 +375,15 @@ def speculative_greedy_stream(
     stats = stats if stats is not None else Stats()
     logits, pending = feed(model, head, prompt, cache, head_cache, pending, chunk)
     t = mx.argmax(logits[:, -1], axis=-1)[:, None]
+    shortlist = _Shortlist(head)
+
+    def pick(scores, ids, i):
+        best = mx.argmax(scores, axis=-1)[:, None]
+        return best if ids is None else ids[best]
 
     def round_(t, pending_h, pending_ids, keys):
         """Guess depth chained tokens, then check [t, guesses] in one call: built, not evaluated."""
-        d = _chained_guesses(
-            head, head_cache, pending_ids, pending_h, depth, lambda scores, i: mx.argmax(scores, axis=-1)[:, None]
-        )
+        d = _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shortlist)
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         picks = mx.argmax(logits, axis=-1)  # (1, depth + 1)
         packet = mx.concatenate([d, picks], axis=1)
@@ -365,7 +396,7 @@ def speculative_greedy_stream(
 
         return _Round([d, picks, packet], d, picks, hidden, read)
 
-    yield from _speculate(model, head, cache, head_cache, round_, lambda: None, t, pending, stats, n, depth)
+    yield from _speculate(model, head, cache, head_cache, round_, lambda: None, t, pending, stats, n, depth, shortlist)
 
 
 def speculative_greedy(
@@ -400,6 +431,7 @@ def speculative_sample_stream(
     key, k = mx.random.split(key)
     t = draw_candidate(*candidates(logits[:, -1], sampling), k)[:, None]
     dense = not (sampling.top_k and sampling.top_k < logits.shape[-1])
+    shortlist = _Shortlist(head, allowed=not dense)  # the dense step needs a guess probability for every token
 
     def next_keys():
         nonlocal key
@@ -411,12 +443,14 @@ def speculative_sample_stream(
         k_draft, k_check, k_bonus = keys
         qs = []
 
-        def pick(scores, i):
+        def pick(scores, ids, i):
             q_idx, q = candidates(scores, sampling)
+            if ids is not None:
+                q_idx = ids[q_idx]
             qs.append((q_idx, q))
             return draw_candidate(q_idx, q, k_draft[i])[:, None]
 
-        d = _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick)
+        d = _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shortlist)
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         p_idx, p = candidates(logits, sampling)  # (1, depth + 1, n)
         q_idx = mx.stack([a for a, _ in qs], axis=1)  # (1, depth, m)
@@ -437,7 +471,7 @@ def speculative_sample_stream(
 
         return _Round([accepted, d, nexts, packet], d, nexts, hidden, read)
 
-    yield from _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n, depth)
+    yield from _speculate(model, head, cache, head_cache, round_, next_keys, t, pending, stats, n, depth, shortlist)
 
 
 def speculative_sample(

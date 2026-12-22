@@ -676,7 +676,8 @@ def main(argv=None, from_cli: bool = False):
         type=int,
         default=4,
         help="the draft head scores its guesses with the main lm_head requantized to these bits when the "
-        "main one has more (0: the main lm_head itself); emitted tokens always use the main lm_head",
+        "main one has more, and mostly only its 65,536 likeliest tokens, for about 75 MB (0: the whole main "
+        "lm_head); emitted tokens always use the whole main lm_head",
     )
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument(

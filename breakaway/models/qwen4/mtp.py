@@ -9,19 +9,25 @@ from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx.utils import tree_flatten
 
 from breakaway.nn import Norm, QLinear, set_quantization
-from breakaway.runtime import Runtime, last_logits_only, returning_hidden
+from breakaway.runtime import Runtime, last_logits_only, returning_hidden, scoring_shortlist
 
 from .cache import AttentionState, LayerState
 from .model import DecoderLayer, GatedResidual, Qwen4
+
+DRAFT_VOCAB = Path(__file__).with_name("draft_vocab.npy")  # one bit per token, from tools/make_draft_vocab.py
 
 # Stored as w for a (1 + w) scale in Qwen's checkpoint; converted to 1 + w at load.
 _OFFSET_NORMS = ("q_norm", "k_norm", "q_layernorm", "k_layernorm", "hc_norm", "pre_fc_norm_")
 
 
 class Qwen4MTP(Runtime, nn.Module):
+    draft_ids: mx.array | None = None  # the tokens a shortlisted call scores
+    shortlisted: bytes = b""  # by token id: 1 for those
+
     def __init__(self, main: Qwen4, bits: int = 4):
         super().__init__()
         c = main.config
@@ -59,8 +65,22 @@ class Qwen4MTP(Runtime, nn.Module):
         hidden = x  # what a chained guess reads as h_p
         if last_logits_only():
             x = x[:, -1:]
-        logits = self.__dict__.get("_draft_lm_head", main.lm_head)(self.hyper_connection_mixer(x))
+        lm = self._short_lm_head if scoring_shortlist() else self.full_lm_head
+        logits = lm(self.hyper_connection_mixer(x))
         return (logits, hidden) if returning_hidden() else logits
+
+    @property
+    def full_lm_head(self) -> QLinear:
+        return self.__dict__.get("_draft_lm_head", self._main.lm_head)
+
+    def set_shortlist(self, kept: np.ndarray) -> None:
+        """Copy the lm_head rows of the tokens where `kept` (vocab,) is 1, for shortlisted calls."""
+        lm, ids = self.full_lm_head, mx.array(np.flatnonzero(kept).astype(np.uint32))
+        short = QLinear(self.d, ids.size, lm.group_size, lm.bits)
+        short.weight, short.scales, short.biases = (a[ids] for a in (lm.weight, lm.scales, lm.biases))
+        mx.eval(ids, short.weight, short.scales, short.biases)
+        for name, value in (("_short_lm_head", short), ("draft_ids", ids), ("shortlisted", kept.tobytes())):
+            object.__setattr__(self, name, value)  # not parameters
 
 
 def _module(root, path: str):
@@ -85,7 +105,8 @@ def read_mtp_tensors(path: str | Path) -> dict[str, mx.array]:
 def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: int | None = 4) -> Qwen4MTP:
     """The MTP head for `main` from the mtp.* tensors at `path`; bf16 ones are quantized to `bits`.
 
-    draft_lm_head_bits: guesses are scored with a wider lm_head requantized to these bits (None: the main one).
+    draft_lm_head_bits: guesses are scored with a wider lm_head requantized to these bits, and mostly with only its
+    rows for DRAFT_VOCAB (None: always the whole main one).
     Emitted tokens still come from the main lm_head, so output is unchanged.
     """
     head = Qwen4MTP(main, bits)
@@ -144,4 +165,8 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: i
         del w
         mx.clear_cache()
         object.__setattr__(head, "_draft_lm_head", draft)  # not a parameter: the strict load above is unchanged
+    if draft_lm_head_bits is not None:
+        kept = np.unpackbits(np.load(DRAFT_VOCAB))
+        if kept.size == main.vocab_size:
+            head.set_shortlist(kept)
     return head

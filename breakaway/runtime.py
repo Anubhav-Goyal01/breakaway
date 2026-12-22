@@ -70,6 +70,24 @@ _HIDDEN = contextvars.ContextVar("returning_hidden", default=False)
 _LAST_LOGITS = contextvars.ContextVar("last_logits", default=False)
 
 
+_SHORTLIST = contextvars.ContextVar("shortlisting", default=False)
+
+
+@contextlib.contextmanager
+def shortlisting(on: bool):
+    """If `on`, a draft head called in this block scores only its draft_ids, in that order."""
+    token = _SHORTLIST.set(on)
+    try:
+        yield
+    finally:
+        _SHORTLIST.reset(token)
+
+
+def scoring_shortlist() -> bool:
+    """Whether __call__ must score only draft_ids."""
+    return _SHORTLIST.get()
+
+
 def last_logits_only() -> bool:
     """Whether __call__ may score only the last row; hidden states still cover every row."""
     return _LAST_LOGITS.get()
@@ -454,7 +472,7 @@ class Runtime:
         variant = self.decode_variant(cache.position + S - 1, capacity)
         steps = self.__dict__.setdefault("_compiled_steps", {})
         key = (capacity, variant, S) + (("steps",) if keep_steps else ()) + (("hidden",) if with_hidden else ())
-        key += (len(inputs),) if inputs else ()
+        key += (("shortlist",) if scoring_shortlist() else ()) + ((len(inputs),) if inputs else ())
         if key not in steps:
             template = _empty_like(cache.states)
 
