@@ -199,7 +199,7 @@ def test_growth_needs_the_new_rows_and_the_largest_fields_copy():
     sizes = [getattr(o, n).nbytes for o, n, *_ in cache._positional]
     need = sum(sizes) + 2 * max(sizes)  # 4 to 8 rows
     model.available_memory = lambda: model.memory_reserve + need - 1
-    with pytest.raises(MemoryError, match="cannot grow to 8 positions"):
+    with pytest.raises(MemoryError, match="cannot grow to 8 positions.*Close other apps and try again"):
         model.forward(TOKENS[:, 4:5], cache)
     assert (cache.position, cache.capacity) == (4, 4)
     model.available_memory = lambda: model.memory_reserve + need

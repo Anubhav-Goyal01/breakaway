@@ -300,7 +300,7 @@ class Runtime:
         if need > have:
             raise MemoryError(
                 f"cache cannot grow to {new} positions: needs {need / 2**30:.1f} GiB, "
-                f"{max(have, 0) / 2**30:.1f} GiB available after the reserve"
+                f"{max(have, 0) / 2**30:.1f} GiB available after the reserve. Close other apps and try again."
             )
         for obj, name, axis, every in cache._positional:
             a = getattr(obj, name)

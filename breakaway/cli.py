@@ -475,6 +475,8 @@ def home_relative(path) -> str:
 def doctor(args) -> None:
     import mlx.core as mx
 
+    from breakaway.runtime import available_memory
+
     system, arch, memory = machine()
     if system == "Darwin":
         chip = subprocess.run([SYSCTL, "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
@@ -497,6 +499,7 @@ def doctor(args) -> None:
     if not error:
         bits, context, _ = plan(memory)
         limit = gpu_limit()
+        facts["free memory"] = f"{available_memory() / 2**30:.1f} GiB before swapping"
         facts["GPU memory"] = f"{limit / 2**30:.1f} GiB for MLX" if limit else "not reported"
         facts["plan"] = (
             "the model is too big for this Mac"

@@ -685,12 +685,14 @@ def test_doctor_gives_a_report_link_and_a_filing_command_without_the_account_nam
     monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
     monkeypatch.setattr(cli.shutil, "which", lambda name: str(tmp_path / ".local" / "bin" / "claude"))
     monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="Apple M5 Pro"))
+    monkeypatch.setattr("breakaway.runtime.available_memory", lambda: int(20.5 * 2**30))
     cli.main(["--model-dir", str(tmp_path / ".breakaway" / "qwen4"), "doctor"])
     out = capsys.readouterr().out
     assert str(tmp_path) not in out
     assert "~/.breakaway/qwen4 (missing" in out and "~/.local/bin/claude" in out
     assert f"version={cli.__version__}" in out and "mac=Apple+M5+Pro%2C+48+GB" in out
     assert "gh issue create --repo Anubhav-Goyal01/breakaway --title" in out
+    assert "free memory  20.5 GiB before swapping" in out
     assert "GPU memory   not reported" in out and "plan         4-bit model, 128K tokens" in out
 
 
@@ -705,7 +707,7 @@ def test_doctor_runs_on_a_machine_that_is_refused(monkeypatch, tmp_path, capsys)
     cli.main(["--model-dir", str(tmp_path / "qwen4"), "doctor"])
     out = capsys.readouterr().out
     assert "Linux on aarch64" in out and "Apple Silicon Macs only" in out and "mac=Linux+on+aarch64" in out
-    assert "GPU memory" not in out
+    assert "GPU memory" not in out and "free memory" not in out
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="reads this Mac's memory")
@@ -1199,6 +1201,7 @@ def test_doctor_gives_no_plan_where_serve_would_not_run_it(monkeypatch, tmp_path
     from breakaway import prepare
 
     monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="Apple M4"))
+    monkeypatch.setattr("breakaway.runtime.available_memory", lambda: 20 * 2**30)
     monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 8.0))
     cli.main(["--model-dir", str(tmp_path / "none"), "doctor"])
     assert "plan " not in capsys.readouterr().out
