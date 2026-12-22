@@ -163,11 +163,13 @@ def test_compiled_multi_token_steps(qwen4_with, ids, start):
         tokens = ids[:, start : start + S].astype(mx.int32)
         plain_states = _empty_like(cache.states)  # same state arrays, separate objects
         set_state_arrays(plain_states, cache.arrays())
+        inputs = model._host_inputs(tokens, cache)  # the served model's n-gram tables are not in the graph
         if start + S <= 2048:  # within the indexer budget: the prompt path, not compiled
-            expected = model(tokens, plain_states, start)
+            expected = model(tokens, plain_states, start, inputs=inputs)
         else:
             pos = mx.array([start], dtype=mx.int32)
-            expected = model(tokens, plain_states, pos, model.decode_variant(start + S - 1, cache.capacity))
+            variant = model.decode_variant(start + S - 1, cache.capacity)
+            expected = model(tokens, plain_states, pos, variant, inputs)
         got = model.forward(tokens, cache)
         mx.eval(expected, got, cache.arrays())
         compiled = any(k[2] == S for k in model.__dict__.get("_compiled_steps", {}))

@@ -69,10 +69,15 @@ def test_attention_prefill_then_decode(qwen4, capture, layer):
 
 
 def test_ple_prefill_then_decode(qwen4, capture):
-    from breakaway.models.qwen4.cache import PLEState
+    from breakaway.models.qwen4.model import _HOST_ROWS
 
     module = qwen4.model.layers[1].ple
-    state = PLEState()
+    cache = qwen4.make_cache(4096)
     for phase in ["prefill", "decode0", "decode1", "decode2"]:
         r = recorded(capture, phase, "layers.1.ple")
-        assert_close(module(r["in.x"], r["in.ids"], state), r["out"], f"{phase} ple")
+        mark = _HOST_ROWS.set(qwen4._host_inputs(r["in.ids"], cache))
+        try:
+            out = module(r["in.x"], r["in.ids"], cache.states[1].ple)
+        finally:
+            _HOST_ROWS.reset(mark)
+        assert_close(out, r["out"], f"{phase} ple")
