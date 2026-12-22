@@ -32,10 +32,13 @@ PLANS = (
     (32, 3, 65536, SMALL),
     # The 2-bit model thinks longer, so it gets a lower budget.
     (24, 2, 65536, (*SMALL, "--think-budget", "2048")),
+    # The 2-bit model doesn't fit: each layer keeps 97 of its 256 routed experts in memory and reads the rest from
+    # the file, and the server runs without the draft head. With 97, MLX's peak on a 23K-token prompt was 9.83 GiB.
+    (16, 2, 49152, (*SMALL, "--think-budget", "2048", "--expert-slots", "97")),
 )
-# Small Macs' windows by the GPU memory macOS lets MLX use: MLX's peak (GiB) on a prompt filling each window, measured
-# at 64K and less the cache rows at 48K, largest first. A window is used when that limit is a GiB above its peak; below
-# every one, the smallest window.
+# Small Macs' windows by the GPU memory macOS lets MLX use, for the plans that hold the whole model in memory: MLX's
+# peak (GiB) on a prompt filling each window, measured at 64K and less the cache rows at 48K, largest first. A window
+# is used when that limit is a GiB above its peak; below every one, the smallest window.
 WINDOW_PEAKS = {3: ((65536, 19.03), (49152, 18.64)), 2: ((65536, 15.27), (49152, 14.88))}
 SMALLEST_WINDOW = 49152
 CLAUDE_ENV = {
@@ -91,9 +94,14 @@ def too_big(memory: float, model_dir: Path) -> bool:
 def plan(memory: float) -> tuple[int, int, tuple[str, ...]]:
     """The bits, context length and server options for a Mac with this much memory."""
     _, bits, context, options = next((p for p in PLANS if memory >= p[0]), PLANS[-1])
-    if bits in WINDOW_PEAKS and (limit := gpu_limit()):
+    if sized_by_gpu(bits, options) and (limit := gpu_limit()):
         context = measured_window(bits, limit) or SMALLEST_WINDOW
     return bits, context, options
+
+
+def sized_by_gpu(bits: int, options: tuple) -> bool:
+    """Whether the plan's window follows the GPU memory macOS allows: the plans WINDOW_PEAKS was measured on."""
+    return bits in WINDOW_PEAKS and "--expert-slots" not in options
 
 
 def measured_window(bits: int, limit: int) -> int | None:
@@ -129,7 +137,7 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
     given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
     if (
         "--max-len" not in given
-        and bits in WINDOW_PEAKS
+        and sized_by_gpu(bits, options)
         and (limit := gpu_limit())
         and not measured_window(bits, limit)
     ):
@@ -444,10 +452,10 @@ def machine_check(system: str, arch: str, memory: float) -> tuple[str | None, st
             f"breakaway runs on Apple Silicon Macs only (this is {system} on {arch}). "
             "It uses Apple's MLX, which needs an M-series chip."
         ), None
-    if memory < 24:
+    if memory < PLANS[-1][0]:
         return (
-            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 24 GB: "
-            "the 2-bit model alone is 13.5 GB."
+            f"This Mac has {memory:.0f} GB of memory. breakaway needs a Mac with at least 16 GB: "
+            "the 2-bit model is 13.5 GB, and below 16 GB too little of it stays in memory."
         ), None
     return None, LOW_MEMORY if memory < 48 else None
 

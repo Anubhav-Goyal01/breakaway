@@ -765,6 +765,13 @@ def main(argv=None, from_cli: bool = False):
         help="the n-gram tables: read from the file, or kept in GPU memory (faster, about 11.5 GB more); "
         "auto keeps them in GPU memory only when everything fits",
     )
+    p.add_argument(
+        "--expert-slots",
+        type=int,
+        default=0,
+        help="routed experts each layer keeps in memory, the rest read from the model file as tokens use them; "
+        "the draft head is then left out (0: all in memory; breakaway serve sets it on 16 GB Macs)",
+    )
     p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)
     if args.host not in LOOPBACK and not args.api_key:

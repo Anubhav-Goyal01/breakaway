@@ -276,6 +276,9 @@ class PrefixCache:
         old = len(self.entries)
         take = self._evict([(len(e.ids), e.pinned) for e in self.entries] + [(b, b == pin) for b in todo])
         new = {todo[i - old] for i in take if i >= old}
+        if getattr(self.model, "layer_major", False):
+            # Each prefill call reads every expert from the file: one call up to each snapshot kept.
+            todo = [b for b in todo if b in new]
         a = hit
         for b in todo:
             if cancel is not None and cancel.is_set():  # the client went away: keep what was made, and where it stopped
@@ -402,21 +405,25 @@ def load_engine(args) -> PrefixCache:
     probe = package.build(package.Config.from_file(path / "config.json"))
     lens = args.slot_lens or [args.max_len] * args.slots
     rows = min(sum(lens), args.held_cap or sum(lens))
-    parts = [probe, Qwen4MTP(probe)] if args.mtp else [probe]
+    # The head checks its guesses in calls of several tokens; experts read from the file run one token a call.
+    mtp = None if args.expert_slots else args.mtp
+    parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
     cache = sum(cache_bytes(part, len(lens), rows, args.snapshots) for part in parts)
     del probe, parts
     working_set = mx.device_info().get("max_recommended_working_set_size", 0)
     resident = args.tables == "resident"
     if args.tables == "auto":
-        files = [*path.glob("model-0*.safetensors"), *([Path(args.mtp)] if args.mtp else [])]
+        files = [*path.glob("model-0*.safetensors"), *([Path(mtp)] if mtp else [])]
         resident = fits(working_set, sum(f.stat().st_size for f in files), cache)
-    if resident:
+    if args.expert_slots:
+        model = load(path, options=package.Options(expert_slots=args.expert_slots, compile_decode=False))
+    elif resident:
         model = load(path, options=package.Options(host_gather=False), map_host=False)
     else:
         model = load(path)
     head = None
-    if args.mtp:
-        head = load_mtp(model, Path(args.mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
+    if mtp:
+        head = load_mtp(model, Path(mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
     in_use = mx.get_active_memory()  # before the engine's first cache rows, which `cache` already counts
     engine = PrefixCache(
         model,

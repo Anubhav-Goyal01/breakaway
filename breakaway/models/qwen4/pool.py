@@ -1,0 +1,263 @@
+"""Qwen4's routed experts read from the checkpoint file as tokens need them, for a Mac whose memory can't hold them all.
+
+Each layer keeps Options.expert_slots experts in page-aligned host memory that MLX reads in place. A token's missing
+experts are read from the file into the least recently used slots. A prompt would miss on every expert, so it runs
+a layer at a time: the layer reads all its experts once and runs every chunk of the prompt."""
+
+import fcntl
+import mmap
+import os
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+from breakaway.runtime import state_arrays
+from breakaway.tables import DTYPES, safetensors_index
+
+from .model import _HOST_ROWS, Experts
+
+PARTS = ("gate_proj", "up_proj", "down_proj")
+FIELDS = ("weight", "scales", "biases")
+# A pass reads every expert in the file, which takes seconds; a shorter stretch goes a token at a time.
+PASS_FROM = 64
+# Tokens a pass runs: every chunk's streams are alive until its last layer.
+PASS_ROWS = 16384
+_READERS = ThreadPoolExecutor(8, thread_name_prefix="expert-reads")
+_AHEAD = ThreadPoolExecutor(1, thread_name_prefix="expert-layer-ahead")
+
+
+def _host_array(shape: tuple, dtype) -> np.ndarray:
+    """Zeroed, page-aligned host memory, so MLX can wrap it without a copy."""
+    n = int(np.prod(shape))
+    return np.frombuffer(mmap.mmap(-1, max(n * np.dtype(dtype).itemsize, 1)), dtype=dtype, count=n).reshape(shape)
+
+
+def _wrap(a: np.ndarray, dtype: mx.Dtype) -> mx.array:
+    m = mx.from_dlpack(a, copy=False)
+    return m if m.dtype == dtype else m.view(dtype)
+
+
+def _read(job: tuple) -> None:
+    fd, offset, row = job
+    if os.preadv(fd, [memoryview(row).cast("B")], offset) != row.nbytes:
+        raise OSError(f"short read of an expert at byte {offset}: the model file is incomplete")
+
+
+class LayerPool:
+    """K slots for one layer's experts, and which expert each holds."""
+
+    def __init__(self, li: int, index: dict, K: int, fds: dict):
+        prefix = f"model.layers.{li}.mlp.switch_mlp."
+        self.li, self.index, self.K, self.fds = li, index, K, fds
+        self.source, layout = {}, {}
+        for part in PARTS:
+            for f in FIELDS:
+                entry = index[f"{prefix}{part}.{f}"]
+                self.E, *rest = entry["shape"]
+                host, dtype = DTYPES[entry["dtype"]]
+                self.source[part, f] = (fds[entry["file"]], entry["offset"], int(np.prod(rest)) * host().itemsize)
+                layout[part, f] = (tuple(rest), host, dtype)
+        # Gate then up in one buffer, rows s and K + s, as the resident model stacks them.
+        self.stacked = all(layout["gate_proj", f] == layout["up_proj", f] for f in FIELDS)
+        self.rows, self.arrays = {}, {}
+        for f in FIELDS:
+            rest, host, dtype = layout["down_proj", f]
+            self.rows["down_proj", f] = _host_array((K, *rest), host)
+            if self.stacked:
+                rest, host, dtype = layout["gate_proj", f]
+                both = _host_array((2 * K, *rest), host)
+                self.rows["gate_proj", f], self.rows["up_proj", f], self.rows["both", f] = both[:K], both[K:], both
+            else:
+                for part in ("gate_proj", "up_proj"):
+                    rest, host, dtype = layout[part, f]
+                    self.rows[part, f] = _host_array((K, *rest), host)
+        self.dtypes = {key: dtype for key, (_, _, dtype) in layout.items()}
+        self.slot_of = np.full(self.E, -1, np.int64)
+        self.expert_in = np.full(K, -1, np.int64)
+        self.lru: OrderedDict[int, None] = OrderedDict()
+        self.free = list(range(K - 1, -1, -1))
+
+    def ensure(self, ids: np.ndarray) -> np.ndarray:
+        """The slots holding experts `ids` (any shape), the missing ones read from the file first."""
+        flat = ids.reshape(-1)
+        want = dict.fromkeys(int(e) for e in flat)
+        if len(want) > self.K:
+            raise ValueError(f"{len(want)} experts in one call, {self.K} slots")
+        missing = [e for e in want if self.slot_of[e] < 0]
+        for e in want:
+            if self.slot_of[e] >= 0:
+                self.lru.move_to_end(int(self.slot_of[e]))
+        jobs = []
+        for e in missing:
+            if self.free:
+                s = self.free.pop()
+            else:
+                s = next(s for s in self.lru if self.expert_in[s] not in want)
+                del self.lru[s]
+                self.slot_of[self.expert_in[s]] = -1
+            self.slot_of[e], self.expert_in[s] = s, e
+            self.lru[s] = None
+            for key, (fd, offset, stride) in self.source.items():
+                jobs.append((fd, offset + e * stride, self.rows[key][s]))
+        try:
+            list(_READERS.map(_read, jobs))
+        except OSError:
+            self._forget(missing)
+            raise
+        return self.slot_of[flat].reshape(ids.shape)
+
+    def _forget(self, experts: list) -> None:
+        for e in experts:
+            s = int(self.slot_of[e])
+            self.slot_of[e], self.expert_in[s] = -1, -1
+            del self.lru[s]
+            self.free.append(s)
+
+    def whole(self) -> "LayerPool":
+        """Every expert of the layer in its own memory, expert e in row e; reads the file, MLX untouched."""
+        full = LayerPool(self.li, self.index, self.E, self.fds)
+        full.ensure(np.arange(self.E))
+        return full
+
+    def serve(self, experts: Experts, cls: type) -> None:
+        """Make this pool's rows the weights `experts` reads, as class cls."""
+        if not self.arrays:
+            for f in FIELDS:
+                self.arrays["down_proj", f] = _wrap(self.rows["down_proj", f], self.dtypes["down_proj", f])
+                if self.stacked:
+                    both = _wrap(self.rows["both", f], self.dtypes["gate_proj", f])
+                    self.arrays["both", f] = both
+                    self.arrays["gate_proj", f], self.arrays["up_proj", f] = both[: self.K], both[self.K :]
+                else:
+                    for part in ("gate_proj", "up_proj"):
+                        self.arrays[part, f] = _wrap(self.rows[part, f], self.dtypes[part, f])
+        experts.__class__ = cls
+        for part in PARTS:
+            for f in FIELDS:
+                setattr(getattr(experts, part), f, self.arrays[part, f])
+        if self.stacked:
+            object.__setattr__(experts, "_gate_up", tuple(self.arrays["both", f] for f in FIELDS))
+        else:
+            experts.__dict__.pop("_gate_up", None)
+        object.__setattr__(experts, "_pool", self)
+
+
+class PooledExperts(Experts):
+    """Experts whose weights are a LayerPool's slots: one row per call, its picks read on the host."""
+
+    resident = False
+
+    def stack_groups(self):
+        return []
+
+    def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
+        if idx.size != idx.shape[-1]:
+            raise RuntimeError("pooled experts run one token per call; a prompt runs a layer at a time (pool.prefill)")
+        pool: LayerPool = self.__dict__["_pool"]
+        slots = mx.array(pool.ensure(np.array(idx)).astype(np.uint32))
+        return super().__call__(x, slots, mx.concatenate([slots, slots + pool.K], axis=-1) if pool.stacked else None)
+
+    def by_expert(self, x: mx.array, idx: mx.array, in_place: bool = False):
+        raise RuntimeError("pooled experts run one token per call; a prompt runs a layer at a time (pool.prefill)")
+
+
+def attach(model, path: Path, weights: dict) -> dict:
+    """Give each layer of model a pool of options.expert_slots experts over the checkpoint in path, empty at first.
+    Returns weights with the pools' slots in place of the experts' tensors, which are then never read whole."""
+    K = model.options.expert_slots
+    if model.options.compile_decode:
+        raise ValueError("expert_slots needs compile_decode off: a compiled step can't read the router's picks")
+    if not model.config.num_experts_per_tok <= K < model.config.num_experts:
+        raise ValueError(f"expert_slots: {model.config.num_experts_per_tok} to {model.config.num_experts - 1}, not {K}")
+    index, fds = safetensors_index(path), {}
+    for file in {entry["file"] for name, entry in index.items() if ".mlp.switch_mlp." in name}:
+        fds[file] = os.open(file, os.O_RDONLY)
+        if hasattr(fcntl, "F_NOCACHE"):
+            # Read past the OS file cache: cached, the experts would take the memory the pool saves.
+            fcntl.fcntl(fds[file], fcntl.F_NOCACHE, 1)
+    pools = []
+    for li, layer in enumerate(model.model.layers):
+        experts = layer.mlp.switch_mlp
+        for part in PARTS:
+            for f in FIELDS:
+                name, want = f"model.layers.{li}.mlp.switch_mlp.{part}.{f}", getattr(getattr(experts, part), f)
+                if name not in index:
+                    raise ValueError(f"parameters missing: {name}")
+                got = (index[name]["shape"], DTYPES.get(index[name]["dtype"], (None, None))[1])
+                if got != (want.shape, want.dtype):
+                    raise ValueError(f"{name}: expected shape {want.shape}, got {got[0]} ({index[name]['dtype']})")
+        pool = LayerPool(li, index, K, fds)
+        pool.serve(experts, PooledExperts)
+        pools.append(pool)
+    object.__setattr__(model, "_pools", pools)
+    slots = {
+        f"model.layers.{pool.li}.mlp.switch_mlp.{part}.{f}": pool.arrays[part, f]
+        for pool in pools
+        for part in PARTS
+        for f in FIELDS
+    }
+    return {**weights, **slots}
+
+
+def prefill(model, tokens: mx.array, cache, chunk: int) -> mx.array:
+    """Run tokens (1, S) at the cache's position and advance it; returns the last position's logits (1, 1, vocab).
+    From PASS_FROM tokens the chunks end at positions that are multiples of chunk, where PrefixCache ends them."""
+    tokens = tokens.astype(mx.int32)
+    S = tokens.shape[1]
+    if S < PASS_FROM:
+        last = None
+        for t in range(S):
+            if last is not None:
+                mx.eval(last)
+            last = model.forward(tokens[:, t : t + 1], cache)
+        return last
+    ends = [*range(chunk - cache.position % chunk, S, chunk), S]
+    chunks = [tokens[:, a:b] for a, b in zip([0, *ends], ends)]
+    n = max(PASS_ROWS // chunk, 1)
+    for i in range(0, len(chunks), n):
+        last = _pass(model, chunks[i : i + n], cache)
+    return last
+
+
+def _pass(model, chunks: list, cache) -> mx.array:
+    """One pass over the layers: each reads all its experts (the next layer's are read meanwhile) and runs
+    every chunk, so the pass costs one read of the experts in the file instead of one per chunk."""
+    S, start = sum(t.shape[1] for t in chunks), cache.position
+    cache.pending = None
+    if start + S > cache.max_len:
+        raise ValueError(f"cache full: {start} + {S} tokens > max_len {cache.max_len}")
+    if start + S > cache.capacity:
+        model.grow(cache, start + S)
+    body, pools = model.model, model._pools
+    (ple,) = model._host_layers
+    carry = [(mx.tile(body.embed_tokens(t), (1, 1, body.hc)), None) for t in chunks]
+    ahead = _AHEAD.submit(pools[0].whole)
+    for li, layer in enumerate(body.layers):
+        full = ahead.result()
+        if li + 1 < len(body.layers):
+            ahead = _AHEAD.submit(pools[li + 1].whole)
+        experts, state, at = layer.mlp.switch_mlp, cache.states[li], start
+        full.serve(experts, Experts)
+        try:
+            for c, t in enumerate(chunks):
+                h, residual = carry[c]
+                mark = _HOST_ROWS.set(model._host_inputs(t, cache) if li == ple else None)
+                try:
+                    h, residual = layer.step(h, residual, t, state, at, 0)
+                finally:
+                    _HOST_ROWS.reset(mark)
+                mx.eval(h, residual, state_arrays(state))
+                carry[c] = (h, residual)
+                at += t.shape[1]
+        finally:
+            pools[li].serve(experts, PooledExperts)
+        del full
+        mx.clear_cache()
+    _, mixed, _ = body.hyper_connection_mixer.read(*carry[-1])
+    logits = model.lm_head(mixed[:, -1:])
+    mx.eval(logits)
+    cache.position = start + S
+    return logits

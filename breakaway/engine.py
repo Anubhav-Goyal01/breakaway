@@ -54,6 +54,11 @@ def prefill(
     wait=False: the last chunk is dispatched but not waited for."""
     if chunk < 1:
         raise ValueError("chunk must be at least 1")
+    if getattr(model, "layer_major", False):
+        last = model.prefill(tokens, cache, chunk)
+        if wait:
+            mx.eval(last)
+        return last
     S = tokens.shape[1]
     last = None
     for start in range(0, S, chunk):

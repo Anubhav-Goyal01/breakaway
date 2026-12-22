@@ -2177,6 +2177,7 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         depth=2,
         route_after=0,
         log_divergence=False,
+        expert_slots=0,
     )
     engine = prefix_cache.load_engine(args)
     engine.chunk = 16
@@ -2241,6 +2242,7 @@ def test_the_model_is_wired_only_when_short_of_memory(monkeypatch, tmp_path, wor
         depth=2,
         route_after=0,
         log_divergence=False,
+        expert_slots=0,
     )
     prefix_cache.load_engine(args)
     assert calls == ([working_set] if wired else [])

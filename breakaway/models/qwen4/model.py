@@ -59,6 +59,9 @@ class Qwen4Options:
     stack_projections: bool = True
     # Gather n-gram rows on the host so the tables stay out of MLX's active memory. Needs load().
     host_gather: bool = True
+    # Routed experts each layer keeps in memory, the rest read from the file when a token routes to them
+    # (pool.py). 0: all of them. Needs load(), host_gather and compile_decode off.
+    expert_slots: int = 0
 
 
 # Up to this many rows a stacked product equals the separate products bit for bit. Past it MLX
@@ -576,6 +579,7 @@ class SharedExpert(nn.Module):
 
 class Experts(nn.Module):
     SORT_FROM = 64
+    resident = True  # every expert in memory, expert e in row e
 
     def __init__(self, c: Qwen4Config):
         super().__init__()
@@ -715,7 +719,7 @@ class MoE(nn.Module):
     def _fused(self):
         """The four quantized matrices kernels.moe_fused reads, or None until both stacks are built."""
         gu, si = self.switch_mlp.__dict__.get("_gate_up"), self.__dict__.get("_shared_in")
-        if gu is None or si is None:
+        if gu is None or si is None or not self.switch_mlp.resident:
             return None
         m, s = self.switch_mlp, self.shared_expert
         q = lambda l: (l.group_size, l.bits)
@@ -1087,6 +1091,22 @@ class Qwen4(Runtime, nn.Module):
             inputs = self._host_inputs(tokens, cache) if jobs is None else self._placeholder_inputs(tokens, cache, jobs)
         return super().finish_step(carry, tokens, cache, inputs)
 
+    @property
+    def layer_major(self) -> bool:
+        """Whether a prompt runs through prefill(), a layer at a time, as pooled experts need."""
+        return bool(self.options.expert_slots)
+
+    def prefill(self, tokens, cache, chunk: int):
+        from .pool import prefill
+
+        return prefill(self, tokens, cache, chunk)
+
+    def pool_experts(self, path, weights: dict) -> dict:
+        """Keep options.expert_slots routed experts a layer in memory; returns weights with the pools' slots."""
+        from .pool import attach
+
+        return attach(self, path, weights)
+
     def read_pages_ahead(self, ids: list, start: int, block: int, cancel=None) -> None:
         """Read in the background, block by block, the table pages that gathering ids[start:] will touch."""
         if not getattr(self, "_host_layers", None):
@@ -1124,7 +1144,8 @@ class Qwen4(Runtime, nn.Module):
     def deferring(self, build):
         """build() with host gathers deferred to placeholder rows. Returns (result, fill); fill()
         gathers and writes the rows, and must run before anything that reads them is evaluated."""
-        if not getattr(self, "_host_layers", None):
+        # Pooled experts read each layer's picks while the step is built, so its rows can't come later.
+        if not getattr(self, "_host_layers", None) or self.options.expert_slots:
             return build(), lambda: None
         jobs = []
         mark = _DEFER.set(jobs)

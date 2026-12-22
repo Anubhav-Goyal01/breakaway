@@ -56,6 +56,10 @@ def load(
         model.detach_host_tables(path)
         weights = {n: w for n, w in weights.items() if n not in host}
     mapped = set() if detach else host
+    if getattr(getattr(model, "options", None), "expert_slots", 0):
+        if shared or lazy or not detach:
+            raise ValueError("expert_slots needs the weights read from the file, with host_gather")
+        weights = model.pool_experts(path, weights)
     _load_strict(model, weights, mapped)
     if not lazy:
         del weights  # so stacking can free each original
