@@ -7,10 +7,12 @@ Thuul's files are already in that layout and carry no MTP head: they get Unsloth
 """
 
 import argparse
+import fcntl
 import json
 import re
 import shutil
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import mlx.core as mx
@@ -293,6 +295,21 @@ def refuse_to_read_from(dst: Path, folders: list[Path]) -> None:
         sys.exit(f"setup would replace files in {home_relative(dst)} that it has to read: choose another folder")
 
 
+@contextmanager
+def only_setup():
+    """Stop if another setup is running, whatever its folder: they share the download."""
+    from breakaway.cli import STATE
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "setup.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("another breakaway setup is running: wait for it to finish, then run setup again")
+        yield
+
+
+@only_setup()
 def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Path | None = None) -> None:
     """Write the prepared model to dst; delete_source deletes the source only if this call downloaded it.
     head: a folder with Unsloth's config.json and model-mtp.safetensors, for a source without an MTP head

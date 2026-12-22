@@ -358,6 +358,25 @@ def test_a_shard_that_arrives_during_the_download_is_replaced_too(monkeypatch, t
     assert not shard.exists()
 
 
+def test_a_second_setup_stops_while_one_runs(monkeypatch, tmp_path, preparing):
+    import fcntl
+
+    def during(src, dst):
+        monkeypatch.setattr(preparing, "prepare_from", lambda src, dst: None)
+        with pytest.raises(SystemExit, match="another breakaway setup is running"):
+            preparing.main([str(tmp_path / "second")])
+        assert not (tmp_path / "second").exists()
+        with open(cli.STATE / "sessions.lock", "w") as sessions:  # `breakaway claude` can still start
+            fcntl.flock(sessions, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(preparing, "prepare_from", during)
+    with pytest.raises(KeyboardInterrupt):
+        preparing.prepare(tmp_path / "first")
+    preparing.main([str(tmp_path / "second")])  # the first one failed: its lock is gone
+    assert (tmp_path / "second" / preparing.PREPARED).exists()
+
+
 def test_setup_does_not_write_through_a_link(monkeypatch, tmp_path, preparing):
     model, mine = tmp_path / "qwen4", tmp_path / "mine.jinja"
     model.mkdir()
