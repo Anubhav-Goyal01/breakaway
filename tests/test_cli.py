@@ -790,14 +790,14 @@ def test_ctrl_c_during_setup_exits_quietly(monkeypatch, tmp_path):
         (
             16.0,
             "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq",
-            49152,
+            65536,
             8000,
             [*SMALL, "--think-budget", "2048", "--expert-slots", "97"],
         ),
         (
             18.0,
             "Thuul/Qwen4-35B-A3B-mlx-2bit-dwq",
-            49152,
+            65536,
             8000,
             [*SMALL, "--think-budget", "2048", "--expert-slots", "97"],
         ),
@@ -842,8 +842,8 @@ def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, me
         (32.0, 19.0, 49152),  # below the 3-bit's 48K peak too
         (48.0, 12.0, 131072),  # the 4-bit plans keep their window
         (24.0, None, 65536),  # no limit reported: the table's window
-        (16.0, 10.67, 49152),  # experts read from the file: the window isn't one of the measured peaks'
-        (16.0, 30.0, 49152),
+        (16.0, 10.67, 65536),  # experts read from the file: the window isn't one of the measured peaks'
+        (16.0, 30.0, 65536),
     ],
 )
 def test_a_small_macs_window_follows_the_gpu_memory_mlx_may_use(monkeypatch, memory, limit_gib, window):
@@ -1067,6 +1067,6 @@ def test_the_16_gb_plans_window_is_its_own(monkeypatch, tmp_path, capsys):
     model.mkdir()
     (model / "config.json").write_text('{"quantization": {"bits": 2, "group_size": 64}}')
     argv = cli.server_argv(model, True, [], 16.0)
-    assert argv[argv.index("--expert-slots") + 1] == "97" and argv[argv.index("--max-len") + 1] == "49152"
+    assert argv[argv.index("--expert-slots") + 1] == "97" and argv[argv.index("--max-len") + 1] == "65536"
     assert capsys.readouterr().err == "" and not cli.too_big(16.0, model)
     assert cli.server_argv(model, True, ["--expert-slots", "0"], 16.0).count("--expert-slots") == 1

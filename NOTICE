@@ -57,8 +57,7 @@ oMLX (https://github.com/jundot/omlx), 0.8.5
   breakaway/kernels/moe_tail.py: reading prompt expert outputs through the inverse order (moe_routes.py).
   breakaway/tables.py: reading a prompt's missing table pages in parallel ahead of the copy.
   breakaway/models/qwen4/pool.py: keeping some of each layer's routed experts in memory slots and
-    reading the rest from the checkpoint file as tokens route to them (moe_expert_offload.py, as
-    of oMLX 0.8.8).
+    reading the rest from the checkpoint file as tokens route to them (moe_expert_offload.py).
 
 transformers (https://github.com/huggingface/transformers)
   Copyright The HuggingFace Team. Apache License 2.0; its text is in LICENSES/Apache-2.0.txt.

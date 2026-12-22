@@ -23,7 +23,7 @@ and `serve` and `claude` pick its settings:
 | 36 GB | 4-bit | 34.5 GB | 68 GB | about 28 GB | 64K tokens | 6,144 tokens |
 | 32 GB | 3-bit | about 29 GB | 60 GB | about 20 GB | 64K tokens | 6,144 tokens |
 | 24 GB | 2-bit | about 25 GB | 52 GB | about 16 GB | 64K tokens | 2,048 tokens |
-| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 9 GB | 48K tokens | 2,048 tokens |
+| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 9 GB | 64K tokens | 2,048 tokens |
 
 The memory column comes from the 48 GB Mac, and not the same way for every row. For 48 GB it is what
 macOS counts for the server on a 32K-token prompt. For 24 and 32 GB it is the GPU memory in use at
@@ -31,7 +31,7 @@ its peak on a prompt that fills the context. For 16 GB it is that peak over 40 m
 Code session, with prompts up to 31,000 tokens. For 36 GB it is an estimate from an earlier session.
 
 A 16 GB Mac can't hold the whole 2-bit model in memory, so breakaway keeps the parts in use in
-memory and reads the rest from the SSD as it runs. It is slower: an estimated 11 to 14 tokens per
+memory and reads the rest from the SSD as it runs. It is slower: an estimated 9 to 12 tokens per
 second on a base M4 with 16 GB, and a minute or more before the first reply of a session. Each
 reply also starts a few seconds later than on bigger Macs, because new text is read through all the
 expert layers on the SSD. Close other apps: the server needs about 9 of the 16 GB. Later releases
@@ -145,8 +145,8 @@ Unless you set them in your shell, or with your own `--settings` for `breakaway 
   a subagent that asks for sonnet or opus sends a Claude model name, and Claude Code sizes its
   context for that model instead of for this server.
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, the server's context length: 128K tokens on 48 GB and up, and
-  64K from 24 to 36 GB, or 48K when macOS gives the GPU less memory than these Macs usually get.
-  On 16 GB it is 48K.
+  64K from 16 to 36 GB, or 48K when macOS gives the GPU less memory than 24 to 36 GB Macs usually
+  get.
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is 16000 with 128K and 8000 below that, so Claude Code
   doesn't compact too early.
 - `CLAUDE_CODE_EFFORT_LEVEL=low` and `CLAUDE_CODE_SUBAGENT_EFFORT=low`. At higher effort the model
@@ -370,8 +370,8 @@ Tests, benchmarks and how to add a model are in [docs/development.md](https://gi
   Macs use.
 - [oMLX](https://github.com/jundot/omlx) and [llama.cpp](https://github.com/ggml-org/llama.cpp):
   keeping only some expert layers in memory and reading the rest from the SSD, as breakaway does on
-  16 GB Macs, follows oMLX's MoE expert offload and llama.cpp's MoE cache. No code from either is
-  included for it.
+  16 GB Macs, follows oMLX's MoE expert offload (its `omlx/patches/moe_expert_offload.py`) and
+  llama.cpp's MoE cache. No code from either is included for it.
 - [transformers](https://github.com/huggingface/transformers) (Apache-2.0): the chat template is
   rendered in the same Jinja environment transformers uses.
 - [vLLM](https://github.com/vllm-project/vllm) and [SGLang](https://github.com/sgl-project/sglang)

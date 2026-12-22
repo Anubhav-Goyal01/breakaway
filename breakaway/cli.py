@@ -34,7 +34,7 @@ PLANS = (
     (24, 2, 65536, (*SMALL, "--think-budget", "2048")),
     # The 2-bit model doesn't fit: each layer keeps 97 of its 256 routed experts in memory and reads the rest from
     # the file, and the server runs without the draft head.
-    (16, 2, 49152, (*SMALL, "--think-budget", "2048", "--expert-slots", "97")),
+    (16, 2, 65536, (*SMALL, "--think-budget", "2048", "--expert-slots", "97")),
 )
 # Small Macs' windows by the GPU memory macOS lets MLX use, for the plans that hold the whole model in memory: MLX's
 # peak (GiB) on a prompt filling each window, measured at 64K and less the cache rows at 48K, largest first. A window
@@ -122,7 +122,8 @@ def gpu_limit() -> int | None:
 
 def tested_env(memory: float) -> dict:
     context = plan(memory)[1]
-    # In a 64K window, 16,000 tokens kept for the reply would start compaction near 46K.
+    # Claude Code summarizes the conversation 13,000 tokens before the window less this reply limit: in a 64K
+    # window, 16,000 tokens kept for the reply would start that near 36K.
     output = CLAUDE_ENV["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] if context > 65536 else "8000"
     return {**CLAUDE_ENV, "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(context), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": output}
 
