@@ -14,12 +14,30 @@ breakaway setup     # downloads the model, 25 to 34.5 GB by Mac size
 breakaway claude    # opens Claude Code on it
 ```
 
-It needs an Apple Silicon Mac with at least 24 GB of memory. `setup` picks the model for your Mac:
-the 4-bit on 36 GB and up, a 3-bit on 32 GB, a 2-bit on 24 GB. The smaller files were tested on a
-48 GB Mac: their memory was measured against what a 24 or 32 GB Mac lets the GPU use, and each was
-run in a Claude Code session. On a 24 GB Mac the 2-bit model is slower and writes longer replies,
-so turns that use subagents take a while. This is an early release, tested on one Mac: an M5 Pro
-with 48 GB, on macOS 27.2.
+It needs an Apple Silicon Mac with at least 16 GB of memory. `setup` picks the model for your Mac,
+and `serve` and `claude` pick its settings:
+
+| Mac memory | Model | Download | Free disk for setup | Memory it uses | Context length | Thinking limit |
+|---|---|---|---|---|---|---|
+| 48 GB and up | 4-bit | 34.5 GB | 68 GB | about 30 GB | 128K tokens | 6,144 tokens |
+| 36 GB | 4-bit | 34.5 GB | 68 GB | about 28 GB | 64K tokens | 6,144 tokens |
+| 32 GB | 3-bit | about 29 GB | 60 GB | about 20 GB | 64K tokens | 6,144 tokens |
+| 24 GB | 2-bit | about 25 GB | 52 GB | about 16 GB | 64K tokens | 2,048 tokens |
+| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 11 GB | 48K tokens | 2,048 tokens |
+
+The memory column is the peak on a long prompt, measured on the 48 GB Mac.
+
+A 16 GB Mac can't hold the whole 2-bit model in memory, so breakaway keeps the parts in use in
+memory and reads the rest from the SSD as it runs. It is slower: an estimated 11 to 14 tokens per
+second on a base M4 with 16 GB, and a minute or more before the first reply of a session. Later
+releases will make it faster.
+
+The setups below 48 GB were tested on a 48 GB Mac. For 24 and 32 GB, the memory was measured against
+what a Mac of that size lets the GPU use, and each was run in a Claude Code session. For 16 GB, the
+memory was held to a 16 GB Mac's and measured on a 23,000-token prompt, where it ran at 24 tokens
+per second on the 48 GB Mac. The speeds above are estimates from that run (see Known issues). On a
+24 GB Mac the 2-bit model is slower and writes longer replies, so turns that use subagents take a
+while. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on macOS 27.2.
 Chips before the M5 haven't been tested on real hardware (see Known issues).
 
 <picture>
@@ -45,17 +63,23 @@ model checks the guess in the same pass as its own next token, so each right gue
 part of the cost of a step. This is speculative decoding. The server also keeps the last two
 conversations cached, so a follow-up request only processes what is new.
 
-The model takes about 34 GB of disk. About 11.5 GB of that is the model's n-gram tables, which stay
-on disk and are read as needed, so about 24 GB is loaded into memory. With the context cache and
+The 4-bit model takes about 34 GB of disk. About 11.5 GB of that is the model's n-gram tables, which
+stay on disk and are read as needed, so about 24 GB is loaded into memory. With the context cache and
 working memory, macOS counts about 30 GB for the server while it serves a 32K-token prompt.
+
+On a 16 GB Mac, macOS gives the GPU less memory than the 2-bit model needs. Most of the model is its
+expert layers, about 10 GB in the 2-bit file, and each token uses only a few of them. breakaway
+keeps as many as fit in memory and reads the others from the SSD when a token needs them. This
+doesn't change what the model writes. A long prompt uses nearly all of them, so each one reads the
+expert layers through once, a layer at a time. Speculative decoding is off on 16 GB Macs.
 
 ## Install
 
 You need [uv](https://docs.astral.sh/uv/), which installs a suitable Python for breakaway if you
 don't have one, and [Claude Code](https://code.claude.com) for `breakaway claude`. `pipx install
 breakaway` works too, with Python 3.12 or newer. Setting it up needs about 68 GB of free disk on a Mac
-with 36 GB of memory or more, 60 GB on 32 GB and 52 GB on 24 GB, or half that if the model is already in
-your Hugging Face cache.
+with 36 GB of memory or more, 60 GB on 32 GB and 52 GB on 16 or 24 GB, or half that if the model is
+already in your Hugging Face cache.
 
 <details>
 <summary>What setup does, and where the model goes</summary>
@@ -63,6 +87,10 @@ your Hugging Face cache.
 `breakaway setup` downloads [unsloth/Qwen4-35B-A3B-MLX-4bit](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit)
 (34.5 GB, at a pinned revision) and writes a copy in the layout breakaway loads, into
 `~/.breakaway/qwen4`. It needs the download and the copy on disk at once, then deletes the download.
+On a 32 GB Mac it downloads [Thuul's 3-bit](https://huggingface.co/Thuul/Qwen4-35B-A3B-mlx-3bit-dwq)
+instead (about 29 GB), and on a 16 or 24 GB Mac
+[Thuul's 2-bit](https://huggingface.co/Thuul/Qwen4-35B-A3B-mlx-2bit-dwq) (about 25 GB), each with the
+MTP head from Unsloth's file.
 If the model was already in your Hugging Face cache, setup uses that copy and leaves it there.
 `--keep-download` keeps a new download too. Setup uses about 6 GB of memory while it runs. If it
 stops partway, run it again and it carries on. Once the model is set up, running it again does
@@ -71,11 +99,11 @@ make the download faster.
 
 To put the model somewhere else, set `BREAKAWAY_MODEL_DIR` and keep it set for every command
 (`--model-dir` before the command does the same for one run). The download still lands in the
-Hugging Face cache in your home folder first, so that disk needs the 34.5 GB too.
+Hugging Face cache in your home folder first, so that disk needs room for the download too.
 
 MLX needs an Apple Silicon Mac with macOS 14 or later, so on an Intel Mac or an older macOS the
 install itself fails. breakaway has only been tested on macOS 27.2. On any other machine, or a Mac
-with less than 24 GB, `setup`, `serve` and `claude` stop with a message before anything is
+with less than 16 GB, `setup`, `serve` and `claude` stop with a message before anything is
 downloaded. Under 48 GB they run with a warning: they may run slower, and the first reply can take
 a minute or more to start.
 
@@ -108,8 +136,9 @@ Unless you set them in your shell, or with your own `--settings` for `breakaway 
 - Every model alias (`ANTHROPIC_MODEL` and the opus, sonnet and haiku defaults) to qwen4. Otherwise
   a subagent that asks for sonnet or opus sends a Claude model name, and Claude Code sizes its
   context for that model instead of for this server.
-- `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, the server's context length: 128K tokens on 48 GB and up, 64K
-  below that, or 48K when macOS gives the GPU less memory than these Macs usually get.
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, the server's context length: 128K tokens on 48 GB and up, and
+  64K from 24 to 36 GB, or 48K when macOS gives the GPU less memory than these Macs usually get.
+  On 16 GB it is 48K.
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is 16000 with 128K and 8000 below that, so Claude Code
   doesn't compact too early.
 - `CLAUDE_CODE_EFFORT_LEVEL=low` and `CLAUDE_CODE_SUBAGENT_EFFORT=low`. At higher effort the model
@@ -264,14 +293,17 @@ on in its model settings.
 ## Known issues
 
 - On agent tasks the model sometimes thinks for 10,000 tokens or more. By default the server ends
-  thinking after 6,144 tokens, or 2,048 on 24 GB Macs. Change that with `--think-budget` (0 turns
-  the limit off).
+  thinking after 6,144 tokens, or 2,048 on 16 and 24 GB Macs. Change that with `--think-budget`
+  (0 turns the limit off).
 - At 32K tokens of context, greedy output with speculative decoding can differ from greedy output
   without it. The two paths round differently, so a near tie between two tokens can go either way.
 - Four quality tests in `tests/test_quality.py` are marked as expected failures. In each, the
   output agrees closely with mlx-lm's, but the perplexity gap is over its limit.
 - If macOS drops the n-gram tables from memory during a session, the next long request can take
   about 3 seconds longer while they are read back from disk.
+- 16 GB hasn't run on a real 16 GB Mac yet. It was tested on a 48 GB Mac held to a 16 GB Mac's
+  memory, and its speed is estimated from that run: a base M4 with 16 GB has a slower GPU and SSD.
+  If you try it, please open an issue with what `breakaway doctor` prints and the speed you see.
 - Chips before the M5 (M1 to M4) haven't been tested on real hardware. They take a different path
   in a few kernels, the same switch mlx-lm makes for its attention kernel. Forced on the M5, that
   path passes its kernel tests, and its long-prompt output matches mlx-lm's on the same path bit for
@@ -284,9 +316,17 @@ uv tool uninstall breakaway
 rm -rf ~/.breakaway
 ```
 
-If you used `--keep-download`, or setup stopped before it finished, also delete
-`~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-MLX-4bit`. If you set
-`BREAKAWAY_MODEL_DIR`, delete that folder too.
+If you used `--keep-download`, or setup stopped before it finished, also delete the model's folders
+in the Hugging Face cache. The first is Unsloth's file, the second is there on 32 GB Macs, and the
+third on 16 and 24 GB Macs:
+
+```sh
+rm -rf ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-MLX-4bit
+rm -rf ~/.cache/huggingface/hub/models--Thuul--Qwen4-35B-A3B-mlx-3bit-dwq
+rm -rf ~/.cache/huggingface/hub/models--Thuul--Qwen4-35B-A3B-mlx-2bit-dwq
+```
+
+If you set `BREAKAWAY_MODEL_DIR`, delete that folder too.
 
 ## Problems
 
@@ -314,7 +354,12 @@ Tests, benchmarks and how to add a model are in [docs/development.md](https://gi
   one kernel, no oMLX code is included.
 - [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0): the model, its MTP head
   and its chat template. [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit) made the
-  4-bit MLX file.
+  4-bit MLX file, and [Thuul](https://huggingface.co/Thuul) the 3-bit and 2-bit files that smaller
+  Macs use.
+- [oMLX](https://github.com/jundot/omlx) and [llama.cpp](https://github.com/ggml-org/llama.cpp):
+  keeping only some expert layers in memory and reading the rest from the SSD, as breakaway does on
+  16 GB Macs, follows oMLX's expert offload and llama.cpp's expert cache. No code from either is
+  included for it.
 - [transformers](https://github.com/huggingface/transformers) (Apache-2.0): the chat template is
   rendered in the same Jinja environment transformers uses.
 - [vLLM](https://github.com/vllm-project/vllm) and [SGLang](https://github.com/sgl-project/sglang)
