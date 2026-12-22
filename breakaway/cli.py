@@ -36,10 +36,12 @@ PLANS = (
     # the file, and the server runs without the draft head.
     (16, 2, 65536, (*SMALL, "--think-budget", "2048", "--expert-slots", "97")),
 )
-# Small Macs' windows by the GPU memory macOS lets MLX use, for the plans that hold the whole model in memory: MLX's
-# peak (GiB) on a prompt filling each window, measured at 64K and less the cache rows at 48K, largest first. A window
-# is used when that limit is a GiB above its peak; below every one, the smallest window.
+# Small Macs' windows by the GPU memory macOS lets MLX use: MLX's peak (GiB) on a prompt filling each window, by the
+# model's bits, measured at 64K and less the cache rows at 48K, largest first. A window is used when that limit is a
+# GiB above its peak; below every one, the smallest window.
 WINDOW_PEAKS = {3: ((65536, 19.03), (49152, 18.64)), 2: ((65536, 15.27), (49152, 14.88))}
+# The same for the plan that reads experts from the file, measured at 64K only.
+EXPERT_SLOTS_PEAKS = ((65536, 8.84),)
 SMALLEST_WINDOW = 49152
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",
@@ -94,19 +96,19 @@ def too_big(memory: float, model_dir: Path) -> bool:
 def plan(memory: float) -> tuple[int, int, tuple[str, ...]]:
     """The bits, context length and server options for a Mac with this much memory."""
     _, bits, context, options = next((p for p in PLANS if memory >= p[0]), PLANS[-1])
-    if sized_by_gpu(bits, options) and (limit := gpu_limit()):
-        context = measured_window(bits, limit) or SMALLEST_WINDOW
+    if (peaks := window_peaks(bits, options)) and (limit := gpu_limit()):
+        context = measured_window(peaks, limit) or SMALLEST_WINDOW
     return bits, context, options
 
 
-def sized_by_gpu(bits: int, options: tuple) -> bool:
-    """Whether the plan's window follows the GPU memory macOS allows: the plans WINDOW_PEAKS was measured on."""
-    return bits in WINDOW_PEAKS and "--expert-slots" not in options
+def window_peaks(bits: int, options: tuple) -> tuple:
+    """The plan's windows and their peaks; empty for a plan whose window doesn't follow the GPU memory allowed."""
+    return EXPERT_SLOTS_PEAKS if "--expert-slots" in options else WINDOW_PEAKS.get(bits, ())
 
 
-def measured_window(bits: int, limit: int) -> int | None:
+def measured_window(peaks: tuple, limit: int) -> int | None:
     """The largest window whose measured peak is a GiB under limit; None when none is."""
-    return next((w for w, peak in WINDOW_PEAKS[bits] if limit >= (peak + 1) * 2**30), None)
+    return next((w for w, peak in peaks if limit >= (peak + 1) * 2**30), None)
 
 
 @functools.cache
@@ -138,9 +140,9 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
     given = {arg.split("=")[0] for arg in rest if arg.startswith("--")}
     if (
         "--max-len" not in given
-        and sized_by_gpu(bits, options)
+        and (peaks := window_peaks(bits, options))
         and (limit := gpu_limit())
-        and not measured_window(bits, limit)
+        and not measured_window(peaks, limit)
     ):
         print(
             f"macOS lets the GPU use {limit / 2**30:.1f} GiB, less than any window was tested with: "

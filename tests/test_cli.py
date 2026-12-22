@@ -1084,8 +1084,10 @@ def test_each_mac_size_gets_its_model_window_and_slots(monkeypatch, tmp_path, me
         (32.0, 19.0, 49152),  # below the 3-bit's 48K peak too
         (48.0, 12.0, 131072),  # the 4-bit plans keep their window
         (24.0, None, 65536),  # no limit reported: the table's window
-        (16.0, 10.67, 65536),  # experts read from the file: the window isn't one of the measured peaks'
-        (16.0, 30.0, 65536),
+        (16.0, 10.67, 65536),  # a 16 GB Mac's usual limit; its plan reads experts from the file, so it peaks lower
+        (16.0, 9.85, 65536),
+        (16.0, 9.83, 49152),
+        (16.0, None, 65536),
     ],
 )
 def test_a_small_macs_window_follows_the_gpu_memory_mlx_may_use(monkeypatch, memory, limit_gib, window):
@@ -1304,8 +1306,8 @@ def test_the_users_think_budget_replaces_the_24_gb_plans(tmp_path, rest):
 
 
 def test_the_16_gb_plans_window_is_its_own(monkeypatch, tmp_path, capsys):
-    """Its experts are read from the file, so none of the measured peaks is its: the window stays the plan's,
-    with no notice about a GPU limit under them."""
+    """Its experts are read from the file, so it has its own peak: the GPU limit macOS usually gives, under every
+    other plan's peaks, keeps its 64K window with no notice. Under its own, the window is smaller and serve says so."""
     monkeypatch.setattr(cli, "gpu_limit", lambda: int(10.67 * 2**30))
     model = tmp_path / "qwen4"
     model.mkdir()
@@ -1314,3 +1316,7 @@ def test_the_16_gb_plans_window_is_its_own(monkeypatch, tmp_path, capsys):
     assert argv[argv.index("--expert-slots") + 1] == "97" and argv[argv.index("--max-len") + 1] == "65536"
     assert capsys.readouterr().err == "" and not cli.too_big(16.0, model)
     assert cli.server_argv(model, True, ["--expert-slots", "0"], 16.0).count("--expert-slots") == 1
+    monkeypatch.setattr(cli, "gpu_limit", lambda: 9 * 2**30)
+    argv = cli.server_argv(model, True, [], 16.0)
+    assert argv[argv.index("--max-len") + 1] == "49152"
+    assert "macOS lets the GPU use 9.0 GiB" in capsys.readouterr().err
