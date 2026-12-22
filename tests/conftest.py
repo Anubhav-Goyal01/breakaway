@@ -59,18 +59,32 @@ def capture():
     return mx.load(path)
 
 
+# The pair keeps the whole checkpoint in MLX memory, which can only go to swap; the served model
+# keeps its n-gram tables in the file. A process holds one of the two, so each fits beside other apps.
+_LOADED: set[str] = set()
+
+
+def _one_model(kind: str) -> None:
+    if other := _LOADED - {kind}:
+        pytest.fail(
+            f"{kind} and {other.pop()} in one process: run test_kernels, test_twin, test_host_gather and"
+            " test_load apart from the other model tests"
+        )
+    _LOADED.add(kind)
+
+
 @pytest.fixture(scope="session")
 def pair(qwen4_path):
     """(reference, ours, tokenizer), sharing one copy of the weights."""
     from .reference import load_pair
 
+    _one_model("pair")
     return load_pair(qwen4_path)
 
 
 @pytest.fixture(scope="session")
 def ours_alone(qwen4_path):
-    """Our model alone, loaded as served with tables on the host, for quality tests whose
-    reference is frozen. The reference is then never in memory."""
+    """Our model alone, loaded as served with tables on the host. The reference is never in memory."""
     import json
 
     import mlx.core as mx
@@ -80,6 +94,7 @@ def ours_alone(qwen4_path):
 
     from .reference import DATA
 
+    _one_model("served")
     ours = load(qwen4_path)
     warm = mx.array(json.loads((DATA / "eval_ids.json").read_text())[:2048])[None]
     prefill(ours, warm, ours.make_cache(2048), 512)
@@ -88,8 +103,8 @@ def ours_alone(qwen4_path):
 
 
 @pytest.fixture(scope="session")
-def qwen4(pair):
-    return pair[1]
+def qwen4(ours_alone):
+    return ours_alone
 
 
 def layer_stacks(layer) -> list:
@@ -111,31 +126,43 @@ def assert_same_stacks(model, served) -> None:
     assert n, "the served model has no stacks"
 
 
-@pytest.fixture(scope="session")
-def qwen4_with(pair, qwen4_path):
-    """Another instance of our model with other options, on the same weights and stacked as
-    served. Usage: qwen4_with(compile_decode=False)."""
+def _instances(base, qwen4_path, map_host: bool):
+    """make(**options): another instance of our model with other options, on base's weights and
+    stacked as served."""
     from mlx.utils import tree_flatten
 
-    from breakaway.load import load
+    from breakaway.load import load, read_weights
     from breakaway.models import package_for
 
+    package = package_for(qwen4_path)
     built = {}
 
     def make(**options):
         key = tuple(sorted(options.items()))
         if key not in built:
-            weights = dict(tree_flatten(pair[1].parameters()))
-            model = load(
-                qwen4_path, weights=weights, options=package_for(qwen4_path).Options(**options), map_host=False
-            )
-            share_stacks(model, pair[1])
+            weights = dict(tree_flatten(base.parameters()))
+            if map_host:  # base serves its tables from the file, so its parameters hold none; nothing is read here
+                weights |= {n: w for n, w in read_weights(qwen4_path).items() if package.is_host_tensor(n)}
+            model = load(qwen4_path, weights=weights, options=package.Options(**options), map_host=map_host)
+            share_stacks(model, base)
             if model.options.use_kernels and model.options.stack_projections:  # else it runs unstacked by design
-                assert_same_stacks(model, pair[1])
+                assert_same_stacks(model, base)
             built[key] = model
         return built[key]
 
     return make
+
+
+@pytest.fixture(scope="session")
+def qwen4_with(ours_alone, qwen4_path):
+    """Another instance of the served model with other options. Usage: qwen4_with(compile_decode=False)."""
+    return _instances(ours_alone, qwen4_path, map_host=True)
+
+
+@pytest.fixture(scope="session")
+def pair_with(pair, qwen4_path):
+    """Another instance of the pair's model, tables in memory, with other options."""
+    return _instances(pair[1], qwen4_path, map_host=False)
 
 
 def pytest_collection_modifyitems(config, items):

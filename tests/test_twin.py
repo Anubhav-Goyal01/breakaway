@@ -40,9 +40,9 @@ def plain_reference(pair):
 
 
 @pytest.fixture(scope="module")
-def plain_ours(qwen4_with):
+def plain_ours(pair_with):
     """Ours with our kernels and compiled decode off."""
-    return qwen4_with(use_kernels=False, compile_decode=False)
+    return pair_with(use_kernels=False, compile_decode=False)
 
 
 @pytest.mark.parametrize("name", CALLS)
