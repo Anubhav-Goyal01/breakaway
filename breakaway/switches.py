@@ -24,7 +24,6 @@ NAMES = {  # name: whether it is on by default
     "small-draft-head": False,  # a 4-bit draft lm_head of only the short list's rows on small plans
     "three-guesses": False,  # allow three guesses a round
     "block-verify": True,  # accept or reject a round's guesses as a block
-    "bigger-cache": False,  # keep more conversation in memory on 48 GB
     "tools-on-disk": False,  # save the end-of-tools snapshot on disk
     "indexer-ring": True,  # keep only the last raw rows of the sparse-attention indexer's keys, not every position
 }
