@@ -110,6 +110,25 @@ def test_a_pass_reads_only_the_experts_the_slots_lack(checkpoint, monkeypatch):
     assert len(offsets) == (p.E - 4) * len(p.source)
 
 
+def test_a_pass_leaves_the_last_tokens_experts_in_the_slots(checkpoint, monkeypatch):
+    model, warm, routed = pooled(checkpoint), pool.LayerPool.warm, {}
+
+    def recording(self, full):
+        routed[self.li] = np.concatenate([np.array(idx)[0] for idx in full.picks])
+        warm(self, full)
+
+    monkeypatch.setattr(pool, "on", lambda name: True)
+    monkeypatch.setattr(pool.LayerPool, "warm", recording)
+    prefill(model, mx.array([tokens(2 * CHUNK + 2, seed=8)]), model.make_cache(512), CHUNK)
+    for p in model._pools:
+        assert routed[p.li].shape == (CHUNK + 2, 4)  # the last chunk is two tokens, so the one before counts too
+        latest = list(dict.fromkeys(routed[p.li][::-1].reshape(-1).tolist()))[:SLOTS]
+        assert [int(p.expert_in[s]) for s in p.lru] == latest[::-1]
+        full = p.whole()
+        for key in p.source:
+            assert all(np.array_equal(p.rows[key][p.slot_of[e]], full.rows[key][e]) for e in latest), key
+
+
 def test_mlx_reads_the_slots_in_place(checkpoint):
     """A slot filled after MLX has evaluated its view must show in the view: a copy would serve stale experts."""
     model = pooled(checkpoint)

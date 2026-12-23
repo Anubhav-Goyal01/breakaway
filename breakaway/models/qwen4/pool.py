@@ -3,7 +3,7 @@
 Each layer keeps Options.expert_slots experts in page-aligned host memory that MLX reads in place. A token's missing
 experts are read from the file into the least recently used slots. A prompt routes to nearly every expert, so it
 runs a layer at a time: the layer brings all its experts into memory once, copying those in its slots and reading the
-rest, and runs every chunk of the prompt."""
+rest, and runs every chunk of the prompt. It then leaves the experts of the prompt's last tokens in the slots."""
 
 import fcntl
 import mmap
@@ -27,6 +27,8 @@ FIELDS = ("weight", "scales", "biases")
 PASS_FROM = 64
 # Tokens a pass runs: every chunk's streams are alive until its last layer.
 PASS_ROWS = 16384
+# The prompt's last tokens whose experts fill the slots: more than it takes to name an expert for each.
+WARM_ROWS = 256
 _READERS = ThreadPoolExecutor(8, thread_name_prefix="expert-reads")
 _AHEAD = ThreadPoolExecutor(1, thread_name_prefix="expert-layer-ahead")
 
@@ -81,6 +83,7 @@ class LayerPool:
         self.expert_in = np.full(K, -1, np.int64)
         self.lru: OrderedDict[int, None] = OrderedDict()
         self.free = list(range(K - 1, -1, -1))
+        self.picks: list[mx.array] = []  # RecordedExperts: the last two calls' experts
 
     def ensure(self, ids: np.ndarray, warm: "LayerPool | None" = None) -> np.ndarray:
         """The slots holding experts `ids` (any shape), the missing ones read from the file first.
@@ -133,6 +136,16 @@ class LayerPool:
         full.ensure(np.arange(self.E), self if on("pool-copy") else None)
         return full
 
+    def warm(self, full: "LayerPool") -> None:
+        """Fill the slots from `full`, which holds the whole layer, with the experts its last evaluated calls used,
+        the latest first: what the slots would hold had those tokens come one at a time."""
+        if not full.picks:
+            return
+        rows = np.concatenate([np.array(idx).reshape(-1, idx.shape[-1]) for idx in full.picks])[-WARM_ROWS:]
+        latest = list(dict.fromkeys(rows[::-1].reshape(-1).tolist()))[: self.K]
+        for s in self.ensure(np.array(latest[::-1]), full):
+            self.lru.move_to_end(int(s))  # ensure() puts the ones already held before the new ones
+
     def serve(self, experts: Experts, cls: type) -> None:
         """Make this pool's rows the weights `experts` reads, as class cls."""
         if not self.arrays:
@@ -154,6 +167,23 @@ class LayerPool:
         else:
             experts.__dict__.pop("_gate_up", None)
         object.__setattr__(experts, "_pool", self)
+
+
+class RecordedExperts(Experts):
+    """Experts that leave each call's picks with their pool. A fused one-row call bypasses it and isn't recorded."""
+
+    def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
+        if idx.size < self.SORT_FROM:  # a larger call goes on to by_expert
+            self._record(idx)
+        return super().__call__(x, idx, both)
+
+    def by_expert(self, x: mx.array, idx: mx.array, in_place: bool = False):
+        self._record(idx)
+        return super().by_expert(x, idx, in_place)
+
+    def _record(self, idx: mx.array) -> None:
+        pool: LayerPool = self.__dict__["_pool"]
+        pool.picks = [*pool.picks[-1:], idx]
 
 
 class PooledExperts(Experts):
@@ -233,13 +263,14 @@ def prefill(model, tokens: mx.array, cache, chunk: int) -> mx.array:
     chunks = [tokens[:, a:b] for a, b in zip([0, *ends], ends)]
     n = max(PASS_ROWS // chunk, 1)
     for i in range(0, len(chunks), n):
-        last = _pass(model, chunks[i : i + n], cache)
+        last = _pass(model, chunks[i : i + n], cache, warm=i + n >= len(chunks) and on("warm-pool"))
     return last
 
 
-def _pass(model, chunks: list, cache) -> mx.array:
+def _pass(model, chunks: list, cache, warm: bool) -> mx.array:
     """One pass over the layers: each brings in all its experts (the next layer's come in meanwhile) and runs
-    every chunk, so the pass costs at most one read of the experts in the file instead of one per chunk."""
+    every chunk, so the pass costs at most one read of the experts in the file instead of one per chunk.
+    warm: leave the experts of the last tokens in the slots."""
     S, start = sum(t.shape[1] for t in chunks), cache.position
     cache.pending = None
     if start + S > cache.max_len:
@@ -256,7 +287,7 @@ def _pass(model, chunks: list, cache) -> mx.array:
             if li + 1 < len(body.layers):
                 ahead = _AHEAD.submit(pools[li + 1].whole)
             experts, state, at = layer.mlp.switch_mlp, cache.states[li], start
-            full.serve(experts, Experts)
+            full.serve(experts, RecordedExperts if warm else Experts)
             try:
                 for c, t in enumerate(chunks):
                     h, residual = carry[c]
@@ -265,11 +296,14 @@ def _pass(model, chunks: list, cache) -> mx.array:
                         h, residual = layer.step(h, residual, t, state, at, 0)
                     finally:
                         _HOST_ROWS.reset(mark)
-                    mx.eval(h, residual, state_arrays(state))
+                    mx.eval(h, residual, state_arrays(state), full.picks)
                     carry[c] = (h, residual)
                     at += t.shape[1]
             finally:
                 pools[li].serve(experts, PooledExperts)
+            if warm:
+                # The GPU is done with this layer, and only the next one's slots are being copied.
+                pools[li].warm(full)
             del full
             mx.clear_cache()
     finally:
