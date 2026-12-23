@@ -21,6 +21,16 @@ NAMES = {  # name: whether it is on by default
     "pool-copy": True,  # copy experts already in the pool into a prompt pass
     "parallel-pages": True,  # read cold n-gram table pages in parallel
     "gpu-accept": True,  # dispatch the next round before the host reads the check's result
+    "warm-pool": True,  # fill the expert pool from the prompt's own routing
+    "pool-guess": False,  # guess ahead when experts are read from the file
+    "small-draft-head": True,  # a 4-bit draft lm_head of only the short list's rows on small plans
+    "pool-shrink": False,  # give back expert slots between requests when memory is short
+    "sparse-kernels": True,  # score blocks inside the selection kernel and skip padding picks
+    "three-guesses": False,  # allow three guesses a round
+    "block-verify": True,  # accept or reject a round's guesses as a block
+    "bigger-cache": False,  # keep more conversation in memory on 48 GB
+    "tools-on-disk": False,  # save the end-of-tools snapshot on disk
+    "turn-start": True,  # keep the prompt's start the same across a new turn
 }
 
 
