@@ -46,7 +46,7 @@ class LanguageModel(Protocol):
         """Put the cache back to the snapshot's position and state."""
 
 
-PREFILL_CHUNK = 2048
+PREFILL_CHUNK = 4096 if on("chunk-4096") else 2048
 
 
 def builds_ahead(model: LanguageModel, cache: Cache, rows: int) -> bool:
