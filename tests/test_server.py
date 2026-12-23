@@ -1802,6 +1802,9 @@ class _FakeEngine:
 
         return stream(), 0
 
+    def keep_reply(self, ids):
+        pass
+
 
 def _fake_server(qwen4_path, engine, log=None):
     from breakaway.server import serve
@@ -2066,6 +2069,9 @@ def test_a_reply_reread_after_its_thinking_copies_from_the_same_text(copy_from):
 
         def resume(self, *args):
             return None
+
+        def keep_reply(self, ids):
+            pass
 
     job = Job([3, 1], 8, None, 0, think_budget=1, think_end=2, think_close=(2,), copy_from=copy_from)
     _run_job(Engine(), job, {0})
@@ -2425,14 +2431,65 @@ def test_a_snapshot_at_turn_end_serves_a_prompt_that_starts_another_message_ther
     assert out == reply(fresh(), follow_up)[0]
 
 
-@pytest.mark.parametrize("copy_drafts", [False, True])
-def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeypatch, tmp_path, copy_drafts):
-    """load_engine's estimate against the arrays real slots hold: full length, all snapshots and the pinned one."""
+@pytest.mark.parametrize("with_head", [False, True])
+def test_a_prompt_that_goes_on_from_the_reply_starts_at_its_end(with_head):
+    """The tokens are those of a stream resumed from where the reply was closed. A prompt with one other token in the
+    reply starts from turn_end."""
+    from mlx.utils import tree_map
+
+    from breakaway.models.qwen4 import mtp
+    from breakaway.prefix_cache import PrefixCache
+
+    from .test_speculative import _random_like, _random_tiny
+
+    model, head = _random_tiny(), None
+    if with_head:
+        head = mtp.Qwen4MTP(model)
+        head.update(tree_map(_random_like, head.parameters()))
+    ids = [5 + i % 50 for i in range(203)]
+    end = len(ids) - 3
+    more = [60 + i % 30 for i in range(40)]
+
+    def replied():
+        engine = PrefixCache(model, head, max_len=1024, snapshots=2, slots=1)
+        stream, _ = engine.start(ids, 20, None, 0, turn_end=end)
+        out = [next(stream) for _ in range(6)]
+        stream.close()
+        return engine, out
+
+    engine, out = replied()
+    want = list(engine.resume(len(ids + out + more), [out[-1], *more], 8, None, 0))
+    engine, out = replied()
+    engine.keep_reply(ids + out)
+    stream, hit = engine.start(ids + out + more, 8, None, 0)
+    assert hit == len(ids + out) - with_head  # with the head, the last token was not fed yet
+    assert list(stream) == want
+
+    engine, out = replied()
+    engine.keep_reply(ids + out)
+    out[2] = (out[2] + 1) % 50
+    assert engine.start(ids + out + more, 8, None, 0)[1] == end
+
+
+@pytest.mark.parametrize(
+    "copy_drafts, parking, held_cap",
+    [
+        (False, False, 0),
+        (True, False, 0),
+        (False, True, 0),
+        (False, False, 16),  # one slot longer than the cap: the cap never cuts back the slot in use
+    ],
+)
+def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(
+    monkeypatch, tmp_path, copy_drafts, parking, held_cap
+):
+    """load_engine's estimate against the arrays real slots hold: full length, all snapshots and the pinned one, and
+    the snapshot of each parked conversation."""
     from types import SimpleNamespace
 
     import breakaway.load
     import breakaway.models
-    from breakaway import prefix_cache
+    from breakaway import park, prefix_cache
     from breakaway.copy_drafts import COPIED
     from breakaway.models.qwen4 import Options, build, mtp
     from breakaway.models.qwen4.config import Qwen4Config
@@ -2453,7 +2510,10 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
     monkeypatch.setattr(prefix_cache, "fits", lambda working_set, used, cache: estimates.append(cache) or True)
     monkeypatch.setattr(mx, "set_cache_limit", lambda n: 0)
     monkeypatch.setattr(mx, "device_info", lambda *a: {"max_recommended_working_set_size": 1 << 40})
-    rows, slots, snapshots = model.grow_by, 2, 3
+    monkeypatch.setattr(prefix_cache, "on", lambda name: name == "park" and parking)
+    monkeypatch.setattr(park, "FOLDER", tmp_path)
+    monkeypatch.setattr(park, "FLOOR", 16)
+    rows, slots, snapshots = model.grow_by, 1 if parking or held_cap else 2, 3
     args = SimpleNamespace(
         cache_limit_gb=0.5,
         model_dir=str(tmp_path),
@@ -2461,7 +2521,7 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         slot_lens=None,
         max_len=rows,
         slots=slots,
-        held_cap=0,
+        held_cap=held_cap,
         snapshots=snapshots,
         mtp="head",
         draft_lm_head_bits=0,
@@ -2475,7 +2535,8 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
     engine = prefix_cache.load_engine(args)
     assert engine.copy_drafts is copy_drafts
     engine.chunk = 16
-    for first in (1, 2):  # a conversation in each slot, with more chunk ends than snapshots to keep
+    # A conversation in each slot, with more chunk ends than snapshots to keep; or enough in one to park KEEP.
+    for first in range(1, park.KEEP + 3 if parking else 3):
         ids = [first] + [5 + i % 50 for i in range(100)]
         stream, _ = engine.start(ids, 4, None, 0, pin=20)
         assert len(list(stream)) == 4
@@ -2485,6 +2546,9 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         assert len(slot.entries) == snapshots + 1 and slot.pin == 20
         kept = [a for e in (slot.empty, *slot.entries) for state in (e.main, e.head) for a in state.arrays]
         held += slot.cache.nbytes + slot.head_cache.nbytes + sum({id(a): a.nbytes for a in kept}.values())
+    if parking:
+        assert len(engine.park.parked) == park.KEEP
+        held += sum(a.nbytes for p in engine.park.parked for s in p.snapshots.values() for a in s.arrays)
     if copy_drafts:  # the steps a copy records: a buffer a slot, and one for the running round
         held += (slots + 1) * COPIED * sum(a.nbytes for a in engine.cache.kept_arrays())
     assert estimates == [held]
