@@ -2550,7 +2550,7 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(
         assert len(engine.park.parked) == park.KEEP
         held += sum(a.nbytes for p in engine.park.parked for s in p.snapshots.values() for a in s.arrays)
     if copy_drafts:  # the steps a copy records: a buffer a slot, and one for the running round
-        held += (slots + 1) * COPIED * sum(a.nbytes for a in engine.cache.kept_arrays())
+        held += (slots + 1) * COPIED * sum(getattr(o, k).nbytes for o, k in engine.cache._recorded)
     assert estimates == [held]
 
 

@@ -18,8 +18,9 @@ from breakaway.switches import on
 GROW_BY = 8192
 MEMORY_RESERVE = 2 << 30
 
-POSITIONAL, RECURRENT, RING = "positional", "recurrent", "ring"
-KEPT_BY_SNAPSHOTS = (RECURRENT, RING)
+POSITIONAL, RECURRENT, RING, TAIL = "positional", "recurrent", "ring", "tail"
+RECORDED = (RECURRENT, RING)  # keep() needs their values after each token
+KEPT_BY_SNAPSHOTS = (*RECORDED, TAIL)
 
 
 def positional(axis: int, every: int = 1):
@@ -39,6 +40,12 @@ def recurrent(replay=None):
 def ring():
     """A ring buffer field; snapshots keep it whole, since moving the position back cannot restore it."""
     return field(default=None, metadata={"kind": RING})
+
+
+def tail():
+    """The rows of the last positions, position p in row p % length, with room for the rows of a short call beside those
+    later tokens read: keep() leaves it alone, snapshots keep it whole."""
+    return field(default=None, metadata={"kind": TAIL})
 
 
 _KEEPING = contextvars.ContextVar("keeping_steps", default=False)
@@ -168,7 +175,7 @@ def set_state_arrays(states, arrays, kinds=None) -> None:
 
 def _collect_steps(states) -> list:
     out = []
-    for obj, name in _slots(states, KEPT_BY_SNAPSHOTS):
+    for obj, name in _slots(states, RECORDED):
         recorded = obj.__dict__.get("_steps", {})
         if name not in recorded:
             raise NotImplementedError(f"{type(obj).__name__}.{name} recorded no per-token values (record_steps)")
@@ -203,9 +210,8 @@ class Cache:
     def __post_init__(self):
         self._all = list(_slots(self.states))
         self._kept = list(_slots(self.states, KEPT_BY_SNAPSHOTS))
-        self._replays = [
-            f.metadata.get("replay") for _, f in _fields(self.states) if f.metadata["kind"] in KEPT_BY_SNAPSHOTS
-        ]
+        self._recorded = list(_slots(self.states, RECORDED))
+        self._replays = [f.metadata.get("replay") for _, f in _fields(self.states) if f.metadata["kind"] in RECORDED]
         self._positional = [
             (o, f.name, f.metadata["axis"], f.metadata["every"])
             for o, f in _fields(self.states)
@@ -228,7 +234,7 @@ class Cache:
             setattr(obj, name, a)
 
     def kept_arrays(self) -> list[mx.array]:
-        """What a snapshot keeps: recurrent and ring fields."""
+        """What a snapshot keeps: recurrent, ring and tail fields."""
         return [getattr(obj, name) for obj, name in self._kept]
 
     def set_kept_arrays(self, arrays) -> None:
@@ -242,7 +248,7 @@ class Cache:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Position plus recurrent and ring state; positional buffers are left out so steps write them in place."""
+    """Position plus recurrent, ring and tail state; positional buffers are left out so steps write them in place."""
 
     position: int
     arrays: tuple = field(repr=False)
@@ -372,7 +378,7 @@ class Runtime:
         rowwise = getattr(self.options, "exact_short_calls", False) and 1 < S <= max(self.compiled_lengths)
         mark, row_mark, hid_mark = _KEEPING.set(keep_steps), _ROWWISE.set(rowwise), _HIDDEN.set(with_hidden)
         replay_mark = _REPLAYING.set(on("replay-state"))
-        before = cache.kept_arrays() if keep_steps else []
+        before = [getattr(obj, name) for obj, name in cache._recorded] if keep_steps else []
         last_mark = _LAST_LOGITS.set(False)  # off while a compiled step traces, or the cut is baked in
         try:
             if (
@@ -467,7 +473,8 @@ class Runtime:
             raise ValueError(f"can keep 1 to {S} tokens, not {n}")
         if n == S:
             return
-        cache.set_kept_arrays(self._after(cache, steps, n))
+        for (obj, name), a in zip(cache._recorded, self._after(cache, steps, n), strict=True):
+            setattr(obj, name, a)
         cache.position = start + n
         cache.restores.append(cache.position)
 
@@ -488,7 +495,7 @@ class Runtime:
         return [s[n - 1] if r is None else r for s, r in zip(steps, replayed)]
 
     def snapshot(self, cache: Cache) -> Snapshot:
-        """The cache's position and the recurrent and ring state at it."""
+        """The cache's position and the recurrent, ring and tail state at it."""
         return Snapshot(cache.position, tuple(cache.kept_arrays()), len(cache.restores))
 
     def restore(self, cache: Cache, snapshot: Snapshot) -> None:

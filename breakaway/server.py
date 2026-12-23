@@ -32,7 +32,7 @@ from breakaway.switches import on
 MAX_BODY = 32 * 1024 * 1024  # the Messages API's own request size limit
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 HELD_CAP = 114688  # cache rows across all slots: 112K keeps two full slots under MLX's memory limit on a 48 GB Mac
-BIGGER_HELD_CAP = 163840  # a full 128K conversation beside a 32K one, 1.3 GB more than HELD_CAP
+BIGGER_HELD_CAP = 163840  # a full 128K conversation beside a 32K one, 1.2 GB more than HELD_CAP
 
 
 # ---- the worker ---------------------------------------------------------------------------

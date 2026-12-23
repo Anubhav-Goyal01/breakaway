@@ -29,6 +29,7 @@ from breakaway.speculative import (
 )
 from breakaway.switches import on
 
+from .conftest import kept_arrays
 from .test_ngram import _TINY_DEFAULTS, VOCAB_SIZE
 
 
@@ -442,6 +443,37 @@ def _feed(model, cache, ids, start, after=lambda: None):
     return out
 
 
+def _keep_every_index_key(cache):
+    """Room for every position's raw index key, which a ring as long as the cache holds at its own row."""
+    if on("indexer-ring"):
+        for st in _attention_states(cache):
+            B, _, D = st.index_keys.shape
+            st.index_keys = mx.zeros((B, cache.max_len, D), dtype=st.index_keys.dtype)
+
+
+@pytest.mark.skipif(not on("indexer-ring"), reason="every position's raw index key is kept")
+def test_the_last_raw_index_keys_make_the_same_blocks_as_all_of_them():
+    """Short calls with rewinds, a snapshot inside a block restored after another continuation went round the ring, and a
+    prompt piece longer than the ring: logits and block keys are the same bit for bit."""
+    model = _random_tiny()
+    ids = [5 + i * 7 % 90 for i in range(150)]
+    runs = []
+    for every in (False, True):
+        cache = model.make_cache(256)
+        if every:
+            _keep_every_index_key(cache)
+        out = [model.forward(mx.array([ids[:7]]), cache), *_feed(model, cache, ids[:70], 7)]
+        snapshot = model.snapshot(cache)
+        _feed(model, cache, ids[:70] + [9] * 40, 70)
+        model.restore(cache, snapshot)
+        out += [model.forward(mx.array([ids[70:113]]), cache), *_feed(model, cache, ids, 113)]
+        (st,) = _attention_states(cache)
+        assert st.index_keys.shape[1] == (256 if every else 32)
+        runs.append([*out, st.block_keys[:, :37]])
+    for got, want in zip(*runs, strict=True):
+        assert mx.array_equal(got, want).item()
+
+
 def test_block_keys_hold_one_row_per_block_however_the_prompt_is_fed():
     """A quarter of the rows, row b holding block b's key once the block is complete: the pooled, normed and rotated
     mean of its 4 index keys. Fed as one prefill, or as a prefill piece and then short calls (compiled past the
@@ -451,6 +483,8 @@ def test_block_keys_hold_one_row_per_block_however_the_prompt_is_fed():
     model = _random_tiny()
     ids = [5 + i % 50 for i in range(150)]
     whole, parts = model.make_cache(256), model.make_cache(256)
+    for cache in (whole, parts):
+        _keep_every_index_key(cache)
     model.forward(mx.array([ids]), whole)
     model.forward(mx.array([ids[:7]]), parts)
     _feed(model, parts, ids, 7)
@@ -767,7 +801,7 @@ def _held(cache, head_cache, pending, *unpack):
     """All that later tokens read: recurrent state, the rows up to each position (of blocks, the complete ones) and
     the head's pending row."""
     rows = [a for c in (cache, head_cache) for a in _rows(c, c.position, *unpack)]
-    return [*map(_numpy, [*cache.kept_arrays(), *head_cache.kept_arrays()]), *rows, _numpy(pending)]
+    return [*map(_numpy, [*kept_arrays(cache), *kept_arrays(head_cache)]), *rows, _numpy(pending)]
 
 
 def _unpacker(filled):

@@ -10,6 +10,7 @@ import pytest
 
 from breakaway.engine import prefill
 
+from .conftest import kept_arrays
 from .reference import DATA, eval_ids, floor_dir
 
 
@@ -76,7 +77,7 @@ def test_keep_equals_one_token_calls(exact, ids, start, S, n):
     for t in ids[start : start + n]:
         mx.eval(exact.forward(mx.array([[t]]), b))
     assert a.position == b.position == start + n
-    for x, y in zip(a.kept_arrays(), b.kept_arrays()):
+    for x, y in zip(kept_arrays(a), kept_arrays(b), strict=True):
         assert mx.array_equal(x, y).item()
     nxt = ids[start + n]
     x, y = exact.forward(mx.array([[nxt]]), a), exact.forward(mx.array([[nxt]]), b)
