@@ -1,5 +1,8 @@
 """Hash constants for Qwen4's n-gram embedding tables: prime row counts and splitmix64 multipliers."""
 
+# The constants, and how rows and multipliers follow from them, are adapted, with changes, from Qwen4's original code,
+# Copyright Alibaba Cloud, Apache-2.0 (LICENSES/Apache-2.0.txt). The rest is MIT.
+
 import math
 
 MASK64 = (1 << 64) - 1

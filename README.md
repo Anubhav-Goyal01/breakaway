@@ -23,33 +23,33 @@ and `serve` and `claude` pick its settings:
 | 36 GB | 4-bit | 34.5 GB | 70 GB | about 28 GB | 64K tokens | 6,144 tokens |
 | 32 GB | 3-bit | about 29 GB | 60 GB | about 20 GB | 64K tokens | 6,144 tokens |
 | 24 GB | 2-bit | about 25 GB | 52 GB | about 16 GB | 64K tokens | 2,048 tokens |
-| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 9.5 GB | 64K tokens | 2,048 tokens |
+| 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 10 GB | 64K tokens | 2,048 tokens |
 
 **16 GB support is new. It is slow and hasn't been tested much yet.**
 
-We tested it on a 48 GB Mac with the GPU memory limited to what a 16 GB Mac allows. It wrote about 21
-tokens per second there. We expect 9 to 12 on a base M4 with 16 GB, but we haven't tried it on a real
-one.
+We have never run it on a real 16 GB Mac. We tested it on a 48 GB M5 Pro with the 16 GB settings. In one
+short Claude Code turn there it wrote 30 to 36 tokens per second. A base M4 will be much slower, because
+its GPU and its SSD are slower.
 
 Claude Code sometimes starts subagents to help with a task. These can take more than 20 minutes on
-this setup and may not finish. We stopped one after 20 minutes, and we haven't completed a full
-coding session yet.
+this setup and may not finish. With an earlier version we stopped one after 20 minutes, and we haven't
+completed a full coding session yet.
 
 The 2-bit model is too big for a 16 GB Mac's GPU memory, so breakaway reads part of it from the SSD
 while it runs. We expect the first reply of a session to take about a minute on a base M4. Later
-replies also start more slowly than on bigger Macs. The model used up to about 9.5 GB of GPU memory
-in our test, so close your other apps first.
+replies also start more slowly than on bigger Macs. The model uses up to about 10 GB of GPU memory, so
+close your other apps first.
 
 The memory column comes from the 48 GB Mac, and not the same way for every row. For 48 GB it is what
 macOS counts for the server on a 32K-token prompt. For 24 and 32 GB it is the GPU memory in use at
-its peak on a prompt that fills the context. For 16 GB it is that peak on a 63,529-token prompt.
-For 36 GB it is an estimate from an earlier session.
+its peak on a prompt that fills the context. For 16 GB it is that peak on a 63,529-token prompt in an earlier
+version, plus what this version added in a second test. For 36 GB it is an estimate from an earlier
+session.
 
 The setups below 48 GB were tested on a 48 GB Mac. For 24 and 32 GB, the memory was measured against
-what a Mac of that size lets the GPU use, and each was run in a Claude Code session. For 16 GB only
-the GPU memory was limited, not the rest of the Mac's memory. On a 20,000-token prompt, the first 64
-tokens it wrote were the same as with the whole model held in memory. In a 32-minute Claude Code
-session it finished two coding steps and wrote 14 to 24 tokens per second.
+what a Mac of that size lets the GPU use, and each was run in a Claude Code session. For 16 GB, an
+earlier version ran with only the GPU memory limited, not the rest of the Mac's memory. In a 32-minute
+Claude Code session it finished two coding steps.
 
 On a 24 GB Mac the 2-bit model is slower and writes longer replies, so turns that use subagents take
 a while. This is an early release, tested on one Mac: an M5 Pro with 48 GB, on macOS 27.2.
@@ -75,8 +75,14 @@ Qwen4-35B-A3B has 35B parameters but uses only about 3B of them for each token, 
 its size. breakaway has its own GPU kernels for the model's layers. By default it also uses the
 model's MTP head, a small extra layer that ships with the model, to guess the next token. The full
 model checks the guess in the same pass as its own next token, so each right guess adds a token for
-part of the cost of a step. This is speculative decoding. The server also keeps the last two
-conversations cached, so a follow-up request only processes what is new.
+part of the cost of a step. This is speculative decoding. When the model repeats text that is already in
+the conversation, such as code it is editing, breakaway guesses the next tokens by copying them from there
+instead. It doesn't do this on 16 GB Macs.
+
+The server also keeps the last two conversations cached, so a follow-up request only processes what is
+new. On 16, 24 and 32 GB Macs there is memory for one. When a subagent takes its place, breakaway saves
+the first conversation to disk and reads it back when it continues. See
+[What it saves on disk](https://github.com/Anubhav-Goyal01/breakaway#what-it-saves-on-disk).
 
 The 4-bit model takes about 34 GB of disk. About 11.5 GB of that is the model's n-gram tables, which
 stay on disk and are read as needed, so about 24 GB is loaded into memory. With the context cache and
@@ -85,9 +91,8 @@ working memory, macOS counts about 30 GB for the server while it serves a 32K-to
 On a 16 GB Mac, macOS gives the GPU less memory than the 2-bit model needs. Most of the model is its
 expert layers, about 10 GB in the 2-bit file, and each token uses only a few of them. breakaway
 keeps a fixed share of them in memory and reads the others from the SSD when a token needs them. It
-is the same model and the same weights; nothing is approximated. A long prompt uses nearly all of
-them, so each one reads through the expert layers on the SSD, a layer at a time. Speculative
-decoding is off on 16 GB Macs.
+is the same model and the same weights. A long prompt uses nearly all of them, so each one reads through
+the expert layers on the SSD, a layer at a time.
 
 ## Install
 
@@ -214,7 +219,7 @@ and pass `--host`; clients then send the key as their API key. See [SECURITY.md]
 
 The options you are most likely to change (`breakaway serve --help` lists all of them):
 
-- `--no-mtp` runs without speculative decoding.
+- `--no-mtp` runs without speculative decoding. It turns off all guessing, so replies are slower.
 - `--max-len` sets the context length in tokens (default 65,536). A longer context uses more memory,
   and on a 48 GB Mac it can make macOS swap.
 - `--tables auto|file|resident` sets where the n-gram tables live. `file`, which `auto` picks on a
@@ -224,21 +229,55 @@ The options you are most likely to change (`breakaway serve --help` lists all of
   model, its caches and a 4 GB margin fit in GPU memory, which should mean 64 GB of RAM or more.
   That hasn't been tested on a 64 GB Mac yet.
 - `--expert-slots` sets how many experts each layer keeps in memory. The rest are read from the
-  model file as tokens need them, and speculative decoding is off. The default, 0, keeps them all
-  in memory. `breakaway serve` sets it on 16 GB Macs.
+  model file as tokens need them. The default, 0, keeps them all in memory. `breakaway serve` sets it
+  on 16 GB Macs.
 
 </details>
+
+## What it saves on disk
+
+breakaway keeps two kinds of data on disk, besides the model, so that it reads less text again.
+
+**Claude Code's tools.** Every session starts with the descriptions of the tools Claude Code can use. After
+reading them once, breakaway saves the result in `~/.breakaway/tools.cache`, so the first request after a
+restart starts sooner. The file includes the descriptions of any MCP servers you have connected. It was
+about 450 MB in our test and can't grow past about 1.1 GB. It stays there until breakaway replaces it or
+you delete it.
+
+**Paused conversations, on 16, 24 and 32 GB Macs.** These go in `~/.breakaway/park` and take up to about
+8.6 GB in total. A server you start with `--slots 1` does this on any Mac. You won't see any files in that
+folder, because breakaway creates them without a name. macOS deletes them when breakaway stops, even if
+it crashes.
+
+Neither is encrypted. Other normal user accounts on the Mac can't open them. breakaway stops saving when
+less than about 5.4 GB of disk is free.
+
+To turn them off, set `BREAKAWAY_OFF` when you start breakaway. The first line turns off both, and the
+other two turn off one each:
+
+```sh
+BREAKAWAY_OFF=park,tools-on-disk breakaway claude
+BREAKAWAY_OFF=park breakaway claude
+BREAKAWAY_OFF=tools-on-disk breakaway claude
+```
+
+It works with `breakaway serve` too. If the server is already running, run `breakaway stop` first. A saved
+tools file stays on disk until you delete it:
+
+```sh
+rm ~/.breakaway/tools.cache
+```
 
 ## Speed
 
 <details>
 <summary>All the numbers, and how they were measured</summary>
 
-Measured on 16 December 2026 on an M5 Pro with 48 GB, macOS 27.2. Each engine ran through its own
-server with thinking off, on a prompt that asks for a summary of a long text, about 2,650 and 32,560
-tokens long, writing up to 500 tokens. Agent work with thinking on wasn't timed this way. The
-engines took turns, with a 20-second rest before each request, after a warm-up round that isn't
-counted.
+Measured on 16 December 2026 with breakaway 0.1.0, on an M5 Pro with 48 GB, macOS 27.2. These numbers
+haven't been measured again for 0.1.8. Each engine ran through its own server with thinking off, on a
+prompt that asks for a summary of a long text, about 2,650 and 32,560 tokens long, writing up to 500
+tokens. Agent work with thinking on wasn't timed this way. The engines took turns, with a 20-second rest
+before each request, after a warm-up round that isn't counted.
 
 Each table comes from its own run, with its own breakaway row. Each number is the median of 6
 requests in the first table and 3 in the others. breakaway's own numbers moved by up to 8% (tokens
@@ -322,8 +361,11 @@ on in its model settings.
 - On agent tasks the model sometimes thinks for 10,000 tokens or more. By default the server ends
   thinking after 6,144 tokens, or 2,048 on 16 and 24 GB Macs. Change that with `--think-budget`
   (0 turns the limit off).
-- At 32K tokens of context, greedy output with speculative decoding can differ from greedy output
-  without it. The two paths round differently, so a near tie between two tokens can go either way.
+- Greedy output with speculative decoding can differ from greedy output without it. The two paths round
+  differently, so a near tie between two tokens can go either way. We have seen this at 32K tokens of
+  context, and with the 16 GB settings.
+- After a paused conversation is read back from disk, the next reply can differ from the one you'd get if
+  breakaway read the conversation again. We have seen this with the 16 and 24 GB settings.
 - Five quality tests in `tests/test_quality.py` are marked as expected failures. In each, the
   output agrees closely with mlx-lm's, but the perplexity gap is over its limit. They cover prompts
   read in pieces, short context, and speculative decoding at 8K and 64K tokens.
@@ -393,9 +435,9 @@ Tests, benchmarks and how to add a model are in [docs/development.md](https://gi
   kernels are ported from it, the checkpoint preparation follows its loader, and the tests compare
   against it.
 - [oMLX](https://github.com/jundot/omlx) (Apache-2.0): the expert layers' prompt kernel on M5 chips
-  is ported from oMLX's sorted matmul and keeps its Apache-2.0 license. Much of the other kernel work
-  started from reading oMLX's Qwen4 code, and `NOTICE` names each idea taken from it. Apart from that
-  one kernel, no oMLX code is included.
+  is ported from oMLX's sorted matmul, and copying guesses from the conversation is ported from its
+  `context_copy.py`. Both keep its Apache-2.0 license. Much of the other kernel work started from reading
+  oMLX's Qwen4 code, and `NOTICE` names each idea taken from it. No other oMLX code is included.
 - [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0): the model, its MTP head
   and its chat template. [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit) made the
   4-bit MLX file, and [Thuul](https://huggingface.co/Thuul) the 3-bit and 2-bit files that smaller
@@ -417,8 +459,15 @@ Tests, benchmarks and how to add a model are in [docs/development.md](https://gi
 
 ## License
 
-MIT, see `LICENSE`, except `breakaway/kernels/moe_sorted.py`, which is Apache-2.0 (see `NOTICE` and
-`LICENSES/Apache-2.0.txt`). `NOTICE` lists the code this project reproduces from others.
+MIT, see `LICENSE`, except for code that comes from Apache-2.0 projects:
+
+- `breakaway/kernels/moe_sorted.py` and `breakaway/copy_drafts.py` are ported from oMLX and are under
+  Apache-2.0.
+- `breakaway/chat.py` and `breakaway/models/qwen4/ngram.py` contain code adapted from Qwen's, and `chat.py`
+  also from transformers. Those parts are under Apache-2.0.
+
+The license text is in `LICENSES/Apache-2.0.txt`. `NOTICE` lists all the code this project reproduces from
+others.
 
 The model weights are not part of this repository and are under their own license (Apache-2.0).
 breakaway is an independent project and is not affiliated with Apple, Anthropic, Qwen or Unsloth.

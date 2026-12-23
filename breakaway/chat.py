@@ -1,5 +1,8 @@
 """Chat prompts as token ids, rendered as transformers renders the model's chat template."""
 
+# Adapted, with changes, from Apache-2.0 code (LICENSES/Apache-2.0.txt): _Generation and _environment from transformers'
+# utils/chat_template_utils.py; ChatFormat's encoding from encoding_qwen4.py, Copyright Alibaba Cloud. The rest is MIT.
+
 import json
 import re
 from pathlib import Path

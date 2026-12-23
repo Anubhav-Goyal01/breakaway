@@ -16,6 +16,13 @@ The server refuses to listen beyond this machine without one. Clients then send 
 `x-api-key` or `Authorization: Bearer`. The connection is plain HTTP, so use it only on a network
 you trust, or behind a proxy that adds TLS.
 
+## What it keeps on disk
+
+breakaway saves Claude Code's tool descriptions in `~/.breakaway/tools.cache` and, on 16, 24 and 32 GB Macs,
+paused conversations in `~/.breakaway/park`. A server started with `--slots 1` saves those on any Mac. Neither
+is encrypted. Other normal user accounts on the Mac can't open them. The README says how long they stay and
+how to turn them off.
+
 ## In scope
 
 - A way to use the server without the key when one is set, or from a web page when none is set.
