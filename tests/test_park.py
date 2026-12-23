@@ -529,20 +529,42 @@ def test_rows_a_smaller_slot_gives_back_are_parked_first(tiny, tmp_path):
         del m.grow_by
 
 
-@pytest.mark.parametrize("n", [8, 600], ids=["short reply", "long reply"])
-def test_parking_never_copies_the_cache(zeros, tmp_path, n):
-    """Writing parked rows reads them through small evaluated pieces between rounds, never while a round is built
-    and unfilled: no reference to the cache's buffers outlives a write, so MLX keeps updating them in place. A long
-    reply writes parked rows ahead of itself many times, after rounds whose guesses were all accepted."""
+def _rise(zeros, folder, n, held=0):
+    """How far memory rises over a request that cuts back a conversation, parked if there is a folder, as a share of
+    the caches' size. held: references kept to that many cache buffers, whose next write has to copy them."""
     a = _ids(zeros, 1500, 1)
-    engine = _engine(zeros, tmp_path, max_len=65536)
+    engine = _engine(zeros, folder, max_len=65536)
     _run(engine, a)
     for cache, part in ((engine.cache, engine.model), (engine.head_cache, engine.head)):
         part.grow(cache, 65536)
     mx.eval(engine.cache.arrays(), engine.head_cache.arrays())
     size = engine.cache.nbytes + engine.head_cache.nbytes
+    fields = [getattr(p[0], p[1]) for c in (engine.cache, engine.head_cache) for p in c._positional]
+    keep = fields[:held]
+    del fields
     mx.reset_peak_memory()
     before = mx.get_active_memory()
     _run(engine, a[:64] + _ids(zeros, 136, 2), n=n)
-    assert engine.park.stats["written"] > 0
-    assert mx.get_peak_memory() - before < size / 2
+    rise = mx.get_peak_memory() - before
+    del keep
+    assert folder is None or engine.park.stats["written"] > 0
+    return rise / size
+
+
+PARKING_RISE = 1 / 8  # of the caches: runs differ by up to 1/22, and copying the main cache's keys adds 2/9
+
+
+@pytest.mark.parametrize("n", [8, 600], ids=["short reply", "long reply"])
+def test_parking_never_copies_the_cache(zeros, tmp_path, n):
+    """Writing parked rows reads them through small evaluated pieces between rounds, never while a round is built
+    and unfilled: no reference to the cache's buffers outlives a write, so parking adds no copy of them to what the
+    same request takes without it. A long reply writes parked rows ahead of itself many times, after rounds whose
+    guesses were all accepted."""
+    without = _rise(zeros, None, n)
+    assert _rise(zeros, tmp_path, n) - without < PARKING_RISE
+
+
+@pytest.mark.parametrize("held", [1, 6], ids=["one buffer", "every buffer"])
+def test_the_parking_check_sees_a_copied_buffer(zeros, tmp_path, held):
+    without = _rise(zeros, None, 8)
+    assert _rise(zeros, tmp_path, 8, held) - without > PARKING_RISE

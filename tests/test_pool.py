@@ -39,8 +39,14 @@ def checkpoint(tmp_path_factory):
     text = {**TINY, "rope_parameters": {"rope_theta": TINY["rope_theta"], "partial_rotary_factor": 0.25}}
     quant = {"group_size": TINY["group_size"], "bits": TINY["bits"]}
     (path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "quantization": quant, **text}))
+    weights = random_weights(build(Qwen4Config(**TINY)))
+    mx.save_safetensors(str(path / "model-00001-of-00001.safetensors"), weights)
+    return path
+
+
+def random_weights(model, prefix: str = "") -> dict:
     rng, weights = np.random.default_rng(7), {}
-    for name, p in tree_flatten(build(Qwen4Config(**TINY)).parameters()):
+    for name, p in tree_flatten(model.parameters()):
         if p.dtype == mx.uint32:
             weights[name] = mx.array(rng.integers(0, 2**32, p.shape, dtype=np.uint32))
             continue
@@ -51,8 +57,7 @@ def checkpoint(tmp_path_factory):
         else:
             a = 0.2 * rng.normal(size=p.shape)
         weights[name] = mx.array(a.astype(np.float32)).astype(p.dtype)
-    mx.save_safetensors(str(path / "model-00001-of-00001.safetensors"), weights)
-    return path
+    return {prefix + name: a for name, a in weights.items()}
 
 
 def resident(path):
@@ -100,7 +105,6 @@ def test_slots_hold_the_files_rows_and_the_least_recent_goes_first(checkpoint):
 def test_a_pass_reads_only_the_experts_the_slots_lack(checkpoint, monkeypatch):
     p, read, offsets = pooled(checkpoint)._pools[1], pool._read, []
     p.ensure(np.array([5, 9, 7, 1]))
-    monkeypatch.setattr(pool, "on", lambda name: True)
     monkeypatch.setattr(pool, "_read", lambda job: (offsets.append(job[1]), read(job)))
     full = p.whole()
     for key, (_, offset, stride) in p.source.items():
@@ -119,7 +123,6 @@ def test_a_pass_leaves_the_last_tokens_experts_in_the_slots(checkpoint, monkeypa
         routed[self.li] = np.concatenate([np.array(idx)[0] for idx in full.picks])
         warm(self, full)
 
-    monkeypatch.setattr(pool, "on", lambda name: True)
     monkeypatch.setattr(pool.LayerPool, "warm", recording)
     prefill(model, mx.array([tokens(2 * CHUNK + 2, seed=8)]), model.make_cache(512), CHUNK)
     for p in model._pools:
@@ -358,16 +361,21 @@ def test_the_pool_refuses_what_it_cannot_serve(checkpoint):
         mx.eval(ours.forward(mx.array([tokens(4)]), ours.make_cache(512)))
 
 
-def test_the_server_leaves_the_draft_head_out(checkpoint, monkeypatch):
-    """The head checks its guesses in calls of several tokens, which pooled experts refuse."""
+@pytest.mark.parametrize("drafting", [True, False], ids=["draft head", "no draft head"])
+def test_the_server_answers_from_pooled_experts(checkpoint, monkeypatch, tmp_path, drafting):
+    """With a draft head, a round's call has the next token and depth guesses, and the slots must hold the experts of
+    all of them."""
     from types import SimpleNamespace
 
     from breakaway import prefix_cache
+    from breakaway.models.qwen4.mtp import Qwen4MTP
 
     monkeypatch.setattr(mx, "set_wired_limit", lambda n: 0)
+    mtp = tmp_path / "model-mtp.safetensors"
+    mx.save_safetensors(str(mtp), random_weights(Qwen4MTP(build(Qwen4Config(**TINY))), "mtp."))
     args = SimpleNamespace(
         model_dir=str(checkpoint),
-        mtp=str(checkpoint / "model-mtp.safetensors"),
+        mtp=str(mtp) if drafting else None,
         expert_slots=SLOTS,
         tables="auto",
         cache_limit_gb=0.5,
@@ -383,7 +391,12 @@ def test_the_server_leaves_the_draft_head_out(checkpoint, monkeypatch):
         route_after=0,
         log_divergence=False,
     )
+    if drafting:
+        with pytest.raises(ValueError, match="expert_slots: 12 to 15, not 6"):
+            prefix_cache.load_engine(args)
+        args.expert_slots = 12
     engine = prefix_cache.load_engine(args)
-    assert engine.head is None and engine.model.layer_major and engine.model.gathers_on_host
+    assert (engine.head is not None) == drafting and engine.model.options.expert_rows == (3 if drafting else 1)
+    assert engine.model.layer_major and engine.model.gathers_on_host
     stream, _ = engine.start(tokens(100, seed=6), 6, None, 0)
     assert len(list(stream)) == 6
