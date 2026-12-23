@@ -23,6 +23,7 @@ STATE = Path.home() / ".breakaway"
 MODEL_DIR = Path(os.environ.get("BREAKAWAY_MODEL_DIR", STATE / "qwen4"))
 REPO = "Anubhav-Goyal01/breakaway"
 ISSUES = f"https://github.com/{REPO}/issues/new"
+DISCUSSIONS = f"https://github.com/{REPO}/discussions"
 # Small Macs: one conversation at a time, the n-gram tables read from the file, two prompt snapshots, a draft lm_head
 # of only the likeliest tokens (75 MB; whole, it would take 290 MB more) and few freed buffers kept.
 DRAFT_HEAD = ("4", "--draft-lm-head-rows", "short") if on("small-draft-head") else ("0",)
@@ -507,7 +508,7 @@ def doctor(args) -> None:
     if system == "Darwin":
         chip = subprocess.run([SYSCTL, "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
         mac = f"{chip.strip()}, {memory:.0f} GB, macOS {platform.mac_ver()[0]}"
-    else:  # doctor is what a refused machine is told to run, so it must work there too
+    else:  # doctor must work on a refused machine too
         mac = f"{system} on {arch}"
     disk = shutil.disk_usage(args.model_dir if args.model_dir.exists() else Path.home()).free / 1e9
     files = ["config.json", "model.safetensors.index.json", "model-mtp.safetensors", "tokenizer.json"]
@@ -577,7 +578,7 @@ def main(argv=None) -> None:
     if args.command in ("setup", "serve", "claude"):
         error, warning = machine_check(*machine())
         if error:
-            sys.exit(f"{error}\n\n{report()}")
+            sys.exit(f"{error}\n\nTo ask a question, open {DISCUSSIONS}")
         if warning:
             print(warning, file=sys.stderr)
     {

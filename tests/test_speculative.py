@@ -538,6 +538,11 @@ def test_a_restore_after_another_continuation_matches_a_straight_feed():
         assert mx.array_equal(a.keys[:, :, :160], b.keys[:, :, :160]).item()
 
 
+def _rounded(x):
+    """Rows as an 8-bit cache gives them back."""
+    return mx.dequantize(*mx.quantize(x, group_size=64, bits=8), 64, 8)
+
+
 def test_a_kept_8_bit_row_unpacks_to_mlx_dequantize_of_its_values():
     from breakaway.models.qwen4.config import Qwen4Config
     from breakaway.models.qwen4.model import Attention
@@ -548,16 +553,39 @@ def test_a_kept_8_bit_row_unpacks_to_mlx_dequantize_of_its_values():
     x = (mx.random.normal((1, 1, 5, 64)) * 3).astype(mx.bfloat16)
     rows = att._pack(x)
     assert rows.dtype == mx.uint32 and rows.shape == (1, 1, 5, 64 * 8 // 32 + 64 // 64)
-    assert mx.array_equal(att._unpack(rows), mx.dequantize(*mx.quantize(x, group_size=64, bits=8), 64, 8)).item()
+    assert mx.array_equal(att._unpack(rows), _rounded(x)).item()
     with pytest.raises(ValueError, match="kv_bits 4"):
         Attention(Qwen4Config(**_TINY_DEFAULTS), use_kernels=False, kv_bits=4)
+
+
+def test_a_prompt_call_attends_over_the_rows_an_8_bit_cache_keeps(monkeypatch):
+    """Two prompt calls: the second gives MLX's attention all 16 rows, each the rounded row of a bfloat16 cache."""
+    read, attend = [], mx.fast.scaled_dot_product_attention
+
+    def record(q, k, v, **kwargs):
+        read.append((k, v))
+        return attend(q, k, v, **kwargs)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", record)
+    for bits in (0, 8):
+        model = _random_tiny(kv_bits=bits)
+        cache = model.make_cache(64)
+        for ids in (range(5, 12), range(12, 21)):
+            model.forward(mx.array([list(ids)]), cache)
+        if not bits:
+            (full,) = _attention_states(cache)
+    assert len(read) == 4
+    for got, rows in zip(read[-1], (full.keys, full.values), strict=True):
+        assert mx.array_equal(got, _rounded(rows[:, :, :16])).item()
 
 
 def test_an_8_bit_cache_keeps_packed_rows_and_about_the_same_logits():
     """Prompt path, then compiled short calls with rewinds, at 8 bits against bfloat16 with the same weights. The
     model's own quality at 8 bits is measured on the real weights, not here."""
+    from breakaway.models.qwen4.model import Attention
+
     ids = [5 + i % 50 for i in range(110)]
-    logits = {}
+    logits, kept = {}, {}
     for bits in (0, 8):
         model = _random_tiny(kv_bits=bits)
         cache = model.make_cache(256)
@@ -565,6 +593,11 @@ def test_an_8_bit_cache_keeps_packed_rows_and_about_the_same_logits():
         logits[bits] = mx.concatenate([first, *_feed(model, cache, ids, 7)], axis=1).astype(mx.float32)
         (st,) = _attention_states(cache)
         assert (st.keys.dtype, st.keys.shape[-1]) == ((mx.uint32, 17) if bits else (mx.bfloat16, 64))
+        (att,) = [m for _, m in model.named_modules() if isinstance(m, Attention)]
+        kept[bits] = [att._unpack(rows[:, :, : len(ids)]) for rows in (st.keys, st.values)]
+    # The only attention layer is the last layer, so both models give it the same input and keep the same rows.
+    for full, packed in zip(kept[0], kept[8], strict=True):
+        assert mx.array_equal(packed, _rounded(full)).item()
     flips = np.flatnonzero(np.array(logits[0].argmax(-1) != logits[8].argmax(-1)))
     # In float64: a sum of about 248,000 float32 terms has a rounding error of its own.
     full, packed = (np.array(logits[b][0]).astype(np.float64) for b in (0, 8))

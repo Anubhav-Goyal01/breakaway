@@ -12,17 +12,31 @@ uv run breakaway setup
 
 ```sh
 uv sync --group dev
-BREAKAWAY_QWEN4=~/.breakaway/qwen4 BREAKAWAY_QWEN4_MTP=~/.breakaway/qwen4/model-mtp.safetensors uv run pytest
+export BREAKAWAY_QWEN4=~/.breakaway/qwen4
+export BREAKAWAY_QWEN4_MTP=~/.breakaway/qwen4/model-mtp.safetensors
+uv run pytest tests/test_twin.py
+uv run pytest tests/test_host_gather.py
+uv run pytest tests/test_kernels.py
+uv run pytest tests/test_load.py
+uv run pytest tests/test_quality.py
+uv run pytest --ignore=tests/test_kernels.py --ignore=tests/test_twin.py \
+  --ignore=tests/test_host_gather.py --ignore=tests/test_load.py --ignore=tests/test_quality.py
 ```
 
 Tests that need the model or the MTP head are skipped when these variables are not set. The tests
 compare breakaway against [mlx-lm](https://github.com/ml-explore/mlx-lm) at the commit pinned in
-`pyproject.toml`. The model tests load mlx-lm and breakaway on one copy of the weights, about 34 GB,
-and store about 4 GB of reference outputs in `~/.cache/breakaway/reference`. They were run on a
-48 GB Mac.
+`pyproject.toml`. They were run on a 48 GB Mac.
 
-CI runs six model-free test files on Linux with `BREAKAWAY_DEVICE=cpu` (see
-`.github/workflows/ci.yml`). The other files need a Mac GPU.
+The tests take six runs because of memory. Each of the first four files loads mlx-lm and breakaway on
+one copy of the weights. The two models need about 34 GB and the tests need more on top, so each file
+gets its own process. The last run loads breakaway alone, as the server does, with the n-gram tables
+read from the file. `test_quality.py` also loads breakaway alone if `~/.cache/breakaway/reference`
+holds mlx-lm's outputs for your model file, about 4 GB written by `tools/freeze_reference.py`.
+Otherwise it loads both and computes those outputs again.
+
+CI runs eight test files on Linux with `BREAKAWAY_DEVICE=cpu` (see `.github/workflows/ci.yml`).
+Seven need no model. The eighth, `test_server.py`, runs with only the model's tokenizer and config,
+and its tests that need the weights are skipped. Run the other files on a Mac.
 
 - `test_quality.py` is the main correctness check. It runs a fixed text through both engines and
   compares the chosen tokens, perplexity and KL divergence at every position. The limits come from

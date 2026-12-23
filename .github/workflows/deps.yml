@@ -39,11 +39,14 @@ jobs:
         run: uv pip install --upgrade "mlx[cpu]"
       # Which versions this run tested, so a failure names the one that moved.
       - run: uv pip list
-      - run: >-
-          uv run --no-sync python -c "from huggingface_hub import snapshot_download;
-          from breakaway.prepare import SOURCES, TOKENIZER;
-          repo, revision = SOURCES[4];
-          snapshot_download(repo, revision=revision, allow_patterns=[*TOKENIZER, 'config.json'], local_dir='tokenizer')"
+      # Every pinned model revision must still download. A folder each: the hub returns a filled one when a repo is gone.
+      - run: |
+          uv run --no-sync python -c "
+          from huggingface_hub import snapshot_download
+          from breakaway.prepare import SOURCES, TOKENIZER
+          for bits, (repo, revision) in SOURCES.items():
+              files = [*TOKENIZER, 'config.json']
+              snapshot_download(repo, revision=revision, allow_patterns=files, local_dir=f'tokenizer-{bits}')"
       - run: >-
           uv run --no-sync pytest -q tests/test_runtime.py tests/test_tables.py tests/test_ngram.py tests/test_indexer.py
           tests/test_load.py tests/test_cli.py tests/test_speculative.py
@@ -52,4 +55,4 @@ jobs:
       - run: uv run --no-sync pytest -q tests/test_server.py
         env:
           BREAKAWAY_DEVICE: cpu
-          BREAKAWAY_QWEN4: tokenizer
+          BREAKAWAY_QWEN4: tokenizer-4

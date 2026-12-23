@@ -19,8 +19,8 @@ and `serve` and `claude` pick its settings:
 
 | Mac memory | Model | Download | Free disk for setup | Memory it uses | Context length | Thinking limit |
 |---|---|---|---|---|---|---|
-| 48 GB and up | 4-bit | 34.5 GB | 68 GB | about 30 GB | 128K tokens | 6,144 tokens |
-| 36 GB | 4-bit | 34.5 GB | 68 GB | about 28 GB | 64K tokens | 6,144 tokens |
+| 48 GB and up | 4-bit | 34.5 GB | 70 GB | about 30 GB | 128K tokens | 6,144 tokens |
+| 36 GB | 4-bit | 34.5 GB | 70 GB | about 28 GB | 64K tokens | 6,144 tokens |
 | 32 GB | 3-bit | about 29 GB | 60 GB | about 20 GB | 64K tokens | 6,144 tokens |
 | 24 GB | 2-bit | about 25 GB | 52 GB | about 16 GB | 64K tokens | 2,048 tokens |
 | 16 GB | 2-bit, partly read from the SSD | about 25 GB | 52 GB | about 9.5 GB | 64K tokens | 2,048 tokens |
@@ -93,9 +93,10 @@ decoding is off on 16 GB Macs.
 
 You need [uv](https://docs.astral.sh/uv/), which installs a suitable Python for breakaway if you
 don't have one, and [Claude Code](https://code.claude.com) for `breakaway claude`. `pipx install
-breakaway` works too, with Python 3.12 or newer. Setting it up needs about 68 GB of free disk on a Mac
+breakaway` works too, with Python 3.12 or newer. Setting it up needs about 70 GB of free disk on a Mac
 with 36 GB of memory or more, 60 GB on 32 GB and 52 GB on 16 or 24 GB, or half that if the model is
-already in your Hugging Face cache.
+already in your Hugging Face cache. If a download stopped, the files it finished count, so running
+setup again needs less.
 
 <details>
 <summary>What setup does, and where the model goes</summary>
@@ -109,13 +110,20 @@ instead (about 29 GB), and on a 16 or 24 GB Mac
 MTP head from Unsloth's file.
 If the model was already in your Hugging Face cache, setup uses that copy and leaves it there.
 `--keep-download` keeps a new download too. Setup uses about 6 GB of memory while it runs. If it
-stops partway, run it again and it carries on. Once the model is set up, running it again does
-nothing; `--force` prepares it again. If you have a Hugging Face account, setting `HF_TOKEN` can
-make the download faster.
+stops partway, run it again. Files that finished downloading are kept. A file that was cut off is
+downloaded again from the start. Once the model is set up, running it again does nothing; `--force`
+prepares it again. If you have a Hugging Face account, setting `HF_TOKEN` can make the download
+faster.
+
+Setup stops, and changes nothing, if the folder already holds model files that breakaway can't tell
+are its own, with or without `--force`. Choose an empty folder. If the files are from an earlier
+breakaway setup that stopped, delete them and run setup again.
 
 To put the model somewhere else, set `BREAKAWAY_MODEL_DIR` and keep it set for every command
-(`--model-dir` before the command does the same for one run). The download still lands in the
-Hugging Face cache in your home folder first, so that disk needs room for the download too.
+(`--model-dir` before the command does the same for one run). Choose a folder that doesn't hold
+another model. The download still lands in the Hugging Face cache in your home folder first, so that
+disk needs room for the download, about half the space above, and the other disk needs the same for
+the model. Setup checks both.
 
 MLX needs an Apple Silicon Mac with macOS 14 or later, so on an Intel Mac or an older macOS the
 install itself fails. breakaway has only been tested on macOS 27.2. On any other machine, or a Mac
@@ -344,7 +352,17 @@ rm -rf ~/.breakaway
 
 If you used `--keep-download`, or setup stopped before it finished, also delete the model's folders
 in the Hugging Face cache. The first is Unsloth's file, the second is there on 32 GB Macs, and the
-third on 16 and 24 GB Macs:
+third on 16 and 24 GB Macs.
+
+First remove the finished files. This lists what it will delete and asks before it does. A "could
+not find" warning for the models your Mac didn't download is fine:
+
+```sh
+uvx --from huggingface_hub hf cache rm model/unsloth/Qwen4-35B-A3B-MLX-4bit \
+  model/Thuul/Qwen4-35B-A3B-mlx-3bit-dwq model/Thuul/Qwen4-35B-A3B-mlx-2bit-dwq
+```
+
+Then remove what a stopped download may have left:
 
 ```sh
 rm -rf ~/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-MLX-4bit
