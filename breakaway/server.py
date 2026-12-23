@@ -347,11 +347,11 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self._record(method="POST", status=status, seconds=round(time.perf_counter() - self.t0, 3), **self.stats)
 
-    def _encode(self, chat, options) -> list:
+    def _encode(self, chat, options, runs: dict | None = None) -> list:
         import jinja2
 
         try:
-            return self.server.chat.encode(chat, **options)
+            return self.server.chat.encode(chat, runs=runs, **options)
         except jinja2.TemplateError as e:  # the template's raise_exception: a request it cannot render
             raise RequestError(f"chat template: {e}") from None
 
@@ -385,7 +385,8 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError("expected temperature >= 0, top_k >= 0 and 0 < top_p <= 1")
         budget = options.pop("budget_tokens", None)
         after_tool = answers_tool_calls(body["messages"])
-        ids = self._encode(chat, options)
+        runs = {}
+        ids = self._encode(chat, options, runs)
         self.stats.update(
             model=body.get("model"),
             prompt=len(ids),
@@ -418,7 +419,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         if self.server.config.copy_drafts:
             plain = without_line_numbers(chat)
-            job.copy_from = self._encode(plain, options) if plain != chat else None
+            job.copy_from = self._encode(plain, options, runs) if plain != chat else None
         self.stats.update(think_budget=job.think_budget, after_tool=after_tool)
         self.server.jobs.put(job)
         asm = Assembler(

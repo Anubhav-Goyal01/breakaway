@@ -2033,18 +2033,23 @@ def test_line_numbers_come_out_of_tool_results_only():
 
 @pytest.mark.parametrize("on", [False, True])
 def test_copies_read_the_prompt_without_line_numbers(on):
-    """The model's own prompt keeps them; without any, the prompt is not encoded again."""
+    """The model's own prompt keeps them; without any, the prompt is not encoded again. The second encoding is given
+    the ids of the first."""
     from types import SimpleNamespace
 
     from breakaway.server import Server, ServerConfig
 
-    seen = []
+    seen, tables = [], []
 
     def put(job):
         seen.append((bytes(job.ids), job.copy_from and bytes(job.copy_from)))
         job.events.put(("error", RuntimeError("no model here")))
 
-    chat = SimpleNamespace(special={}, defaults={}, encode=lambda chat, **options: list(chat[-1]["content"].encode()))
+    def encode(chat, runs, **options):
+        tables.append(runs)
+        return list(chat[-1]["content"].encode())
+
+    chat = SimpleNamespace(special={}, defaults={}, encode=encode)
     srv = Server(("127.0.0.1", 0), ServerConfig(copy_drafts=on), chat, SimpleNamespace(put=put))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}
@@ -2058,6 +2063,33 @@ def test_copies_read_the_prompt_without_line_numbers(on):
         srv.shutdown()
         srv.server_close()
     assert seen == [(b"1\tx = 1\n2\ty = 2", b"x = 1\ny = 2" if on else None), (b"x = 1", None)]
+    assert (tables[0] is tables[1]) == on and tables[-1] is not tables[0]
+
+
+def test_encoding_a_changed_conversation_tokenizes_only_the_changed_texts(chat, monkeypatch):
+    from types import SimpleNamespace
+
+    from breakaway.api import without_line_numbers
+
+    def read(i, text):
+        call = {"id": f"t{i}", "type": "function", "function": {"name": "Read", "arguments": {"path": f"{i}.py"}}}
+        return [
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": f"t{i}", "content": text},
+        ]
+
+    messages = [{"role": "user", "content": "1\tone\n2\ttwo"}, *read(0, "1\tx = 1\n2\ty = 2"), *read(1, "z = 3")]
+    plain, runs = without_line_numbers(messages), {}
+    assert chat.encode(messages, runs=runs) == chat.encode(messages)
+    want, literal, texts = chat.encode(plain), chat._literal, []
+
+    def encode(text, **kwargs):
+        texts.append(text)
+        return literal.encode(text, **kwargs)
+
+    monkeypatch.setattr(chat, "_literal", SimpleNamespace(encode=encode))
+    assert chat.encode(plain, runs=runs) == want
+    assert texts == ["tool\nx = 1\ny = 2\n"]
 
 
 @pytest.mark.parametrize("copy_from", [None, [7, 8]])

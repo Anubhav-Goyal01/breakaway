@@ -69,8 +69,12 @@ class ChatFormat:
             messages=messages, tools=tools, add_generation_prompt=add_generation_prompt, **options
         )
 
-    def encode(self, messages: list[dict], tools=None, add_generation_prompt=True, **options) -> list[int]:
-        """Token ids of the rendered conversation; message text is never read as control tokens."""
+    def encode(
+        self, messages: list[dict], tools=None, add_generation_prompt=True, runs: dict | None = None, **options
+    ) -> list[int]:
+        """Token ids of the rendered conversation; message text is never read as control tokens.
+        runs: ids by text between control tokens, read and added to, for encoding a changed copy of the messages."""
+        runs = {} if runs is None else runs
         held = []
 
         def hold(text):
@@ -82,7 +86,10 @@ class ChatFormat:
 
         def flush():
             if run:
-                ids.extend(self._literal.encode("".join(run), add_special_tokens=False).ids)
+                text = "".join(run)
+                if text not in runs:
+                    runs[text] = self._literal.encode(text, add_special_tokens=False).ids
+                ids.extend(runs[text])
                 run.clear()
 
         for i, piece in enumerate(_HOLD.split(flat)):
