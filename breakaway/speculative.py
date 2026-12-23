@@ -4,6 +4,7 @@ hidden state, and the main model checks that guess and its own next token in one
 Row p of the head's cache pairs the main model's hidden state at p with the token at p + 1. With
 the model's exact_short_calls, greedy output equals plain greedy decoding token for token."""
 
+import contextlib
 import time
 from dataclasses import dataclass, field
 
@@ -12,7 +13,7 @@ import mlx.core as mx
 from breakaway.copy_drafts import COPIED, CopyDrafts
 from breakaway.engine import PREFILL_CHUNK, prefill
 from breakaway.prefix_cache import DEPTH
-from breakaway.runtime import shortlisting
+from breakaway.runtime import rows_beside, shortlisting
 
 BLOCK = 128
 MISS_LIMIT = 0.03  # below the estimated break-even, 4.5 to 6%: a token the head cannot guess costs about a guess
@@ -427,20 +428,23 @@ class _Shortlist:
 
 
 def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shortlist):
-    """depth guesses, each from the head's hidden state and the guess before; their rows are dropped.
+    """depth guesses, each from the head's hidden state and the guess before; their rows are dropped, and the last
+    one's never written: a second write in one graph copies the head's cache.
 
     pick(scores, ids, i) draws guess i; ids are the tokens the scores are for (None: every token in order)."""
     # Growing between guesses would keep the old buffers: a guess not evaluated yet still reads them.
     rows = pending_ids.shape[1] + depth - 1
     if not _has_room(head_cache, rows):
         head.grow(head_cache, head_cache.position + rows)
+    kept = head_cache.position + pending_ids.shape[1]
     ds, ids = [], shortlist.ids if shortlist.on else None
     with shortlisting(ids is not None):
         for i in range(depth):
-            q, hh = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=True)
+            with rows_beside() if 0 < i == depth - 1 else contextlib.nullcontext():
+                q, hh = head.forward(pending_ids, head_cache, inputs=(pending_h,), with_hidden=True)
             ds.append(pick(q[:, -1], ids, i))
             pending_ids, pending_h = ds[-1], hh[:, -1:]
-    _drop(head_cache, depth - 1)
+    _drop(head_cache, head_cache.position - kept)
     return mx.concatenate(ds, axis=1)
 
 

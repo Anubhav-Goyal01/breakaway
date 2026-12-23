@@ -96,6 +96,25 @@ def scoring_shortlist() -> bool:
     return _SHORTLIST.get()
 
 
+_BESIDE = contextvars.ContextVar("rows_beside", default=False)
+
+
+@contextlib.contextmanager
+def rows_beside():
+    """One-token calls in this block leave the cache and its position as they were. Written, their rows would copy
+    every buffer that an earlier call, not finished yet, still reads."""
+    token = _BESIDE.set(True)
+    try:
+        yield
+    finally:
+        _BESIDE.reset(token)
+
+
+def keeping_rows_beside() -> bool:
+    """Whether __call__ should read the new token's rows beside the cache instead of writing them to it."""
+    return _BESIDE.get()
+
+
 def last_logits_only() -> bool:
     """Whether __call__ may score only the last row; hidden states still cover every row."""
     return _LAST_LOGITS.get()
@@ -354,12 +373,16 @@ class Runtime:
         S = tokens.shape[1]
         if keep_steps and S > max(self.compiled_lengths):
             raise ValueError(f"keep_steps is for short calls (at most {max(self.compiled_lengths)} tokens), not {S}")
+        beside = _BESIDE.get()
+        if beside and S > 1:
+            raise ValueError(f"rows_beside is for one-token calls, not {S} tokens")
         keep_steps = keep_steps and S > 1
         cache.pending = None
         if cache.position + S > cache.max_len:
             raise ValueError(f"cache full: {cache.position} + {S} tokens > max_len {cache.max_len}")
         if cache.position + S > cache.capacity:
             self.grow(cache, cache.position + S)
+        held = cache.arrays() if beside else None
         rowwise = getattr(self.options, "exact_short_calls", False) and 1 < S <= max(self.compiled_lengths)
         mark, row_mark, hid_mark = _KEEPING.set(keep_steps), _ROWWISE.set(rowwise), _HIDDEN.set(with_hidden)
         last_mark = _LAST_LOGITS.set(False)  # off while a compiled step traces, or the cut is baked in
@@ -382,6 +405,9 @@ class Runtime:
         hidden = None
         if with_hidden:
             logits, hidden = logits
+        if beside:
+            cache.set_arrays(held)
+            return (logits, hidden) if with_hidden else logits
         if keep_steps:
             cache.pending = (cache.position, S, steps)
         cache.position += S
@@ -484,7 +510,8 @@ class Runtime:
         variant = self.decode_variant(cache.position + S - 1, capacity)
         steps = self.__dict__.setdefault("_compiled_steps", {})
         key = (capacity, variant, S) + (("steps",) if keep_steps else ()) + (("hidden",) if with_hidden else ())
-        key += (("shortlist",) if scoring_shortlist() else ()) + ((len(inputs),) if inputs else ())
+        key += (("shortlist",) if scoring_shortlist() else ()) + (("beside",) if _BESIDE.get() else ())
+        key += (len(inputs),) if inputs else ()
         if key not in steps:
             template = _empty_like(cache.states)
 

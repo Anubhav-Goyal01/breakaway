@@ -39,6 +39,7 @@ from breakaway.nn import Norm, QEmbedding, QExperts, QLinear, row_ids, same_quan
 from breakaway.runtime import (
     Runtime,
     index_range,
+    keeping_rows_beside,
     keeping_steps,
     last_logits_only,
     one_row_at_a_time,
@@ -569,20 +570,32 @@ class Attention(nn.Module):
             raise ValueError(f"cache full: {L} + {S} tokens > max_len {st.max_len}")
         proj = self._projections(x)
         q, k, v, gate = self._qkv(x, L, proj)
-        st.keys = _write(st.keys, self._pack(k), L, axis=2)
-        st.values = _write(st.values, self._pack(v), L, axis=2)
+        beside = self._beside(st, k, v, L)
+        if beside is None:
+            st.keys = _write(st.keys, self._pack(k), L, axis=2)
+            st.values = _write(st.values, self._pack(v), L, axis=2)
         kept_k, kept_v = st.keys[:, :, : L + S], st.values[:, :, : L + S]
-        k, v = self._unpack(kept_k), self._unpack(kept_v)
 
         selection = self.indexer(x, st, L, proj[3])
+        if beside is not None and selection is not None:
+            kept_k, kept_v = st.keys, st.values  # whole, so gathering from them copies nothing else
+        elif beside is not None:
+            kept_k, kept_v = _put_beside(kept_k, kept_v, mx.arange(L + 1)[None, None], beside)
+        k, v = self._unpack(kept_k), self._unpack(kept_v)
         if selection is None:
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal" if S > 1 else None)
         elif S == 1:
-            out = self._attend_selected(q, kept_k, kept_v, *selection)
+            out = self._attend_selected(q, kept_k, kept_v, *selection, beside)
         else:
             out = self._attend_selections(q, st, k, v, *selection)
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
         return self.o_proj(out * mx.sigmoid(gate))
+
+    def _beside(self, st: AttentionState, k: mx.array, v: mx.array, pos) -> tuple | None:
+        """The new token's position and kept rows when they stay out of the cache (rows_beside), else None."""
+        if not keeping_rows_beside():
+            return None
+        return pos, self._pack(k).astype(st.keys.dtype), self._pack(v).astype(st.values.dtype)
 
     def _attend_selections(self, q, st, k, v, tok, valid):
         if self.use_kernels and q.shape[0] == 1:
@@ -600,8 +613,10 @@ class Attention(nn.Module):
         B, S, _ = x.shape
         proj = self._projections(x)
         q, k, v, gate = self._qkv(x, pos, proj)
-        st.keys = mx.slice_update(st.keys, self._pack(k), pos, axes=(2,))
-        st.values = mx.slice_update(st.values, self._pack(v), pos, axes=(2,))
+        beside = self._beside(st, k, v, pos)
+        if beside is None:
+            st.keys = mx.slice_update(st.keys, self._pack(k), pos, axes=(2,))
+            st.values = mx.slice_update(st.values, self._pack(v), pos, axes=(2,))
         # Checking guesses, the indexer scores and picks per row as one-token calls do: near-tied
         # block scores rounded for a several-row call can pick other blocks.
         with rows_apart(keeping_steps() and S > 1):
@@ -609,10 +624,13 @@ class Attention(nn.Module):
         if selection is None:
             n = min(self.indexer.budget, st.max_len)
             mask = (index_range(n)[None] <= (pos + index_range(S))[:, None])[None, None]
-            k, v = self._unpack(st.keys[:, :, :n]), self._unpack(st.values[:, :, :n])
+            k, v = st.keys[:, :, :n], st.values[:, :, :n]
+            if beside is not None:
+                k, v = _put_beside(k, v, index_range(n)[None, None], beside)
+            k, v = self._unpack(k), self._unpack(v)
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         elif S == 1:
-            out = self._attend_selected(q, st.keys, st.values, *selection)
+            out = self._attend_selected(q, st.keys, st.values, *selection, beside)
         elif B == 1:
             out = self._attend_selected_rows(q, st.keys, st.values, *selection)
         else:
@@ -644,15 +662,25 @@ class Attention(nn.Module):
         )
         return out.transpose(2, 1, 0, 3)
 
-    def _attend_selected(self, q, keys, values, tok, valid):
-        if self.use_kernels and sparse_attend.fits(q, keys, tok[:, :1]):
+    def _attend_selected(self, q, keys, values, tok, valid, beside: tuple | None = None):
+        # The kernel reads rows from the cache alone; gathering gives its result bit for bit.
+        if beside is None and self.use_kernels and sparse_attend.fits(q, keys, tok[:, :1]):
             return sparse_attend.attend(q, keys, values, tok[:, :1], valid[:, :1], self.scale)
         B, _, T, W = keys.shape
         first = index_range(0, B * self.n_kv * T, T).reshape(B, -1, 1)
         rows = first + tok[:, :1]
-        k = self._unpack(mx.take(keys.reshape(-1, W), rows, axis=0))
-        v = self._unpack(mx.take(values.reshape(-1, W), rows, axis=0))
+        k, v = mx.take(keys.reshape(-1, W), rows, axis=0), mx.take(values.reshape(-1, W), rows, axis=0)
+        if beside is not None:
+            k, v = _put_beside(k, v, tok[:, :1], beside)
+        k, v = self._unpack(k), self._unpack(v)
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=valid[:, None])
+
+
+def _put_beside(k: mx.array, v: mx.array, at: mx.array, beside: tuple) -> tuple[mx.array, mx.array]:
+    """Rows k and v (B, kv_heads, N, W) of the positions `at` (B or 1, 1, N), the one kept beside the cache filled in."""
+    pos, new_k, new_v = beside
+    here = (at == pos)[..., None]
+    return mx.where(here, new_k, k), mx.where(here, new_v, v)
 
 
 def _selection_mask(tok: mx.array, valid: mx.array, kv_len: int) -> mx.array:

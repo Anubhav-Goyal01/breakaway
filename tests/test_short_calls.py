@@ -91,6 +91,30 @@ def mtp_head(exact, mtp_path):
     return load_mtp(exact, mtp_path, bits=4)
 
 
+@pytest.mark.parametrize("compiled", [True, False])
+@pytest.mark.parametrize("start", [1500, 2400, 2401, 2402, 2403])  # below and past the budget; every block offset
+def test_a_token_kept_beside_the_cache_scores_as_a_written_one(exact, mtp_head, ids, monkeypatch, start, compiled):
+    """rows_beside: the same logits and hidden state bit for bit, and the cache as it was."""
+    from dataclasses import replace
+
+    from breakaway.runtime import rows_beside
+
+    monkeypatch.setattr(mtp_head, "options", replace(mtp_head.options, compile_decode=compiled))
+    main, cache = exact.make_cache(4096), mtp_head.make_cache(4096)
+    _, h = exact.forward(mx.array(ids[: start + 1])[None], main, with_hidden=True)
+    mx.eval(mtp_head.forward(mx.array(ids[1 : start + 1])[None], cache, inputs=(h[:, :start],)))
+    before = [mx.array(a) for a in cache.arrays()]
+    mx.eval(before)
+    row = mx.array([[ids[start + 1]]])
+    with rows_beside():
+        got = mtp_head.forward(row, cache, inputs=(h[:, start:],), with_hidden=True)
+    mx.eval(got)
+    assert cache.position == start
+    assert all(mx.array_equal(a, b).item() for a, b in zip(cache.arrays(), before, strict=True))
+    want = mtp_head.forward(row, cache, inputs=(h[:, start:],), with_hidden=True)
+    assert all(mx.array_equal(a, b).item() for a, b in zip(got, want, strict=True))
+
+
 @pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("text", ["eval_ids.json", "long_eval_ids.json"])
 def test_speculative_greedy_equals_greedy(exact, mtp_head, text, depth):
