@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import mlx.core as mx
 
 from breakaway.copy_drafts import COPIED, CopyDrafts
-from breakaway.engine import PREFILL_CHUNK, prefill
+from breakaway.engine import PREFILL_CHUNK, builds_ahead, prefill
 from breakaway.prefix_cache import DEPTH
 from breakaway.runtime import shortlisting
 from breakaway.switches import on
@@ -212,21 +212,31 @@ def _has_room(cache, rows: int) -> bool:
     return min(cache.position + rows, cache.max_len) <= cache.capacity
 
 
-def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: int = PREFILL_CHUNK):
-    """Run tokens (1, S) through the model and the head; returns the last logits and the head's pending row."""
+def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: int = PREFILL_CHUNK, then: int = 0):
+    """Run tokens (1, S) through the model and the head; returns the last logits and the head's pending row.
+    then: as in engine.prefill."""
     S = tokens.shape[1]
-    for s in range(0, S, chunk):
-        logits, hidden = model.forward(tokens[:, s : s + chunk], cache, with_hidden=True, last_logits=True)
+    chunks = [tokens[:, s : s + chunk] for s in range(0, S, chunk)]
+    if on("prefill-ahead"):
+        mx.eval(chunks)  # as in engine.prefill
+    for s, part in zip(range(0, S, chunk), chunks):
+        logits, hidden = model.forward(part, cache, with_hidden=True, last_logits=True)
         rows = min(s + chunk, S - 1) - s  # row p needs token p + 1
         ids, h = tokens[:, s + 1 : s + 1 + rows], hidden[:, :rows]
         if pending is not None:  # the row left over from the last call, paired with this call's first token
             ids, h = mx.concatenate([tokens[:, :1], ids], axis=1), mx.concatenate([pending, h], axis=1)
             pending = None
         if ids.shape[1] > 0:
-            # Only the head's cache is read later: evaluating it alone skips attention, the MoE and lm_head.
             head.forward(ids, head_cache, inputs=(h,))
+        if on("prefill-ahead"):
+            mx.synchronize()  # as in engine.prefill
+        # Only the head's cache is read later: evaluating it alone skips attention, the MoE and lm_head.
+        after = min(chunk, S - s - chunk) if s + chunk < S else then
+        if after and builds_ahead(model, cache, after) and builds_ahead(head, head_cache, after):
+            mx.async_eval(head_cache.arrays(), logits, hidden)
+        else:
             mx.eval(head_cache.arrays())
-        mx.eval(logits, hidden)
+            mx.eval(logits, hidden)
     return logits[:, -1:], hidden[:, -1:]
 
 
