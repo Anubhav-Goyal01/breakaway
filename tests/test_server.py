@@ -1876,6 +1876,29 @@ def test_the_server_sends_an_unreadable_call_back_until_the_model_is_stuck_on_it
     assert [r.get("unreadable") for r in rows if r.get("path") == "/v1/messages"] == [call, call]
 
 
+def test_a_call_whose_value_holds_control_characters_is_served_whole(chat, qwen4_path):
+    """XML allows neither character, so a server that parses the call as XML refuses it."""
+    city = "\x03San\x08 Jo\x03se\x08"
+    call = f"\n<function=get_weather>\n<parameter=city>\n{city}\n</parameter>\n</function>\n"
+    reply = [chat.special["<tool_call>"], *chat.tokenizer.encode(call, add_special_tokens=False).ids]
+    reply.append(chat.special["</tool_call>"])
+    srv, url = _fake_server(qwen4_path, _FakeEngine(reply, chat.special["<|im_end|>"]))
+    body = {**SHORT, "max_tokens": 64, "tools": [WEATHER]}
+    try:
+        whole = json.loads(_post(url + "/v1/messages", body).read())
+        events = _events(_post(url + "/v1/messages", {**body, "stream": True}))
+    finally:
+        srv.shutdown()
+    [use] = whole["content"]
+    assert use["name"] == "get_weather" and use["input"] == {"city": city}
+    assert whole["stop_reason"] == "tool_use"
+    [start] = [e["content_block"] for e in events if e["type"] == "content_block_start"]
+    assert start["type"] == "tool_use" and start["name"] == "get_weather"
+    pieces = [e["delta"]["partial_json"] for e in events if e["type"] == "content_block_delta"]
+    assert json.loads("".join(pieces)) == {"city": city}
+    assert events[-2]["delta"]["stop_reason"] == "tool_use"
+
+
 def test_a_streamed_request_waiting_behind_another_gets_pings(chat, qwen4_path, monkeypatch):
     import http.client
 
