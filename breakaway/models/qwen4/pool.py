@@ -10,7 +10,6 @@ import fcntl
 import mmap
 import os
 import sys
-import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
@@ -63,41 +62,6 @@ def _read(job: tuple) -> None:
         raise OSError(f"short read of an expert at byte {offset}: the model file is incomplete")
 
 
-class PickLog:
-    """early-experts: how often a one-token call's experts were all in their slots, and the host's time from having a
-    layer's picks to having sent the next layer's. That is not the GPU's idle time: it leaves out the host's delay in
-    waking once the picks are ready, and counts the shared expert's run and any work MLX sends early."""
-
-    EVERY = 128  # tokens a line
-
-    def __init__(self, layers: int):
-        self.layers, self.read_at = layers, None  # read_at: the last layer read, whether all were held, when
-        self.clear()
-
-    def clear(self) -> None:
-        self.calls = [0, 0]  # [some experts missing, all held], as below
-        self.gaps, self.seconds = [0, 0], [0.0, 0.0]
-
-    def sent(self, li: int) -> None:
-        if self.read_at is not None and self.read_at[0] == li - 1:  # across tokens other work is sent between
-            _, held, t = self.read_at
-            self.gaps[held] += 1
-            self.seconds[held] += time.perf_counter() - t
-
-    def read(self, li: int, held: bool) -> None:
-        self.read_at = (li, held, time.perf_counter())
-        self.calls[held] += 1
-        if sum(self.calls) == self.EVERY * self.layers:
-            missing, all_held = (f"{1e3 * s / max(n, 1):.3f} ms" for s, n in zip(self.seconds, self.gaps))
-            print(
-                f"breakaway: early-experts: {self.EVERY} tokens, all experts held in {self.calls[1]} of "
-                f"{sum(self.calls)} layer calls; picks to next send {all_held} a layer when held, {missing} when not",
-                file=sys.stderr,
-                flush=True,
-            )
-            self.clear()
-
-
 class LayerPool:
     """K slots for one layer's experts, and which expert each holds."""
 
@@ -133,7 +97,6 @@ class LayerPool:
         self.free = list(range(K - 1, -1, -1))
         self.picks: list[mx.array] = []  # RecordedExperts: the last two calls' experts
         self.most_picks = K  # PooledExperts: what one call may route to
-        self.log: PickLog | None = None
 
     def ensure(self, ids: np.ndarray, warm: "LayerPool | None" = None) -> np.ndarray:
         """The slots holding experts `ids` (any shape), the missing ones read from the file first.
@@ -201,7 +164,7 @@ class LayerPool:
     def smaller(self, K: int) -> "LayerPool":
         """A pool of K slots in memory of its own, holding the experts this one used last."""
         new = LayerPool(self.li, self.index, K, self.fds)
-        new.most_picks, new.log = self.most_picks, self.log
+        new.most_picks = self.most_picks
         if held := [int(self.expert_in[s]) for s in self.lru][-K:]:
             new.ensure(np.array(held), self)
         return new
@@ -261,20 +224,8 @@ class PooledExperts(Experts):
                 "pooled experts run one token per call, or the few of Options.expert_rows; "
                 "a prompt runs a layer at a time (pool.prefill)"
             )
-        picks = np.array(idx)
-        if pool.log is not None and idx.size == idx.shape[-1]:
-            pool.log.read(pool.li, bool((pool.slot_of[picks] >= 0).all()))
-        slots = mx.array(pool.ensure(picks).astype(np.uint32))
+        slots = mx.array(pool.ensure(np.array(idx)).astype(np.uint32))
         return super().__call__(x, slots, mx.concatenate([slots, slots + pool.K], axis=-1) if pool.stacked else None)
-
-    def send(self, idx: mx.array, *rest: mx.array) -> None:
-        """Start the picks on the GPU, then rest, which needs no slot, for it to run while the host reads the picks."""
-        # Two calls: MLX makes everything in one readable only when all of it is done.
-        mx.async_eval(idx)
-        pool: LayerPool = self.__dict__["_pool"]
-        if pool.log is not None:
-            pool.log.sent(pool.li)
-        mx.async_eval(*rest)
 
     def by_expert(self, x: mx.array, idx: mx.array, in_place: bool = False):
         raise RuntimeError("pooled experts run one token per call; a prompt runs a layer at a time (pool.prefill)")
@@ -298,7 +249,7 @@ def attach(model, path: Path, weights: dict) -> dict:
         if hasattr(fcntl, "F_NOCACHE"):
             # Read past the OS file cache: cached, the experts would take the memory the pool saves.
             fcntl.fcntl(fds[file], fcntl.F_NOCACHE, 1)
-    pools, log = [], PickLog(len(model.model.layers)) if on("early-experts") else None
+    pools = []
     for li, layer in enumerate(model.model.layers):
         experts = layer.mlp.switch_mlp
         for part in PARTS:
@@ -310,7 +261,7 @@ def attach(model, path: Path, weights: dict) -> dict:
                 if got != (want.shape, want.dtype):
                     raise ValueError(f"{name}: expected shape {want.shape}, got {got[0]} ({index[name]['dtype']})")
         pool = LayerPool(li, index, K, fds)
-        pool.most_picks, pool.log = picks, log
+        pool.most_picks = picks
         pool.serve(experts, PooledExperts)
         pools.append(pool)
     object.__setattr__(model, "_pools", pools)

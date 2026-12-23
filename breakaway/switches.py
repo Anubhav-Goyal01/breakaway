@@ -30,7 +30,6 @@ NAMES = {  # name: whether it is on by default
     "bigger-cache": False,  # keep more conversation in memory on 48 GB
     "tools-on-disk": False,  # save the end-of-tools snapshot on disk
     "indexer-ring": True,  # keep only the last raw rows of the sparse-attention indexer's keys, not every position
-    "early-experts": False,  # small Macs: send the picks and the shared expert before the CPU reads the picks
 }
 
 

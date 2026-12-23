@@ -16,7 +16,6 @@ from breakaway.engine import prefill
 from breakaway.load import load
 from breakaway.models.qwen4 import Options, build, pool
 from breakaway.models.qwen4.config import Qwen4Config
-from breakaway.switches import on
 from breakaway.tables import safetensors_index
 
 from .test_ngram import _TINY_DEFAULTS
@@ -166,27 +165,6 @@ def test_one_token_calls_match_the_resident_model_bit_for_bit(checkpoint, monkey
     assert got == want and len(set(want)) > 4
     assert all(np.array_equal(x, y) for x, y in zip(got_logits, want_logits))
     assert all(len(r) > SLOTS for r in routed), "a layer routed no more experts than it has slots: nothing was evicted"
-
-
-def test_the_shared_expert_started_before_the_picks_are_read_changes_no_logits(checkpoint, monkeypatch, capsys):
-    def run():
-        model = pooled(checkpoint)
-        cache, seen = model.make_cache(512), []
-        for t in tokens(24):
-            seen.append(model.forward(mx.array([[t]]), cache))
-            mx.eval(seen[-1])  # the next token refills slots the last layer still reads
-        return seen
-
-    sent, send = [], pool.PooledExperts.send
-    monkeypatch.setattr(pool.PooledExperts, "send", lambda self, *arrays: (sent.append(1), send(self, *arrays)))
-    want = run()
-    assert not sent
-    for module in ("model", "pool"):
-        monkeypatch.setattr(f"breakaway.models.qwen4.{module}.on", lambda name: name == "early-experts" or on(name))
-    monkeypatch.setattr(pool.PickLog, "EVERY", 16)
-    assert all(mx.array_equal(a, b).item() for a, b in zip(run(), want))
-    assert len(sent) == 24 * TINY["num_hidden_layers"]
-    assert capsys.readouterr().err.count("early-experts: 16 tokens") == 1
 
 
 @pytest.mark.parametrize("start", [0, 64, 70], ids=["empty_cache", "from_a_chunk_end", "from_inside_a_chunk"])

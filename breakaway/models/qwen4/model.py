@@ -778,12 +778,6 @@ class MoE(nn.Module):
             idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
             weights = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
 
-        shared = None
-        if rows == 1 and not self.switch_mlp.resident and on("early-experts"):
-            # The host reads the picks before the experts can start: the GPU runs the shared expert meanwhile.
-            shared, gate, gate_src, gate_at = self._shared(x)
-            self.switch_mlp.send(idx, shared, gate_src)
-
         xe = mx.expand_dims(x, (-2, -3))
         inv = None
         if self.use_kernels and self.sorts_in_place(x, idx, weights):
@@ -793,15 +787,6 @@ class MoE(nn.Module):
         else:
             routed = self.switch_mlp(xe, idx, both).squeeze(-2)
 
-        if shared is None:
-            shared, gate, gate_src, gate_at = self._shared(x)
-        if inv is not None or (self.use_kernels and tail_fits(routed, weights, shared)):
-            return moe_tail(routed, weights, gate_src, shared, gate_at, inv)
-        routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
-        return routed + mx.sigmoid(gate) * shared
-
-    def _shared(self, x: mx.array) -> tuple:
-        """The shared expert's output, its gate before the sigmoid, and the array and column the gate is read from."""
         s = self.shared_expert
         sin = _stacked_product(self, "_shared_in", x, s.gate_proj)
         if sin is not None:
@@ -810,7 +795,11 @@ class MoE(nn.Module):
         else:
             g, u, gate = s.gate_proj(x), s.up_proj(x), self.shared_expert_gate(x)
             gate_src, gate_at = gate, 0
-        return s.down_proj(nn.silu(g) * u), gate, gate_src, gate_at
+        shared = s.down_proj(nn.silu(g) * u)
+        if inv is not None or (self.use_kernels and tail_fits(routed, weights, shared)):
+            return moe_tail(routed, weights, gate_src, shared, gate_at, inv)
+        routed = (routed * weights[..., None]).sum(axis=-2).astype(x.dtype)
+        return routed + mx.sigmoid(gate) * shared
 
     def sorts_in_place(self, x: mx.array, idx: mx.array, weights: mx.array) -> bool:
         """Whether the tail reads grouped expert outputs in place: prompt-sized calls whose tail kernel fits."""
