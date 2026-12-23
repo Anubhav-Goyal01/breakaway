@@ -86,8 +86,11 @@ def test_whole_chunk_scores_keep_to_the_memory_cap(monkeypatch, use_kernels, mem
     assert all(mx.array_equal(a, b).item() for a, b in zip(got, want, strict=True))
 
 
-@pytest.mark.parametrize("tokens, rows", [(4096, 2048), (65536, 2048), (65540, 256), (131072, 256)])
-def test_whole_chunk_scores_stop_at_64k_tokens(monkeypatch, tokens, rows):
+@pytest.mark.parametrize(
+    "tokens, call, rows",
+    [(4096, 2048, 2048), (65536, 2048, 2048), (65536, 1000, 1000), (65540, 2048, 256), (65540, 1000, 256)],
+)
+def test_whole_chunk_scores_stop_at_64k_tokens(monkeypatch, tokens, call, rows):
     monkeypatch.setattr(qwen4_model, "on", lambda name: name == "whole-chunk-scores")
     monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": 48 << 30})
-    assert qwen4_model._score_rows(4, 2048, tokens // 4) == rows
+    assert qwen4_model._score_rows(4, call, tokens // 4) == rows

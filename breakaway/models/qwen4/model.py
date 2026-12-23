@@ -85,8 +85,10 @@ class Qwen4Options:
 _STACKED_ROWS = 3
 # Prompt rows the indexer scores at once: its float32 scores take 16 bytes a row for every 4 past tokens.
 SCORE_ROWS = 256
-# With whole-chunk-scores, a 48 GB Mac scores a call's rows at once if all their scores fit in this, a 2,048-token chunk
-# up to 64K tokens, and SCORE_ROWS at a time otherwise. MLX holds up to about 1.3 times this while it scores.
+# With whole-chunk-scores, a 48 GB Mac scores a call's rows at once while a full chunk's scores fit in SCORE_BYTES, up
+# to 64K tokens. Deeper, SCORE_ROWS at a time is faster, so a shorter chunk doesn't get to go further. MLX holds up to
+# about 1.3 times SCORE_BYTES while it scores.
+FULL_CHUNK = 2048
 SCORE_BYTES = 512 << 20
 
 
@@ -94,7 +96,7 @@ def _score_rows(n_heads: int, n_rows: int, n_blocks: int) -> int:
     """How many of a call's n_rows the indexer scores at once."""
     if not on("whole-chunk-scores") or mx.device_info().get("memory_size", 0) < 48 << 30:
         return SCORE_ROWS
-    return n_rows if 4 * n_heads * n_rows * n_blocks <= SCORE_BYTES else SCORE_ROWS
+    return n_rows if 4 * n_heads * max(n_rows, FULL_CHUNK) * n_blocks <= SCORE_BYTES else SCORE_ROWS
 
 
 # With mlx-delta, calls of at least this many tokens use MLX's gated_delta_update, at the key heads, value heads, key
