@@ -502,7 +502,7 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
 def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels, kv_bits):
     """Attention._attend_selected_rows equals one _attend_selected call per query, bit for bit,
     below and above MLX's 1,024-key kernel switch, in and out of mx.compile, on bfloat16 and on
-    kept 8-bit rows."""
+    kept 8-bit rows. Without the kernels, also MLX attention over rows picked from the values themselves."""
     import types
 
     from breakaway.models.qwen4.model import Attention
@@ -512,8 +512,8 @@ def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels
     att = types.SimpleNamespace(n_kv=n_kv, head_dim=D, scale=D**-0.5, use_kernels=kernels, kv_bits=kv_bits)
     att._pack, att._unpack = types.MethodType(Attention._pack, att), types.MethodType(Attention._unpack, att)
     q = mx.random.normal((1, H, S, D)).astype(mx.bfloat16)
-    keys = att._pack(mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16))
-    values = att._pack(mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16))
+    full = [mx.random.normal((1, n_kv, T, D)).astype(mx.bfloat16) for _ in range(2)]
+    keys, values = (att._pack(x) for x in full)
     tok = mx.random.randint(0, T, (1, S, n_sel))
     valid = mx.random.uniform(shape=(1, S, n_sel)) < 0.9
 
@@ -536,6 +536,16 @@ def test_selected_rows_attention_is_one_call_per_row(n_sel, S, compiled, kernels
     a, b = per_row(q, keys, values, tok, valid), rows(q, keys, values, tok, valid)
     assert a.shape == b.shape == (1, H, S, D) and a.dtype == b.dtype
     assert mx.array_equal(a, b).item()
+    if kernels:
+        return
+    if kv_bits:
+        full = [mx.dequantize(*mx.quantize(x, group_size=64, bits=8), 64, 8) for x in full]
+    for i in range(S):
+        k, v = (x[:, :, tok[0, i]] for x in full)
+        want = mx.fast.scaled_dot_product_attention(
+            q[:, :, i : i + 1], k, v, scale=att.scale, mask=valid[:, None, i : i + 1]
+        )
+        assert mx.array_equal(a[:, :, i : i + 1], want).item()
 
 
 @pytest.mark.parametrize("L,S", [(0, 512), (6000, 300)])
