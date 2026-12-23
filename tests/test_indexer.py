@@ -10,6 +10,7 @@ from breakaway.models.qwen4.config import Qwen4Config
 from .test_ngram import _TINY_DEFAULTS
 
 HEADS, DIM, PAST, S = 4, 64, 6144, 2048
+BLOCKS = (PAST + S) // 4
 
 
 def _indexer_call(use_kernels=False):
@@ -51,3 +52,37 @@ def test_scoring_in_parts_picks_the_same_blocks(monkeypatch, use_kernels, rows):
     monkeypatch.setattr(qwen4_model, "SCORE_ROWS", S)
     whole = call()
     assert all(mx.array_equal(a, b).item() for a, b in zip(parts, whole))
+
+
+@pytest.mark.parametrize("use_kernels", [False, pytest.param(True, marks=ON_GPU)])
+@pytest.mark.parametrize(
+    "memory_gb, cap, parts",
+    [
+        (48, 4 * HEADS * S * BLOCKS, [S]),
+        (48, 4 * HEADS * S * BLOCKS - 1, [S - 1, 1]),
+        (48, 4 * HEADS * 600 * BLOCKS, [600, 600, 600, 248]),
+        (48, 1, [256] * 8),
+        (36, 4 * HEADS * S * BLOCKS, [256] * 8),
+    ],
+)
+def test_whole_chunk_scores_keep_to_the_memory_cap(monkeypatch, use_kernels, memory_gb, cap, parts):
+    """Each part's scores fit the cap (never under 256 rows), one part is left lazy, and the picks don't change."""
+    call = _indexer_call(use_kernels)
+    want = call()
+    scored, waits = [], []
+    info, scores, evaluate = mx.device_info(), qwen4_model.Indexer._block_scores, mx.eval
+
+    def counted(self, q, block_keys):
+        scored.append(q.shape[2])
+        return scores(self, q, block_keys)
+
+    with monkeypatch.context() as m:
+        m.setattr(qwen4_model, "on", lambda name: name == "whole-chunk-scores")
+        m.setattr(qwen4_model, "SCORE_BYTES", cap)
+        m.setattr(mx, "device_info", lambda *a: {**info, "memory_size": memory_gb << 30})
+        m.setattr(qwen4_model.Indexer, "_block_scores", counted)
+        m.setattr(mx, "eval", lambda *a: (waits.append(1), evaluate(*a)))
+        got = call()
+    assert scored == parts
+    assert len(waits) == (len(parts) if len(parts) > 1 else 0)
+    assert all(mx.array_equal(a, b).item() for a, b in zip(got, want, strict=True))

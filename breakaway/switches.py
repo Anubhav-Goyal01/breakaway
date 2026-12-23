@@ -1,4 +1,5 @@
-"""What the server may keep on disk, and whether it does by default.
+"""What can be turned on or off without an option of its own: what the server may keep on disk, and ways of reading
+a prompt.
 
 BREAKAWAY_OFF and BREAKAWAY_ON take names from NAMES, separated by commas. Both are read once, at import."""
 
@@ -7,6 +8,7 @@ import os
 NAMES = {  # name: whether it is on by default
     "park": True,  # park idle conversations on disk (one slot only)
     "tools-on-disk": True,  # save the end-of-tools snapshot on disk
+    "whole-chunk-scores": False,  # score a prompt chunk's blocks in one go where memory allows (48 GB and up)
 }
 
 

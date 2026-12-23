@@ -37,6 +37,7 @@ from breakaway.runtime import (
     rows_apart,
     window_steps,
 )
+from breakaway.switches import on
 
 from . import ngram
 from .cache import BLOCK, DEFAULT_PART_MAX_LEN, INDEX_ROWS, AttentionState, DeltaNetState, LayerState, PLEState
@@ -74,6 +75,16 @@ class Qwen4Options:
 _STACKED_ROWS = 3
 # Prompt rows the indexer scores at once: its float32 scores take 16 bytes a row for every 4 past tokens.
 SCORE_ROWS = 256
+# With whole-chunk-scores, a 48 GB Mac scores as many rows at once as fit their scores in this: a whole 2,048-token
+# chunk up to 64K tokens, half of one at 128K. MLX may hold about twice this while it sums over the heads.
+SCORE_BYTES = 512 << 20
+
+
+def _score_rows(n_heads: int, n_blocks: int) -> int:
+    """How many prompt rows the indexer scores at once."""
+    if not on("whole-chunk-scores") or mx.device_info().get("memory_size", 0) < 48 << 30:
+        return SCORE_ROWS
+    return max(SCORE_ROWS, SCORE_BYTES // (4 * n_heads * n_blocks))
 
 
 def _stacked_product(module, name: str, x: mx.array, like):
@@ -311,16 +322,17 @@ class Indexer(nn.Module):
         n_complete = mx.broadcast_to((offset + 1 + mx.arange(S)) // r, (B, S))
         all_visible = offset + 1 >= n_blocks * r
         cols = mx.arange(n_blocks)
-        # The scores are heads x rows x blocks in float32, so a long prompt scores a few rows at a time.
+        # The scores are heads x rows x blocks in float32, so a long prompt scores them in parts.
         picks = []
-        for i in range(0, S, SCORE_ROWS):
-            j = min(i + SCORE_ROWS, S)
+        rows = _score_rows(self.n_heads, n_blocks)
+        for i in range(0, S, rows):
+            j = min(i + rows, S)
             scores = self._block_scores(q[:, :, i:j], block_keys)
             if not all_visible:
                 scores = mx.where(cols < n_complete[:, i:j, None], scores, -mx.inf)
             last_visible = kv_len - S + mx.arange(i, j)[:, None]
             picks.append(self._select(scores, cols, n_complete[:, i:j], last_visible, kv_len - 1))
-            if S > SCORE_ROWS:
+            if S > rows:
                 mx.eval(picks[-1])  # one part's scores at a time: left lazy, every part's would be alive at once
         if len(picks) == 1:
             return picks[0]
