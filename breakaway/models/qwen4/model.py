@@ -37,6 +37,7 @@ from breakaway.runtime import (
     rows_apart,
     window_steps,
 )
+from breakaway.switches import on
 
 from . import ngram
 from .cache import BLOCK, DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState
@@ -1202,7 +1203,9 @@ class Qwen4(Runtime, nn.Module):
             for f in ("weight", "scales", "biases")
         ]
         history = cache.states[li].ple.history
-        mx.async_eval(history)  # after keep() it is a slice not computed yet, which fill() would wait for on its own
+        if on("early-ngram"):
+            # After keep() it is a slice not computed yet, which fill() would wait for on its own.
+            mx.async_eval(history)
         jobs.append((tokens, history, e, bufs))
         # A copy would leave fill() writing buffers the GPU never reads.
         return tuple(mx.from_dlpack(b, copy=False) for b in bufs)

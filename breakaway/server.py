@@ -27,6 +27,7 @@ from breakaway.api import EFFORTS, UNREADABLE, Assembler, RequestError, to_chat,
 from breakaway.chat import ChatFormat
 from breakaway.cli import home_relative
 from breakaway.prefix_cache import DEPTH, load_engine
+from breakaway.switches import on
 
 MAX_BODY = 32 * 1024 * 1024  # the Messages API's own request size limit
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
@@ -737,7 +738,7 @@ def main(argv=None, from_cli: bool = False):
         default=DEPTH,
         help=f"guesses the head chains a round (default: {DEPTH})",
     )
-    p.add_argument("--copy-drafts", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--copy-drafts", action="store_true", default=on("copies"), help=argparse.SUPPRESS)
     p.add_argument(
         "--log-divergence",
         action="store_true",

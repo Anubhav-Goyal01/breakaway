@@ -13,6 +13,7 @@ from breakaway.copy_drafts import COPIED, CopyDrafts
 from breakaway.engine import PREFILL_CHUNK, prefill
 from breakaway.prefix_cache import DEPTH
 from breakaway.runtime import shortlisting
+from breakaway.switches import on
 
 BLOCK = 128
 MISS_LIMIT = 0.03  # below the estimated break-even, 4.5 to 6%: a token the head cannot guess costs about a guess
@@ -298,7 +299,7 @@ def _speculate(
         room = copies is not None and cache.capacity - cache.position > COPIED
         # A mark holds every buffer, so a cache that grew while one is held would be in memory twice.
         # A round adds depth + 1 rows to the model's cache and up to 2 * depth to the head's.
-        fits = _has_room(cache, depth + 1) and _has_room(head_cache, 2 * depth)
+        fits = not on("grow") or _has_room(cache, depth + 1) and _has_room(head_cache, 2 * depth)
         if not copying and fits and (n is None or emitted + depth + 1 < n):
             mark = _mark(cache), _mark(head_cache)
             nxt = round_(cur.nexts[:, depth:], cur.hidden, mx.concatenate([cur.d, cur.nexts[:, depth:]], axis=1), keys)
@@ -350,7 +351,7 @@ def _speculate(
             else:
                 # The GPU is idle, so the head's guesses run while the check is built. A round built ahead can't send
                 # them: the mark holds the head's cache, and its write would copy it.
-                nxt = round_(last, cur.hidden[:, : k + 1], ids, keys, True)
+                nxt = round_(last, cur.hidden[:, : k + 1], ids, keys, on("early-head"))
         cur, copying = nxt, bool(copied)
         cur.fill()
         mx.async_eval(cur.wait)
@@ -382,7 +383,7 @@ def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shor
     pick(scores, ids, i) draws guess i; ids are the tokens the scores are for (None: every token in order)."""
     # Growing between guesses would keep the old buffers: a guess not evaluated yet still reads them.
     rows = pending_ids.shape[1] + depth - 1
-    if not _has_room(head_cache, rows):
+    if on("grow") and not _has_room(head_cache, rows):
         head.grow(head_cache, head_cache.position + rows)
     ds, ids = [], shortlist.ids if shortlist.on else None
     with shortlisting(ids is not None):
