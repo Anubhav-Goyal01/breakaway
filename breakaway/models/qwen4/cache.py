@@ -4,7 +4,6 @@ from dataclasses import dataclass
 
 import mlx.core as mx
 
-from breakaway.kernels.delta_rule import delta_rule_replay
 from breakaway.runtime import positional, recurrent, tail
 from breakaway.switches import on
 
@@ -16,7 +15,7 @@ INDEX_ROWS = 32  # raw index keys kept: a compiled call's 16 rows at most, and t
 @dataclass
 class DeltaNetState:
     conv: mx.array | None = recurrent()
-    state: mx.array | None = recurrent(delta_rule_replay)  # (B, value_heads, value_dim, key_dim), float32
+    state: mx.array | None = recurrent()  # (B, value_heads, value_dim, key_dim), float32
 
 
 @dataclass

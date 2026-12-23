@@ -34,7 +34,6 @@ from breakaway.runtime import (
     last_logits_only,
     one_row_at_a_time,
     record_steps,
-    replaying_state,
     returning_hidden,
     rows_apart,
     window_steps,
@@ -193,12 +192,11 @@ class GatedDeltaNet(nn.Module):
                 state.state,
                 self.norm.weight,
                 self.norm.eps,
-                steps=keep and not replaying_state(),
-                inputs=keep and replaying_state(),
+                steps=keep,
             )
             if keep:
                 record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
-                record_steps(state, "state", tuple(steps) if replaying_state() else steps[0])
+                record_steps(state, "state", steps[0])
             return self.out_proj(out)
         conv_in, state.conv, q, k, v = self.prep(src, mixed, past, wide=on("hyper-kernel"))
         if keep:

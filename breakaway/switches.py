@@ -19,7 +19,6 @@ NAMES = {  # name: whether it is on by default
     "park": False,  # park idle conversations on disk
     "pool-copy": True,  # copy experts already in the pool into a prompt pass
     "parallel-pages": True,  # read cold n-gram table pages in parallel
-    "replay-state": True,  # keep DeltaNet's inputs for a check's rows, not a copy of its state for each
     "warm-pool": True,  # fill the expert pool from the prompt's own routing
     "pool-guess": False,  # guess ahead when experts are read from the file
     "small-draft-head": False,  # a 4-bit draft lm_head of only the short list's rows on small plans
