@@ -25,7 +25,6 @@ from breakaway.speculative import (
     draw_candidate,
     probabilities,
 )
-from breakaway.switches import on
 
 from .conftest import kept_arrays
 from .test_ngram import _TINY_DEFAULTS, VOCAB_SIZE
@@ -718,8 +717,7 @@ def test_sampling_follows_the_model_with_copied_guesses(monkeypatch, top_k):
 
 
 class _Scripted:
-    """A real model or head, its caches and hidden states its own, whose scores pick each row's token + step (a number,
-    or a function of the tokens)."""
+    """A real model or head, its caches and hidden states its own, whose scores pick each row's token + step."""
 
     def __init__(self, part, step=1):
         self.part, self.step = part, step
@@ -732,8 +730,7 @@ class _Scripted:
         logits, hidden = out if kw.get("with_hidden") else (out, None)
         V = self.part.vocab_size
         ids = ids[:, -1:] if last_logits else ids
-        step = self.step(ids) if callable(self.step) else self.step
-        logits = mx.depends(10.0 * (((ids + step) % V)[..., None] == mx.arange(V)), logits)
+        logits = mx.depends(10.0 * (((ids + self.step) % V)[..., None] == mx.arange(V)), logits)
         return logits if hidden is None else (logits, hidden)
 
 
@@ -807,30 +804,6 @@ def test_state_after_a_copy_is_that_of_the_tokens_kept(filled, prompt, head_step
         for got, want in zip(*held, strict=True):
             off = 0.05 * np.linalg.norm(want) if want.dtype.kind == "f" else 0  # token ids are exact
             assert np.linalg.norm(got - want) <= off, (k, more, got.shape)
-
-
-@pytest.mark.parametrize("head_step", [1, 2, lambda ids: 1 + ids % 2], ids=["right_head", "wrong_head", "half_right"])
-def test_tokens_handed_out_late_change_neither_tokens_nor_state(filled, monkeypatch, head_step):
-    """Closed after any token, with every guess accepted, none, or the first of two: what later tokens read is the
-    same bit for bit."""
-    m, h = _Scripted(filled[0]), _Scripted(filled[1], head_step)
-    ids = [5 + i * 7 % 90 for i in range(80)]
-
-    def run(late, n):
-        monkeypatch.setattr(sp, "on", lambda name: late if name == "late-yield" else on(name))
-        cache, head_cache, stats = m.make_cache(256), h.make_cache(256), sp.Stats()
-        stream = sp.speculative_greedy_stream(m, h, mx.array([ids]), cache, head_cache, stats=stats)
-        tokens = [next(stream) for _ in range(n)]
-        stream.close()
-        counts = stats.rounds, stats.accepted, cache.position, head_cache.position
-        return tokens, counts, _held(cache, head_cache, stats.pending, _unpacker(filled))
-
-    for n in range(1, 10):
-        (tokens, counts, held), (want, want_counts, want_held) = run(True, n), run(False, n)
-        assert tokens == want == [ids[-1] + 1 + i for i in range(n)]
-        assert counts == want_counts
-        for a, b in zip(held, want_held, strict=True):
-            assert np.array_equal(a, b), (n, a.shape)
 
 
 @pytest.mark.parametrize("prompt", [30, 80], ids=["prompt_path", "compiled"])

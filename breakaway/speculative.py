@@ -271,7 +271,6 @@ def _drop(cache, n: int) -> None:
 @dataclass
 class _Round:
     wait: list  # what the host waits for
-    tokens: mx.array  # what the round checks, [t, d]
     d: mx.array  # the guesses (1, W): depth chained ones, or COPIED copied ones
     nexts: mx.array  # (1, W + 1): the token that follows when k guesses are accepted, at k
     hidden: mx.array  # the main model's hidden states for [t, guesses] (1, W + 1, H)
@@ -328,19 +327,9 @@ def _speculate(
             mx.eval(head.forward(cur.d[:, :j], head_cache, inputs=(cur.hidden[:, :j],)))
         stats.pending = cur.hidden[:, j : j + 1]
 
-    def kept(cur, k):
-        """Keep t and k guesses of cur's round; returns the token after them, and the head's next ids."""
-        model.keep(cache, k + 1)
-        last = cur.nexts[:, k : k + 1]
-        return last, last if k == 0 else mx.concatenate([cur.d[:, :k], last], axis=1)
-
     def back(mark):
-        """Undo a round built ahead. Once its guesses are sent, the mark has only the position of the head's cache."""
         _back(cache, mark[0])
-        if isinstance(mark[1], int):
-            _drop(head_cache, head_cache.position - mark[1])
-        else:
-            _back(head_cache, mark[1])
+        _back(head_cache, mark[1])
 
     # t goes out before the first round is built: a rollback mark held while that round ran would make its first
     # write copy every cache array.
@@ -378,25 +367,11 @@ def _speculate(
             stats.copy_accepted += k
             copies.observe(k)
         shortlist.saw(out)
-        # A round built ahead means that another one follows and that no cache grows for it. Copies are looked up
-        # after the tokens are out, so with them a round can't be sent before.
-        late = on("late-yield") and copies is None and nxt is not None
         if k < depth and nxt is not None:
             back(mark)
             # Drop the discarded round first: MLX writes a cache array in place only when
             # nothing else holds it, otherwise the next write copies the whole buffer.
             nxt = mark = None
-        if late:
-            # The guesses run while the tokens are handed out. The check stays unsent: its gather would hold the
-            # tokens back until the guesses are done, and a stream closed here could not undo it.
-            # The mark lets go of the head's arrays first, or the guesses' first write would copy them.
-            if nxt is None:
-                mark = _mark(cache), head_cache.position
-                last, ids = kept(cur, k)
-                nxt = round_(last, cur.hidden[:, : k + 1], ids, keys, on("early-head"))
-            else:
-                mark = mark[0], mark[1][1]
-            mx.async_eval(nxt.tokens)
         for j, tok in enumerate(out):
             if copies is not None:
                 copies.append(tok)
@@ -418,14 +393,16 @@ def _speculate(
         # No rollback from here: drop the mark's references so the next round writes in place.
         mark = None
         if nxt is None:
-            last, ids = kept(cur, k)
+            model.keep(cache, k + 1)
+            last = cur.nexts[:, k : k + 1]
+            ids = last if k == 0 else mx.concatenate([cur.d[:, :k], last], axis=1)
             if copied:
                 nxt = copy_round([out[-1], *copied], keys)
                 # The head guesses nothing this round, but its cache still needs the rows of these tokens.
                 head.forward(ids, head_cache, inputs=(cur.hidden[:, : k + 1],))
             else:
                 # The GPU is idle, so the head's guesses run while the check is built. A round built ahead can't send
-                # them while its mark holds the head's cache: their write would copy it.
+                # them: the mark holds the head's cache, and its write would copy it.
                 nxt = round_(last, cur.hidden[:, : k + 1], ids, keys, on("early-head"))
         cur, copying = nxt, bool(copied)
         cur.fill()
@@ -528,7 +505,7 @@ def speculative_greedy_stream(
             k = _accepted([a == b for a, b in zip(pv, dv)])
             return k, dv[:k] + [pv[k]]
 
-        return _Round([d, picks, packet], tokens, d, picks, hidden, read)
+        return _Round([d, picks, packet], d, picks, hidden, read)
 
     no_keys = lambda: None
     yield from _speculate(
@@ -639,7 +616,7 @@ def speculative_sample_stream(
             k = _accepted(ok)
             return k, dv[:k] + [nv[k]]
 
-        return _Round([accepted, d, nexts, packet], tokens, d, nexts, hidden, read)
+        return _Round([accepted, d, nexts, packet], d, nexts, hidden, read)
 
     yield from _speculate(
         model,
