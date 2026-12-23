@@ -13,7 +13,9 @@ _SOURCE = """
     const uint lid = thread_position_in_threadgroup.x;
     const uint simd_lid = thread_index_in_simdgroup;
     const uint simd_gid = simdgroup_index_in_threadgroup;
-SCORES_IN
+    // At run time: as a template value each block count builds its own kernel.
+    const int NB = int(scores_shape[1]);
+    const device float* s = scores + size_t(row) * NB;
 
     threadgroup atomic_uint hist[256];
     threadgroup uint sel[3];  // prefix, k left, unused
@@ -28,7 +30,7 @@ SCORES_IN
         int idx = int(lid) * EPT + e;
         uint key = 0xFFFFFFFFu;
         if (idx < NB) {
-            float v = -SCORE;
+            float v = -s[idx];
             if (!metal::isnan(v)) {
                 uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
                 key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
@@ -134,41 +136,11 @@ SCORES_IN
     }
 """
 
-# At run time: as a template value each block count builds its own kernel.
-_SCORES = """
-    const int NB = int(scores_shape[1]);
-    const device float* s = scores + size_t(row) * NB;
-"""
-
-# The score from the 4 heads' q . key products (B, 4, S, n), as Indexer._block_scores computes it:
-# MLX's Maximum against 0, the heads added in the order of its small strided reduce, its Divide.
-_HEADS = """
-    const int S = int(heads_shape[2]);
-    const int NB = int(heads_shape[3]);
-    const size_t hs = size_t(S) * NB;
-    const device float* s = heads + (size_t(row / S) * 4 * S + row % S) * NB;
-    const int masked_from = MASKED ? n_complete[row] : NB;
-"""
-_HEAD_SCORE = (
-    "(idx >= masked_from ? -INFINITY : "
-    "(((relu(s[idx]) + relu(s[idx + hs])) + relu(s[idx + 2 * hs])) + relu(s[idx + 3 * hs])) / scale[0])"
-)
-_RELU = """
-inline float relu(float x) { return metal::isnan(x) ? x : (x > 0.0f ? x : 0.0f); }
-"""
-
 _kernel = mx.fast.metal_kernel(
     name="block_select",
     input_names=["scores", "n_complete", "last_visible", "last_row"],
     output_names=["tok", "valid"],
-    source=_SOURCE.replace("SCORES_IN", _SCORES).replace("SCORE", "s[idx]"),
-)
-_heads_kernel = mx.fast.metal_kernel(
-    name="block_select_heads",
-    input_names=["heads", "scale", "n_complete", "last_visible", "last_row"],
-    output_names=["tok", "valid"],
-    header=_RELU,
-    source=_SOURCE.replace("SCORES_IN", _HEADS).replace("SCORE", _HEAD_SCORE),
+    source=_SOURCE,
 )
 
 
@@ -181,42 +153,18 @@ def select(scores: mx.array, n_complete: mx.array, last_visible: mx.array, last_
     to (B, S, 1); k = min(budget // r, n). Returns (tok int32, valid bool), each
     (B, S, (k + 1) * r)."""
     B, S, n = scores.shape
-    inputs = [scores.reshape(B * S, n).astype(mx.float32)]
-    return _launch(_kernel, inputs, (B, S, n), n_complete, last_visible, last_row, r, k)
-
-
-def select_heads(
-    heads: mx.array,
-    scale: float,
-    masked: bool,
-    n_complete: mx.array,
-    last_visible: mx.array,
-    last_row: int,
-    r: int,
-    k: int,
-):
-    """select on the scores Indexer._block_scores makes from heads (B, 4, S, n) float32, the 4 heads'
-    q . key products: their relus summed, divided by scale, and -inf from n_complete on when masked."""
-    B, _, S, n = heads.shape
-    inputs = [heads, mx.array([scale], mx.float32)]
-    masked = [("MASKED", masked)]
-    return _launch(_heads_kernel, inputs, (B, S, n), n_complete, last_visible, last_row, r, k, masked)
-
-
-def _launch(kernel, inputs, shape, n_complete, last_visible, last_row, r, k, template=()):
-    B, S, n = shape
     R = B * S
     kp = 1 << max(k - 1, 1).bit_length()
     ept = 1 << max(-(-n // TG) - 1, 0).bit_length()  # keys per thread; any value gives the same selection
     lv = mx.broadcast_to(last_visible, (B, S, 1)).reshape(R).astype(mx.int32)
-    tok, valid = kernel(
+    tok, valid = _kernel(
         inputs=[
-            *inputs,
+            scores.reshape(R, n).astype(mx.float32),
             n_complete.reshape(R).astype(mx.int32),
             lv,
             mx.array([last_row], dtype=mx.int32),
         ],
-        template=[("K", k), ("KP", kp), ("RR", r), ("EPT", ept), ("TG", TG), *template],
+        template=[("K", k), ("KP", kp), ("RR", r), ("EPT", ept), ("TG", TG)],
         grid=(TG, R, 1),
         threadgroup=(TG, 1, 1),
         output_shapes=[(R, (k + 1) * r), (R, (k + 1) * r)],
