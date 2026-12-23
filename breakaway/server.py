@@ -734,7 +734,7 @@ def main(argv=None, from_cli: bool = False):
     p.add_argument(
         "--depth",
         type=int,
-        choices=[1, 2],
+        choices=[1, 2, 3] if on("three-guesses") else [1, 2],
         default=DEPTH,
         help=f"guesses the head chains a round (default: {DEPTH})",
     )

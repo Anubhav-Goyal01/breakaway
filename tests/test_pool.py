@@ -95,6 +95,21 @@ def test_slots_hold_the_files_rows_and_the_least_recent_goes_first(checkpoint):
         f.close()
 
 
+def test_a_pass_reads_only_the_experts_the_slots_lack(checkpoint, monkeypatch):
+    p, read, offsets = pooled(checkpoint)._pools[1], pool._read, []
+    p.ensure(np.array([5, 9, 7, 1]))
+    monkeypatch.setattr(pool, "on", lambda name: True)
+    monkeypatch.setattr(pool, "_read", lambda job: (offsets.append(job[1]), read(job)))
+    full = p.whole()
+    for key, (_, offset, stride) in p.source.items():
+        name = f"model.layers.1.mlp.switch_mlp.{key[0]}.{key[1]}"
+        file = safetensors_index(checkpoint)[name]["file"]
+        want = np.fromfile(file, dtype=np.uint8, count=p.E * stride, offset=offset)
+        assert np.array_equal(full.rows[key].view(np.uint8).reshape(-1), want), key
+        assert not {offset + e * stride for e in (5, 9, 7, 1)} & set(offsets), key
+    assert len(offsets) == (p.E - 4) * len(p.source)
+
+
 def test_mlx_reads_the_slots_in_place(checkpoint):
     """A slot filled after MLX has evaluated its view must show in the view: a copy would serve stale experts."""
     model = pooled(checkpoint)

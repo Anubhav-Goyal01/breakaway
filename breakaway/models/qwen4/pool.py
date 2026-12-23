@@ -1,27 +1,29 @@
 """Qwen4's routed experts read from the checkpoint file as tokens need them, for a Mac whose memory can't hold them all.
 
 Each layer keeps Options.expert_slots experts in page-aligned host memory that MLX reads in place. A token's missing
-experts are read from the file into the least recently used slots. A prompt would miss on every expert, so it runs
-a layer at a time: the layer reads all its experts once and runs every chunk of the prompt."""
+experts are read from the file into the least recently used slots. A prompt routes to nearly every expert, so it
+runs a layer at a time: the layer brings all its experts into memory once, copying those in its slots and reading the
+rest, and runs every chunk of the prompt."""
 
 import fcntl
 import mmap
 import os
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 
 from breakaway.runtime import state_arrays
+from breakaway.switches import on
 from breakaway.tables import DTYPES, safetensors_index
 
 from .model import _HOST_ROWS, Experts
 
 PARTS = ("gate_proj", "up_proj", "down_proj")
 FIELDS = ("weight", "scales", "biases")
-# A pass reads every expert in the file, which takes seconds; a shorter stretch goes a token at a time.
+# A pass needs every expert, most of them read from the file: seconds. A shorter stretch goes a token at a time.
 PASS_FROM = 64
 # Tokens a pass runs: every chunk's streams are alive until its last layer.
 PASS_ROWS = 16384
@@ -80,8 +82,9 @@ class LayerPool:
         self.lru: OrderedDict[int, None] = OrderedDict()
         self.free = list(range(K - 1, -1, -1))
 
-    def ensure(self, ids: np.ndarray) -> np.ndarray:
-        """The slots holding experts `ids` (any shape), the missing ones read from the file first."""
+    def ensure(self, ids: np.ndarray, warm: "LayerPool | None" = None) -> np.ndarray:
+        """The slots holding experts `ids` (any shape), the missing ones read from the file first.
+        Those that `warm`, another pool of this layer, holds are copied from it instead."""
         flat = ids.reshape(-1)
         want = dict.fromkeys(int(e) for e in flat)
         if len(want) > self.K:
@@ -90,7 +93,7 @@ class LayerPool:
         for e in want:
             if self.slot_of[e] >= 0:
                 self.lru.move_to_end(int(self.slot_of[e]))
-        jobs = []
+        jobs, copies = [], []
         for e in missing:
             if self.free:
                 s = self.free.pop()
@@ -100,10 +103,17 @@ class LayerPool:
                 self.slot_of[self.expert_in[s]] = -1
             self.slot_of[e], self.expert_in[s] = s, e
             self.lru[s] = None
+            if warm is not None and warm.slot_of[e] >= 0:
+                copies.extend((self.rows[key][s], warm.rows[key][warm.slot_of[e]]) for key in self.source)
+                continue
             for key, (fd, offset, stride) in self.source.items():
                 jobs.append((fd, offset + e * stride, self.rows[key][s]))
         try:
-            list(_READERS.map(_read, jobs))
+            reads = _READERS.map(_read, jobs)
+            # One row at a time, on this thread while the readers wait on the disk: no temporary to hold.
+            for row, held in copies:
+                row[...] = held
+            list(reads)
         except OSError:
             self._forget(missing)
             raise
@@ -117,9 +127,10 @@ class LayerPool:
             self.free.append(s)
 
     def whole(self) -> "LayerPool":
-        """Every expert of the layer in its own memory, expert e in row e; reads the file, MLX untouched."""
+        """Every expert of the layer in its own memory, expert e in row e: those in this pool's slots are copied, the
+        rest read from the file. MLX untouched. No slot may be refilled meanwhile."""
         full = LayerPool(self.li, self.index, self.E, self.fds)
-        full.ensure(np.arange(self.E))
+        full.ensure(np.arange(self.E), self if on("pool-copy") else None)
         return full
 
     def serve(self, experts: Experts, cls: type) -> None:
@@ -193,6 +204,10 @@ def attach(model, path: Path, weights: dict) -> dict:
         pool.serve(experts, PooledExperts)
         pools.append(pool)
     object.__setattr__(model, "_pools", pools)
+    if on("parallel-pages"):
+        # Where the experts don't fit, the tables' pages don't stay in memory either.
+        for li in model._host_layers:
+            model.model.layers[li].ple.ple_embedding._pages.reads_few = True
     slots = {
         f"model.layers.{pool.li}.mlp.switch_mlp.{part}.{f}": pool.arrays[part, f]
         for pool in pools
@@ -223,8 +238,8 @@ def prefill(model, tokens: mx.array, cache, chunk: int) -> mx.array:
 
 
 def _pass(model, chunks: list, cache) -> mx.array:
-    """One pass over the layers: each reads all its experts (the next layer's are read meanwhile) and runs
-    every chunk, so the pass costs one read of the experts in the file instead of one per chunk."""
+    """One pass over the layers: each brings in all its experts (the next layer's come in meanwhile) and runs
+    every chunk, so the pass costs at most one read of the experts in the file instead of one per chunk."""
     S, start = sum(t.shape[1] for t in chunks), cache.position
     cache.pending = None
     if start + S > cache.max_len:
@@ -235,27 +250,31 @@ def _pass(model, chunks: list, cache) -> mx.array:
     (ple,) = model._host_layers
     carry = [(mx.tile(body.embed_tokens(t), (1, 1, body.hc)), None) for t in chunks]
     ahead = _AHEAD.submit(pools[0].whole)
-    for li, layer in enumerate(body.layers):
-        full = ahead.result()
-        if li + 1 < len(body.layers):
-            ahead = _AHEAD.submit(pools[li + 1].whole)
-        experts, state, at = layer.mlp.switch_mlp, cache.states[li], start
-        full.serve(experts, Experts)
-        try:
-            for c, t in enumerate(chunks):
-                h, residual = carry[c]
-                mark = _HOST_ROWS.set(model._host_inputs(t, cache) if li == ple else None)
-                try:
-                    h, residual = layer.step(h, residual, t, state, at, 0)
-                finally:
-                    _HOST_ROWS.reset(mark)
-                mx.eval(h, residual, state_arrays(state))
-                carry[c] = (h, residual)
-                at += t.shape[1]
-        finally:
-            pools[li].serve(experts, PooledExperts)
-        del full
-        mx.clear_cache()
+    try:
+        for li, layer in enumerate(body.layers):
+            full = ahead.result()
+            if li + 1 < len(body.layers):
+                ahead = _AHEAD.submit(pools[li + 1].whole)
+            experts, state, at = layer.mlp.switch_mlp, cache.states[li], start
+            full.serve(experts, Experts)
+            try:
+                for c, t in enumerate(chunks):
+                    h, residual = carry[c]
+                    mark = _HOST_ROWS.set(model._host_inputs(t, cache) if li == ple else None)
+                    try:
+                        h, residual = layer.step(h, residual, t, state, at, 0)
+                    finally:
+                        _HOST_ROWS.reset(mark)
+                    mx.eval(h, residual, state_arrays(state))
+                    carry[c] = (h, residual)
+                    at += t.shape[1]
+            finally:
+                pools[li].serve(experts, PooledExperts)
+            del full
+            mx.clear_cache()
+    finally:
+        # A pass that failed: the next layer's slots may still be being copied, and the next token could refill them.
+        wait([ahead])
     _, mixed, _ = body.hyper_connection_mixer.read(*carry[-1])
     logits = model.lm_head(mixed[:, -1:])
     mx.eval(logits)
