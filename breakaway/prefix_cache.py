@@ -432,11 +432,13 @@ def load_engine(args) -> PrefixCache:
     probe = package.build(package.Config.from_file(path / "config.json"), package.Options(kv_bits=args.kv_bits))
     lens = args.slot_lens or [args.max_len] * args.slots
     rows = min(sum(lens), args.held_cap or sum(lens))
-    # The head checks its guesses in calls of several tokens; experts read from the file run one token a call.
-    mtp = None if args.expert_slots else args.mtp
+    # Checking guesses takes calls of several tokens, and experts read from the file run one token a call.
+    mtp = args.mtp if not args.expert_slots or on("pool-guess") else None
+    # A copy's check is a longer call than their slots allow for.
+    copies = args.copy_drafts and not args.expert_slots
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
     # The two steps of a depth-2 round are left to the margin; a copy's are large enough to count.
-    steps = COPIED if mtp and args.copy_drafts else 0
+    steps = COPIED if mtp and copies else 0
     cache = sum(cache_bytes(part, len(lens), rows, args.snapshots, steps) for part in parts)
     del probe, parts
     working_set = mx.device_info().get("max_recommended_working_set_size", 0)
@@ -445,7 +447,12 @@ def load_engine(args) -> PrefixCache:
         files = [*path.glob("model-0*.safetensors"), *([Path(mtp)] if mtp else [])]
         resident = fits(working_set, sum(f.stat().st_size for f in files), cache)
     if args.expert_slots:
-        options = package.Options(expert_slots=args.expert_slots, compile_decode=False, kv_bits=args.kv_bits)
+        options = package.Options(
+            expert_slots=args.expert_slots,
+            expert_rows=args.depth + 1 if mtp else 1,
+            compile_decode=False,
+            kv_bits=args.kv_bits,
+        )
         model = load(path, options=options)
     elif resident:
         model = load(path, options=package.Options(host_gather=False, kv_bits=args.kv_bits), map_host=False)
@@ -465,7 +472,7 @@ def load_engine(args) -> PrefixCache:
         route_after=args.route_after,
         slot_lens=args.slot_lens,
         held_cap=args.held_cap or None,
-        copy_drafts=args.copy_drafts,
+        copy_drafts=copies,
     )
     engine.keep_windows = args.log_divergence
     if working_set and not fits(working_set, in_use, cache):

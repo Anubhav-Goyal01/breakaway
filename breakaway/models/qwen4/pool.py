@@ -84,6 +84,7 @@ class LayerPool:
         self.lru: OrderedDict[int, None] = OrderedDict()
         self.free = list(range(K - 1, -1, -1))
         self.picks: list[mx.array] = []  # RecordedExperts: the last two calls' experts
+        self.most_picks = K  # PooledExperts: what one call may route to
 
     def ensure(self, ids: np.ndarray, warm: "LayerPool | None" = None) -> np.ndarray:
         """The slots holding experts `ids` (any shape), the missing ones read from the file first.
@@ -189,7 +190,7 @@ class RecordedExperts(Experts):
 
 
 class PooledExperts(Experts):
-    """Experts whose weights are a LayerPool's slots: one row per call, its picks read on the host."""
+    """Experts whose weights are a LayerPool's slots: Options.expert_rows rows a call, their picks read on the host."""
 
     resident = False
 
@@ -197,9 +198,12 @@ class PooledExperts(Experts):
         return []
 
     def __call__(self, x: mx.array, idx: mx.array, both: mx.array | None = None) -> mx.array:
-        if idx.size != idx.shape[-1]:
-            raise RuntimeError("pooled experts run one token per call; a prompt runs a layer at a time (pool.prefill)")
         pool: LayerPool = self.__dict__["_pool"]
+        if idx.size > pool.most_picks:
+            raise RuntimeError(
+                "pooled experts run one token per call, or the few of Options.expert_rows; "
+                "a prompt runs a layer at a time (pool.prefill)"
+            )
         slots = mx.array(pool.ensure(np.array(idx)).astype(np.uint32))
         return super().__call__(x, slots, mx.concatenate([slots, slots + pool.K], axis=-1) if pool.stacked else None)
 
@@ -213,8 +217,12 @@ def attach(model, path: Path, weights: dict) -> dict:
     K = model.options.expert_slots
     if model.options.compile_decode:
         raise ValueError("expert_slots needs compile_decode off: a compiled step can't read the router's picks")
-    if not model.config.num_experts_per_tok <= K < model.config.num_experts:
-        raise ValueError(f"expert_slots: {model.config.num_experts_per_tok} to {model.config.num_experts - 1}, not {K}")
+    # Tokens of one call may share no expert, and all of the call's must be in the slots at once.
+    picks = model.options.expert_rows * model.config.num_experts_per_tok
+    if not picks <= K < model.config.num_experts:
+        raise ValueError(f"expert_slots: {picks} to {model.config.num_experts - 1}, not {K}")
+    if picks >= Experts.SORT_FROM:
+        raise ValueError(f"expert_rows: {picks} picks a call, and pooled experts take under {Experts.SORT_FROM}")
     index, fds = safetensors_index(path), {}
     for file in {entry["file"] for name, entry in index.items() if ".mlp.switch_mlp." in name}:
         fds[file] = os.open(file, os.O_RDONLY)
@@ -233,6 +241,7 @@ def attach(model, path: Path, weights: dict) -> dict:
                 if got != (want.shape, want.dtype):
                     raise ValueError(f"{name}: expected shape {want.shape}, got {got[0]} ({index[name]['dtype']})")
         pool = LayerPool(li, index, K, fds)
+        pool.most_picks = picks
         pool.serve(experts, PooledExperts)
         pools.append(pool)
     object.__setattr__(model, "_pools", pools)
@@ -249,31 +258,38 @@ def attach(model, path: Path, weights: dict) -> dict:
     return {**weights, **slots}
 
 
-def prefill(model, tokens: mx.array, cache, chunk: int, cancel=None) -> mx.array | None:
+def prefill(model, tokens: mx.array, cache, chunk: int, cancel=None, on_hidden=None) -> mx.array | None:
     """Run tokens (1, S) at the cache's position and advance it; returns the last position's logits (1, 1, vocab).
     From PASS_FROM tokens the chunks end at positions that are multiples of chunk, where PrefixCache ends them.
     cancel: an event; set, the pass under way stops at its next layer, the cache goes back to where that pass started,
-    and the result is None."""
+    and the result is None.
+    on_hidden: called with the hidden states a draft head reads, in order, some rows (1, R, H) at a time."""
     tokens = tokens.astype(mx.int32)
     S = tokens.shape[1]
     if S < PASS_FROM:
-        last = None
+        last, hidden = None, []
         for t in range(S):
             if last is not None:
                 mx.eval(last)
-            last = model.forward(tokens[:, t : t + 1], cache)
+            last = model.forward(tokens[:, t : t + 1], cache, with_hidden=on_hidden is not None)
+            if on_hidden is not None:
+                last, h = last
+                hidden.append(h)
+        if hidden:
+            on_hidden(mx.concatenate(hidden, axis=1))
         return last
     ends = [*range(chunk - cache.position % chunk, S, chunk), S]
     chunks = [tokens[:, a:b] for a, b in zip([0, *ends], ends)]
     n = max(PASS_ROWS // chunk, 1)
     for i in range(0, len(chunks), n):
-        last = _pass(model, chunks[i : i + n], cache, warm=i + n >= len(chunks) and on("warm-pool"), cancel=cancel)
+        warm = i + n >= len(chunks) and on("warm-pool")
+        last = _pass(model, chunks[i : i + n], cache, warm=warm, cancel=cancel, on_hidden=on_hidden)
         if last is None:
             return None
     return last
 
 
-def _pass(model, chunks: list, cache, warm: bool, cancel=None) -> mx.array | None:
+def _pass(model, chunks: list, cache, warm: bool, cancel=None, on_hidden=None) -> mx.array | None:
     """One pass over the layers: each brings in all its experts (the next layer's come in meanwhile) and runs
     every chunk, so the pass costs at most one read of the experts in the file instead of one per chunk.
     warm: leave the experts of the last tokens in the slots."""
@@ -324,4 +340,8 @@ def _pass(model, chunks: list, cache, warm: bool, cancel=None) -> mx.array | Non
     logits = model.lm_head(mixed[:, -1:])
     mx.eval(logits)
     cache.position = start + S
+    if on_hidden is not None:
+        for c in range(len(carry)):
+            on_hidden(body.hyper_connection_mixer.read(*carry[c])[0])
+            carry[c] = None
     return logits

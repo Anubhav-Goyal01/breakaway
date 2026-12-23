@@ -259,6 +259,41 @@ def test_a_pass_cancelled_between_layers_leaves_a_cache_the_next_request_can_use
     assert replies[1] == replies[0]
 
 
+def test_guesses_read_and_check_what_the_resident_model_gives(checkpoint, monkeypatch):
+    """What the draft head reads from two stretches of a prompt, then calls of three tokens that keep one or two."""
+    from breakaway.speculative import feed
+
+    class Head:
+        def __init__(self):
+            self.ids, self.rows = [], []
+
+        def forward(self, ids, cache, inputs):
+            self.ids += ids[0].tolist()
+            self.rows.append(np.array(inputs[0].astype(mx.float32))[0])
+
+        arrays = staticmethod(list)
+
+    monkeypatch.setattr(pool, "PASS_FROM", 1)
+    monkeypatch.setattr(pool, "PASS_ROWS", CHUNK)
+    ids, out = mx.array([tokens(230, seed=11)]), []
+    for model in (
+        resident(checkpoint),
+        load(checkpoint, options=Options(expert_slots=12, expert_rows=3, compile_decode=False)),
+    ):
+        cache, head, seen = model.make_cache(512), Head(), []
+        _, pending = feed(model, head, ids[:, :150], cache, head, None, CHUNK)
+        logits, pending = feed(model, head, ids[:, 150:190], cache, head, pending, CHUNK)
+        seen += [logits, pending]
+        for i in range(10):
+            logits, hidden = model.forward(ids[:, 190 + 4 * i : 193 + 4 * i], cache, keep_steps=True, with_hidden=True)
+            mx.eval(logits, hidden)
+            model.keep(cache, 1 + i % 2)
+            seen += [logits, hidden]
+        assert head.ids == ids[0, 1:190].tolist()
+        out.append([np.concatenate(head.rows), *(np.array(a.astype(mx.float32)) for a in seen)])
+    assert all(np.array_equal(a, b) for a, b in zip(*out, strict=True))
+
+
 def test_a_corrupted_expert_row_is_caught(checkpoint, tmp_path):
     """The comparison above must fail when one expert the run uses differs in the file."""
     full, ours = resident(checkpoint), pooled(checkpoint)

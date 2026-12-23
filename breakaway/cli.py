@@ -33,7 +33,7 @@ PLANS = (
     # The 2-bit model thinks longer, so it gets a lower budget.
     (24, 2, 65536, (*SMALL, "--think-budget", "2048")),
     # The 2-bit model doesn't fit: each layer keeps 97 of its 256 routed experts in memory and reads the rest from
-    # the file, and the server runs without the draft head.
+    # the file, and the server runs without the draft head unless the pool-guess switch is on.
     (16, 2, 65536, (*SMALL, "--think-budget", "2048", "--expert-slots", "97")),
 )
 # Small Macs' windows by the GPU memory macOS lets MLX use: MLX's peak (GiB) on a prompt filling each window, by the
