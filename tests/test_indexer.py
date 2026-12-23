@@ -59,14 +59,12 @@ def test_scoring_in_parts_picks_the_same_blocks(monkeypatch, use_kernels, rows):
     "memory_gb, cap, parts",
     [
         (48, 4 * HEADS * S * BLOCKS, [S]),
-        (48, 4 * HEADS * S * BLOCKS - 1, [S - 1, 1]),
-        (48, 4 * HEADS * 600 * BLOCKS, [600, 600, 600, 248]),
-        (48, 1, [256] * 8),
+        (48, 4 * HEADS * S * BLOCKS - 1, [256] * 8),
         (36, 4 * HEADS * S * BLOCKS, [256] * 8),
     ],
 )
 def test_whole_chunk_scores_keep_to_the_memory_cap(monkeypatch, use_kernels, memory_gb, cap, parts):
-    """Each part's scores fit the cap (never under 256 rows), one part is left lazy, and the picks don't change."""
+    """The whole chunk if its scores fit the cap, 256 rows at a time if not; one part is left lazy, same picks."""
     call = _indexer_call(use_kernels)
     want = call()
     scored, waits = [], []
@@ -86,3 +84,10 @@ def test_whole_chunk_scores_keep_to_the_memory_cap(monkeypatch, use_kernels, mem
     assert scored == parts
     assert len(waits) == (len(parts) if len(parts) > 1 else 0)
     assert all(mx.array_equal(a, b).item() for a, b in zip(got, want, strict=True))
+
+
+@pytest.mark.parametrize("tokens, rows", [(4096, 2048), (65536, 2048), (65540, 256), (131072, 256)])
+def test_whole_chunk_scores_stop_at_64k_tokens(monkeypatch, tokens, rows):
+    monkeypatch.setattr(qwen4_model, "on", lambda name: name == "whole-chunk-scores")
+    monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": 48 << 30})
+    assert qwen4_model._score_rows(4, 2048, tokens // 4) == rows
