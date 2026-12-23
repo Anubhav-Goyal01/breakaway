@@ -1802,6 +1802,9 @@ class _FakeEngine:
 
         return stream(), 0
 
+    def keep_reply(self, ids):
+        pass
+
 
 def _fake_server(qwen4_path, engine, log=None):
     from breakaway.server import serve
@@ -2066,6 +2069,9 @@ def test_a_reply_reread_after_its_thinking_copies_from_the_same_text(copy_from):
 
         def resume(self, *args):
             return None
+
+        def keep_reply(self, ids):
+            pass
 
     job = Job([3, 1], 8, None, 0, think_budget=1, think_end=2, think_close=(2,), copy_from=copy_from)
     _run_job(Engine(), job, {0})
@@ -2423,6 +2429,46 @@ def test_a_snapshot_at_turn_end_serves_a_prompt_that_starts_another_message_ther
     out, hit = reply(warm, follow_up)
     assert hit == end
     assert out == reply(fresh(), follow_up)[0]
+
+
+@pytest.mark.parametrize("with_head", [False, True])
+def test_a_prompt_that_goes_on_from_the_reply_starts_at_its_end(with_head):
+    """The tokens are those of a stream resumed from where the reply was closed. A prompt with one other token in the
+    reply starts from turn_end."""
+    from mlx.utils import tree_map
+
+    from breakaway.models.qwen4 import mtp
+    from breakaway.prefix_cache import PrefixCache
+
+    from .test_speculative import _random_like, _random_tiny
+
+    model, head = _random_tiny(), None
+    if with_head:
+        head = mtp.Qwen4MTP(model)
+        head.update(tree_map(_random_like, head.parameters()))
+    ids = [5 + i % 50 for i in range(203)]
+    end = len(ids) - 3
+    more = [60 + i % 30 for i in range(40)]
+
+    def replied():
+        engine = PrefixCache(model, head, max_len=1024, snapshots=2, slots=1)
+        stream, _ = engine.start(ids, 20, None, 0, turn_end=end)
+        out = [next(stream) for _ in range(6)]
+        stream.close()
+        return engine, out
+
+    engine, out = replied()
+    want = list(engine.resume(len(ids + out + more), [out[-1], *more], 8, None, 0))
+    engine, out = replied()
+    engine.keep_reply(ids + out)
+    stream, hit = engine.start(ids + out + more, 8, None, 0)
+    assert hit == len(ids + out) - with_head  # with the head, the last token was not fed yet
+    assert list(stream) == want
+
+    engine, out = replied()
+    engine.keep_reply(ids + out)
+    out[2] = (out[2] + 1) % 50
+    assert engine.start(ids + out + more, 8, None, 0)[1] == end
 
 
 @pytest.mark.parametrize("copy_drafts", [False, True])

@@ -5,6 +5,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from breakaway.switches import on
+
 
 @dataclass
 class _Entry:
@@ -23,10 +25,13 @@ class _Slot:
     head_cache: object
     empty: _Entry
     entries: list = field(default_factory=list)
+    # The end of the last reply: the state the cache was left with, so it takes no memory until a request moves on.
+    reply: _Entry | None = None
     used: int = 0  # when it last served a request (PrefixCache.clock)
     max_len: int = 0  # positions its cache holds
     # The end of its first turn (the tools), 0 before one is taken.
     pin = property(lambda self: max((len(e.ids) for e in self.entries if e.pinned), default=0))
+    ends = property(lambda self: [*self.entries, self.reply] if self.reply else self.entries)
 
 
 DEPTH = 2  # guesses the head chains a round unless --depth says otherwise
@@ -90,7 +95,7 @@ class PrefixCache:
 
         def match(slot):
             return max(
-                (len(e.ids) for e in slot.entries if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids),
+                (len(e.ids) for e in slot.ends if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids),
                 default=0,
             )
 
@@ -112,8 +117,9 @@ class PrefixCache:
         return slot
 
     def _divergence(self, ids: list) -> dict:
-        """Where ids leave the longest prompt the chosen slot has held, and with keep_windows the tokens around it."""
-        longest = max((e.ids for e in self.entries), key=len, default=())
+        """Where ids leave the longest prompt (and its reply) the chosen slot has held, and with keep_windows the tokens
+        around it."""
+        longest = max((e.ids for e in self.slot.ends), key=len, default=())
         if not longest:
             return {}
         n = min(len(ids), len(longest))
@@ -167,7 +173,7 @@ class PrefixCache:
             self.model.restore(slot.cache, to.main)
             if self.head:
                 self.head.restore(slot.head_cache, to.head)
-        slot.entries = [e for e in kept if len(e.ids) <= len(to.ids)]
+        slot.entries, slot.reply = [e for e in kept if len(e.ids) <= len(to.ids)], None
         self.model.shrink(slot.cache, len(to.ids))
         if self.head:
             self.head.shrink(slot.head_cache, len(to.ids))
@@ -244,21 +250,25 @@ class PrefixCache:
         self.slot = self._choose(ids, P + n + 2)  # a speculative round may feed two tokens past the last
         self.clock += 1
         self.slot.used = self.clock
-        held = max((len(e.ids) for e in self.entries), default=0)
+        held = max((len(e.ids) for e in self.slot.ends), default=0)
         div = self._divergence(ids)  # before this slot's snapshots past the match go
-        start = self.empty
-        for e in sorted(self.entries, key=lambda e: -len(e.ids)):
+        start, ends = self.empty, sorted(self.slot.ends, key=lambda e: -len(e.ids))
+        reply, self.slot.reply = self.slot.reply, None
+        for e in ends:
             if len(e.ids) <= P - 1 and tuple(ids[: len(e.ids)]) == e.ids:
                 try:
                     self._restore(e)
                 except ValueError:  # its tokens were rewritten since
-                    self.entries.remove(e)
+                    if e is not reply:
+                        self.entries.remove(e)
                     continue
                 start = e
                 break
         if start is self.empty:
             self._restore(self.empty)
         hit, pending = len(start.ids), start.pending
+        reply = reply if start is reply else None
+        start = e = ends = None  # only `reply` still holds the reply's state, until the first call moves on from it
         if hasattr(self.model, "read_pages_ahead"):
             self.model.read_pages_ahead(ids, hit, self.chunk, cancel)
         # Rows from `hit` on are about to be rewritten: only snapshots of a start of this
@@ -288,13 +298,16 @@ class PrefixCache:
         a = hit
         for b in todo:
             if cancel is not None and cancel.is_set():  # the client went away: keep what was made, and where it stopped
-                if a > hit and a not in new:
+                if a == hit:
+                    self.slot.reply = reply
+                elif a not in new:
                     self.entries.append(
                         _Entry(tuple(ids[:a]), self.model.snapshot(self.cache), self._head_snapshot(), pending)
                     )
                 kept = self._evict([(len(e.ids), e.pinned) for e in self.entries])
                 self.slot.entries = [e for i, e in enumerate(self.entries) if i in kept]
                 return None, hit
+            reply = None
             if self.head:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
             else:
@@ -306,6 +319,7 @@ class PrefixCache:
                     )
                 )
             a = b
+        reply = None
         if a < P - 1:
             if self.head:
                 _, pending = sp.feed(
@@ -316,6 +330,17 @@ class PrefixCache:
         self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]
         self.copies = CopyDrafts(copy_from or ids) if self.copy_drafts else None
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
+
+    def keep_reply(self, ids: list) -> None:
+        """Once a stream is closed: keep the state it left for a prompt that goes on from ids, its prompt and the tokens
+        it gave. A prompt with any other token there starts from an earlier snapshot."""
+        if not on("reply-state"):
+            return
+        held = self.cache.position  # the last token given may not have been fed
+        pending = self.stats.pending if self.head else None
+        if held > len(ids) or self.head and (pending is None or self.head_cache.position != held - 1):
+            return
+        self.slot.reply = _Entry(tuple(ids[:held]), self.model.snapshot(self.cache), self._head_snapshot(), pending)
 
     def resume(self, position: int, tokens: list, n: int, sampling, seed: int):
         """A stream that goes on from where the last one was closed, feeding `tokens` first; None if it can't."""

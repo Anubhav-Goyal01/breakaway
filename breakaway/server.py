@@ -148,6 +148,9 @@ def _run_job(engine, job, eos: set) -> None:
                     )
                     think["think_resume_hit"] = hit2
                 think["think_resume_s"] = round(time.perf_counter() - t0, 3)
+            if stream is not None:
+                stream.close()
+                engine.keep_reply(job.ids + out)
         except Exception as e:  # noqa: BLE001 - reported to the request
             job.events.put(("error", e))
         finally:
