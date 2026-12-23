@@ -40,7 +40,7 @@ class Qwen4MTP(Runtime, nn.Module):
         self.fc_embedding = QLinear(d, d, *q)
         self.fc_hidden = QLinear(d, d, *q)
         self.layers = [DecoderLayer(replace(c, bits=bits), c.layer_types.index("full_attention"), None, main.options)]
-        self.layers[0].mlp.switch_mlp.a8 = self.layers[0].self_attn.a8 = False
+        self.layers[0].self_attn.a8 = False
         self.hyper_connection_mixer = GatedResidual(c, inject=False)
         self.hc, self.d, self.bits = hc, d, bits
         object.__setattr__(self, "_main", main)  # shared embedding and lm_head, not our parameters

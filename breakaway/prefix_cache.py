@@ -654,7 +654,7 @@ def load_engine(args) -> PrefixCache:
         files = [path / "config.json", *sorted(path.glob("*.safetensors")), *([Path(mtp)] if mtp else [])]
         made_of = [[f.name, (s := f.stat()).st_size, s.st_mtime_ns] for f in files]
         key = [__version__, mx.__version__, args.kv_bits, args.expert_slots, made_of]
-        key += [name for name in ("a8-prefill", "dense-a8") if on(name)]  # they change the arrays saved
+        key += [name for name in ("mlx-delta", "dense-a8") if on(name)]  # they change the arrays saved
         tools = SavedTools(FILE, key)
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
     # The steps of a round of chained guesses are left to the margin; a copy's are large enough to count.

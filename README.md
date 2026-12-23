@@ -461,8 +461,8 @@ Tests, benchmarks and how to add a model are in [docs/development.md](https://gi
 
 MIT, see `LICENSE`, except for code that comes from Apache-2.0 projects:
 
-- `breakaway/kernels/moe_sorted.py`, `breakaway/kernels/moe_a8.py`, `breakaway/kernels/dense_a8.py` and
-  `breakaway/copy_drafts.py` are ported from oMLX and are under Apache-2.0.
+- `breakaway/kernels/moe_sorted.py`, `breakaway/kernels/dense_a8.py` and `breakaway/copy_drafts.py` are
+  ported from oMLX and are under Apache-2.0.
 - `breakaway/chat.py` and `breakaway/models/qwen4/ngram.py` contain code adapted from Qwen's, and `chat.py`
   also from transformers. Those parts are under Apache-2.0.
 

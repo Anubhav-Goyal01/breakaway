@@ -484,11 +484,12 @@ def fits(x: mx.array, ids: mx.array, gate, up) -> bool:
     )
 
 
-def tiled(ids: mx.array, E: int, n: int) -> tuple[mx.array, mx.array, dict]:
-    """The tiles of sorted rows ids of E experts, their count, and the launch of a kernel writing (M, 1, n) by tile."""
-    M = ids.size
+def gate_up(x: mx.array, row_map: mx.array, ids: mx.array, gate, up) -> mx.array:
+    """silu(gate) * up for sorted rows ids, (M, 1, n): sorted row r is token row row_map[r] of x (T, 1, K)."""
+    scan, mm = _kernels()
+    M, E, n, K = ids.size, gate.weight.shape[0], gate.weight.shape[1], x.shape[-1]
     max_tiles = (M + _BM - 1) // _BM + min(E, M)
-    tiles, tile_count = _kernels()[0](
+    tiles, tile_count = scan(
         inputs=[ids, mx.array([M, E, max_tiles], dtype=mx.int32)],
         template=[("BM", _BM), ("MAXE", _MAX_EXPERTS)],
         grid=(1024, 1, 1),
@@ -498,22 +499,7 @@ def tiled(ids: mx.array, E: int, n: int) -> tuple[mx.array, mx.array, dict]:
     )
     n_cols = 2 * n // _BN
     rows = ((max_tiles + _GX - 1) // _GX) * n_cols
-    return (
-        tiles,
-        tile_count,
-        {
-            "grid": (_GX * 32, rows * 2, _BM // 32),
-            "threadgroup": (32, 2, _BM // 32),
-            "output_shapes": [(M, 1, n)],
-        },
-    )
-
-
-def gate_up(x: mx.array, row_map: mx.array, ids: mx.array, gate, up) -> mx.array:
-    """silu(gate) * up for sorted rows ids, (M, 1, n): sorted row r is token row row_map[r] of x (T, 1, K)."""
-    n, K = gate.weight.shape[1], x.shape[-1]
-    tiles, tile_count, launch = tiled(ids, gate.weight.shape[0], n)
-    return _kernels()[1](
+    return mm(
         inputs=[
             x,
             gate.weight,
@@ -528,6 +514,8 @@ def gate_up(x: mx.array, row_map: mx.array, ids: mx.array, gate, up) -> mx.array
             row_map,
         ],
         template=[("T", x.dtype), ("GS", gate.group_size), ("BITS", gate.bits), ("GX", _GX)],
+        grid=(_GX * 32, rows * 2, _BM // 32),
+        threadgroup=(32, 2, _BM // 32),
+        output_shapes=[(M, 1, n)],
         output_dtypes=[x.dtype],
-        **launch,
     )[0]

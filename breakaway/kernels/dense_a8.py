@@ -1,15 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A prompt chunk times 8-bit weight matrices, the inputs in INT8 so the tensor units (M5) add up integers:
-moe_a8's product (ported from oMLX 0.8.8) for a layer's own projections. Those reading the same x share its codes.
+"""A prompt chunk times 8-bit weight matrices, the inputs in INT8 so the tensor units (M5) add up integers.
+The matrices that read the same x share its codes. Ported from oMLX 0.8.8 (https://github.com/jundot/omlx,
+Apache-2.0, omlx/patches/m5_gather_qmm_a8.py), with a layer's own projections in place of the experts'. The codes,
+scales and sums follow oMLX's custom_kernels/quant_matmul/fast.py.
 """
 
 from functools import cache
 
 import mlx.core as mx
 
-from breakaway.kernels import indexed_attention, moe_a8, moe_sorted
+from breakaway.kernels import indexed_attention, moe_sorted
 
+ROWS_FROM = 128  # tokens a call needs: prompt chunks only
 _BITS, _GROUP = 8, 64
+_MAX_GROUPS = 80  # a tile's scales and biases in threadgroup memory: 20 KiB
+
+# One simdgroup per token row; each group of 64 values has its own scale.
+_CODES_SOURCE = """
+    const int row = int(threadgroup_position_in_grid.y);
+    const int lane = int(thread_index_in_simdgroup);
+    const device T* in = x + size_t(row) * (G * 64);
+    for (int g = 0; g < G; g++) {
+        const float2 v = float2(float(in[g * 64 + 2 * lane]), float(in[g * 64 + 2 * lane + 1]));
+        const float most = simd_max(metal::max(metal::abs(v.x), metal::abs(v.y)));
+        const float scale = most > 0.0f ? most / 127.0f : 1.0f;
+        const int2 q = int2(metal::clamp(metal::rint(v / scale), float2(-127.0f), float2(127.0f)));
+        *(device char2*)(qa + (size_t(row) * G + g) * 64 + 2 * lane) = char2(q);
+        const int sum = simd_sum(q.x + q.y);
+        if (lane == 0) {
+            sa[size_t(row) * G + g] = scale;
+            ra[size_t(row) * G + g] = short(sum);
+        }
+    }
+"""
 
 _HEADER = """
 using namespace metal;
@@ -166,15 +189,22 @@ _SOURCE = """
 
 
 @cache
-def _kernel():
-    """The matmul kernel, built on first use."""
-    return mx.fast.metal_kernel(
+def _kernels():
+    """The activation and matmul kernels, built on first use."""
+    quantize = mx.fast.metal_kernel(
+        name="bx_dense_a8_codes",
+        input_names=["x"],
+        output_names=["qa", "sa", "ra"],
+        source=_CODES_SOURCE,
+    )
+    mm = mx.fast.metal_kernel(
         name="bx_dense_a8",
         input_names=["qa", "sa", "ra", "w", "scales", "biases", "params"],
         output_names=["y"],
         header=moe_sorted._nax_header() + _HEADER,
         source=_SOURCE,
     )
+    return quantize, mm
 
 
 def fits(x: mx.array, layers: list) -> bool:
@@ -184,10 +214,10 @@ def fits(x: mx.array, layers: list) -> bool:
         indexed_attention.is_available("tensor_ops")
         and x.ndim == 3
         and x.shape[0] == 1
-        and x.shape[1] >= moe_a8.ROWS_FROM
+        and x.shape[1] >= ROWS_FROM
         and x.dtype == mx.bfloat16
         and K % _GROUP == 0
-        and K <= _GROUP * moe_a8._MAX_GROUPS
+        and K <= _GROUP * _MAX_GROUPS
         and all(
             (p.bits, p.group_size) == (_BITS, _GROUP)
             and p.scales.dtype == p.biases.dtype == x.dtype
@@ -199,14 +229,27 @@ def fits(x: mx.array, layers: list) -> bool:
     )
 
 
+def quantized(x: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+    """x (1, T, K) as INT8 codes (T, K), and the scales and code sums (T, K / 64) of its groups."""
+    T, G = x.shape[1], x.shape[2] // _GROUP
+    return _kernels()[0](
+        inputs=[x],
+        template=[("T", x.dtype), ("G", G)],
+        grid=(32, T, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(T, G * _GROUP), (T, G), (T, G)],
+        output_dtypes=[mx.int8, mx.float32, mx.int16],
+    )
+
+
 def products(x: mx.array, layers: list) -> list[mx.array]:
     """x (1, T, K) times each layer's weights, (1, T, n) each: near quantized_matmul's, not equal to them."""
     T, K = x.shape[1:]
-    codes = moe_a8.quantized(x.reshape(T, 1, K), _BITS)
+    codes = quantized(x)
     out = []
     for p in layers:
         n = p.weight.shape[0]
-        out += _kernel()(
+        out += _kernels()[1](
             inputs=[*codes, p.weight, p.scales, p.biases, mx.array([T, n], dtype=mx.int32)],
             template=[("T", x.dtype), ("G", K // _GROUP)],
             grid=(128 * -(-n // 64), -(-T // 64), 1),

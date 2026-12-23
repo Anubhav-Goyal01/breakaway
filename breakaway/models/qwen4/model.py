@@ -15,17 +15,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from breakaway.kernels import (
-    block_select,
-    dense_a8,
-    hc_read,
-    moe_a8,
-    moe_fused,
-    moe_sorted,
-    router,
-    sparse_attend,
-    streams,
-)
+from breakaway.kernels import block_select, dense_a8, hc_read, moe_fused, moe_sorted, router, sparse_attend, streams
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels.deltanet_prep import deltanet_prep, norm_gate
 from breakaway.kernels.deltanet_prep import fits as prep_fits
@@ -706,7 +696,6 @@ class SharedExpert(nn.Module):
 class Experts(nn.Module):
     SORT_FROM = 64
     resident = True  # every expert in memory, expert e in row e
-    a8 = on("a8-prefill")  # prompt chunks compute gate and up on INT8 activations where moe_a8 fits
 
     def __init__(self, c: Qwen4Config):
         super().__init__()
@@ -746,15 +735,13 @@ class Experts(nn.Module):
         return self.down_proj(hidden, idx)
 
     def by_expert(self, x: mx.array, idx: mx.array, in_place: bool = False) -> tuple[mx.array, mx.array]:
-        """The outputs (n, 1, d) for the n picks in idx grouped by expert, and that order; in_place: one kernel."""
+        """The outputs (n, 1, d) for the n picks in idx grouped by expert, and that order; in_place: moe_sorted."""
         # Grouped, each expert's matrix is read once for all its tokens.
         k = idx.shape[-1]
         flat = idx.flatten()
         order = mx.argsort(flat)
         x, ids = x.flatten(0, -3), flat[order]
-        if in_place and self.a8 and moe_a8.fits(x, ids, self.gate_proj, self.up_proj):
-            hidden = moe_a8.gate_up(x, order // k, ids, self.gate_proj, self.up_proj)
-        elif in_place and moe_sorted.fits(x, ids, self.gate_proj, self.up_proj):
+        if in_place and moe_sorted.fits(x, ids, self.gate_proj, self.up_proj):
             hidden = moe_sorted.gate_up(x, order // k, ids, self.gate_proj, self.up_proj)
         else:
             x = x[order // k]

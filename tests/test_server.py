@@ -2733,6 +2733,53 @@ def test_the_model_is_wired_only_when_short_of_memory(monkeypatch, tmp_path, wor
     assert calls == ([working_set] if wired else [])
 
 
+@pytest.mark.parametrize("switched", [[], ["mlx-delta"], ["dense-a8"], ["mlx-delta", "dense-a8"]])
+def test_the_saved_tools_are_kept_apart_by_the_switches_that_change_them(monkeypatch, tmp_path, switched):
+    """A server does not load tools saved with another arithmetic; switches with bit-identical results share them."""
+    from types import SimpleNamespace
+
+    import breakaway.models
+    from breakaway import prefix_cache, saved_tools
+
+    class Keyed(Exception):
+        pass
+
+    def keyed(path, key):
+        raise Keyed(key)
+
+    package = SimpleNamespace(
+        build=lambda config, options=None: None,
+        Config=SimpleNamespace(from_file=lambda p: None),
+        Options=lambda **kw: None,
+    )
+    monkeypatch.setattr(breakaway.models, "package_for", lambda path: package)
+    monkeypatch.setattr(mx, "set_cache_limit", lambda n: 0)
+    monkeypatch.setattr(saved_tools, "SavedTools", keyed)
+    args = SimpleNamespace(
+        cache_limit_gb=0.5,
+        model_dir=str(tmp_path),
+        slot_lens=None,
+        max_len=8,
+        slots=2,
+        held_cap=0,
+        snapshots=0,
+        mtp=None,
+        kv_bits=0,
+        copy_drafts=False,
+        expert_slots=0,
+    )
+    (tmp_path / "config.json").touch()
+
+    def key(*names):
+        monkeypatch.setattr(prefix_cache, "on", lambda name: name in ("tools-on-disk", *names))
+        with pytest.raises(Keyed) as raised:
+            prefix_cache.load_engine(args)
+        return raised.value.args[0]
+
+    assert key(*switched) == key() + switched
+    assert key(*switched, "whole-chunk-scores", "join-reads") == key(*switched)
+
+
 def test_round_times_count_every_round_with_an_accepted_guess_as_accepted():
     """At depth 2 a round can accept 2 guesses: it is an accepted round too."""
     from breakaway.server import _round_times
