@@ -1,12 +1,12 @@
-"""Internal switches for changes that are not released yet: each is removed once its change is kept or dropped.
+"""What the server may keep on disk, and whether it does by default.
 
 BREAKAWAY_OFF and BREAKAWAY_ON take names from NAMES, separated by commas. Both are read once, at import."""
 
 import os
 
 NAMES = {  # name: whether it is on by default
-    "park": False,  # park idle conversations on disk
-    "tools-on-disk": False,  # save the end-of-tools snapshot on disk
+    "park": True,  # park idle conversations on disk (one slot only)
+    "tools-on-disk": True,  # save the end-of-tools snapshot on disk
 }
 
 

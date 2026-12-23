@@ -1805,6 +1805,9 @@ class _FakeEngine:
     def keep_reply(self, ids):
         pass
 
+    def save_tools(self):
+        pass
+
 
 def _fake_server(qwen4_path, engine, log=None):
     from breakaway.server import serve
@@ -1969,6 +1972,9 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
         def start(self, ids, n, sampling, seed, pin, reserve, cancel, turn_end, copy_from):
             reserved.append(reserve)
             raise RuntimeError("no model here")
+
+        def save_tools(self):
+            pass
 
     monkeypatch.setattr(server, "ChatFormat", lambda path: chat)
     args = argparse.Namespace(
@@ -2606,6 +2612,7 @@ def test_the_model_is_wired_only_when_short_of_memory(monkeypatch, tmp_path, wor
         log_divergence=False,
         expert_slots=0,
     )
+    (tmp_path / "config.json").touch()
     prefix_cache.load_engine(args)
     assert calls == ([working_set] if wired else [])
 

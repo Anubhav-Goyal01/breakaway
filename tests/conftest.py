@@ -10,6 +10,14 @@ if os.environ.get("BREAKAWAY_DEVICE") == "cpu":
     mx.set_default_device(mx.cpu)
 
 
+@pytest.fixture(autouse=True)
+def nothing_saved_in_the_home_folder(monkeypatch, tmp_path):
+    from breakaway import park, saved_tools
+
+    monkeypatch.setattr(park, "FOLDER", tmp_path / "park")
+    monkeypatch.setattr(saved_tools, "FILE", tmp_path / "tools.cache")
+
+
 def share_stacks(model, other) -> None:
     """Give model, loaded on other's parameters, other's stacked buffers (stacking them again would copy)."""
     from breakaway.models.qwen4.model import layer_stack_groups
