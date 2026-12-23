@@ -17,7 +17,6 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from breakaway import __version__
-from breakaway.switches import on
 
 STATE = Path.home() / ".breakaway"
 MODEL_DIR = Path(os.environ.get("BREAKAWAY_MODEL_DIR", STATE / "qwen4"))
@@ -26,10 +25,9 @@ ISSUES = f"https://github.com/{REPO}/issues/new"
 DISCUSSIONS = f"https://github.com/{REPO}/discussions"
 # Small Macs: one conversation at a time, the n-gram tables read from the file, two prompt snapshots, a draft lm_head
 # of only the likeliest tokens (75 MB; whole, it would take 290 MB more) and few freed buffers kept.
-DRAFT_HEAD = ("4", "--draft-lm-head-rows", "short") if on("small-draft-head") else ("0",)
 SMALL = (
     *("--slots", "1", "--tables", "file", "--snapshots", "2"),
-    *("--draft-lm-head-bits", *DRAFT_HEAD, "--cache-limit-gb", "0.1"),
+    *("--draft-lm-head-bits", "4", "--draft-lm-head-rows", "short", "--cache-limit-gb", "0.1"),
 )
 # By Mac size (GB as macOS counts it): the model's bits, its context length and the server's other options.
 PLANS = (
@@ -39,15 +37,15 @@ PLANS = (
     # The 2-bit model thinks longer, so it gets a lower budget.
     (24, 2, 65536, (*SMALL, "--think-budget", "2048")),
     # The 2-bit model doesn't fit: each layer keeps 97 of its 256 routed experts in memory and reads the rest from
-    # the file, and the server runs without the draft head unless the pool-guess switch is on.
+    # the file.
     (16, 2, 65536, (*SMALL, "--think-budget", "2048", "--expert-slots", "97")),
 )
 # Small Macs' windows by the GPU memory macOS lets MLX use: MLX's peak (GiB) on a prompt filling each window, by the
 # model's bits, measured at 64K and less the cache rows at 48K, largest first. A window is used when that limit is a
 # GiB above its peak; below every one, the smallest window.
-WINDOW_PEAKS = {3: ((65536, 19.03), (49152, 18.64)), 2: ((65536, 15.27), (49152, 14.88))}
+WINDOW_PEAKS = {3: ((65536, 19.10), (49152, 18.71)), 2: ((65536, 15.37), (49152, 14.98))}
 # The same for the plan that reads experts from the file, measured at 64K only.
-EXPERT_SLOTS_PEAKS = ((65536, 8.84),)
+EXPERT_SLOTS_PEAKS = ((65536, 9.49),)
 SMALLEST_WINDOW = 49152
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",

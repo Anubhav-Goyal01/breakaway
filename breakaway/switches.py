@@ -12,8 +12,6 @@ NAMES = {  # name: whether it is on by default
     "park": False,  # park idle conversations on disk
     "pool-copy": True,  # copy experts already in the pool into a prompt pass
     "warm-pool": True,  # fill the expert pool from the prompt's own routing
-    "pool-guess": False,  # guess ahead when experts are read from the file
-    "small-draft-head": False,  # a 4-bit draft lm_head of only the short list's rows on small plans
     "three-guesses": False,  # allow three guesses a round
     "tools-on-disk": False,  # save the end-of-tools snapshot on disk
     "indexer-ring": True,  # keep only the last raw rows of the sparse-attention indexer's keys, not every position

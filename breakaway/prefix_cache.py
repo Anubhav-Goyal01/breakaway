@@ -646,8 +646,7 @@ def load_engine(args) -> PrefixCache:
 
         park = Park(FOLDER, CAP, FLOOR)
         snapshots += KEEP  # each parked conversation holds one
-    # Checking guesses takes calls of several tokens, and experts read from the file run one token a call.
-    mtp = args.mtp if not args.expert_slots or on("pool-guess") else None
+    mtp = args.mtp
     # A copy's check is a longer call than their slots allow for.
     copies = args.copy_drafts and not args.expert_slots
     tools = None
