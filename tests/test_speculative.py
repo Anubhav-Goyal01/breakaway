@@ -19,7 +19,6 @@ from breakaway.runtime import Runtime, scoring_shortlist, shortlisting
 from breakaway.speculative import (
     Sampling,
     _top_p,
-    accept_block,
     accept_or_resample,
     accept_or_resample_candidates,
     candidates,
@@ -127,37 +126,6 @@ def test_accept_or_resample_on_candidates_is_distributed_as_p():
     assert abs(float(np.array(accepted).mean()) - np.minimum(dense_p, dense_q).sum()) < 0.01
 
 
-@pytest.mark.parametrize("dense", [False, True])
-def test_a_block_of_two_guesses_is_distributed_as_p(dense):
-    """The first two tokens follow p together, whether kept, corrected or drawn in the next round, and the second
-    guess is kept more often than one by one."""
-    V, N = 2, 400_000
-    # The first token's probabilities, then the second's by the first.
-    p0, q0 = np.float32([1 / 3, 2 / 3]), np.float32([2 / 3, 1 / 3])
-    p1, q1 = np.float32([[1 / 3, 2 / 3], [1 / 2, 1 / 2]]), np.float32([[2 / 3, 1 / 3], [1 / 4, 3 / 4]])
-    every = lambda a: mx.broadcast_to(mx.array(a), (N, V))
-    d0 = mx.random.categorical(mx.log(every(q0)), key=mx.random.key(1))
-    d1 = mx.random.categorical(mx.log(mx.array(q1)[d0]), key=mx.random.key(2))
-    p = mx.stack([every(p0), mx.array(p1)[d0], mx.array(p1)[d1]], axis=1)
-    q = mx.stack([every(q0), mx.array(q1)[d0]], axis=1)
-    d, ids = mx.stack([d0, d1], axis=1), mx.arange(V)
-    if dense:
-        accepted, nexts = accept_block(mx.broadcast_to(ids, p.shape), p, None, q, d, mx.random.key(4))
-    else:  # p's ids in the opposite order to q's
-        back = mx.broadcast_to(ids[::-1], p.shape)
-        accepted, nexts = accept_block(back, p[..., ::-1], mx.broadcast_to(ids, q.shape), q, d, mx.random.key(4))
-    kept = accepted.astype(mx.int32).sum(axis=1)
-    first = mx.where(kept > 0, d0, nexts[:, 0])
-    later = mx.random.categorical(mx.log(mx.array(p1)[first]), key=mx.random.key(5))
-    second = mx.where(kept == 2, d1, mx.where(kept == 1, nexts[:, 1], later))
-    seen = np.bincount(np.array(first * V + second), minlength=V * V) / N
-    want = (p0[:, None] * p1).reshape(-1)
-    assert np.all(np.abs(seen - want) < 4.5 * np.sqrt(want * (1 - want) / N) + 1e-5), (seen, want)
-    kept = np.array(kept)
-    assert abs((kept > 0).mean() - 2 / 3) < 0.005
-    assert abs((kept == 2).mean() - 7 / 12) < 0.005  # one by one: 17 / 36
-
-
 def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
     """top_k=0: candidates are the whole vocabulary, so the round must not match ids
     pairwise (vocab x vocab). A stub model and head with a small vocabulary."""
@@ -166,11 +134,6 @@ def test_speculative_sample_without_top_k_uses_the_dense_step(monkeypatch):
         raise AssertionError("pairwise candidate step used without top_k")
 
     monkeypatch.setattr(sp, "accept_or_resample_candidates", refuse)
-    monkeypatch.setattr(
-        sp,
-        "accept_block",
-        lambda p_idx, p, q_idx, *a: refuse() if q_idx is not None else accept_block(p_idx, p, None, *a),
-    )
 
     m, h = _Counting(), _Counting()
     tokens, stats = sp.speculative_sample(

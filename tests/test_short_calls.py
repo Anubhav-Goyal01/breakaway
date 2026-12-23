@@ -190,8 +190,7 @@ def test_checking_calls_flip_only_within_margin(qwen4, qwen4_path, S):
 def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed, depth):
     """speculative_sample as a straight loop, each round built after the last one's result is
     read. The reference for the pipelined loop: same keys per round, so the same tokens."""
-    from breakaway.speculative import _drop, accept_block, accept_or_resample_candidates, candidates, draw_candidate
-    from breakaway.switches import on
+    from breakaway.speculative import _drop, accept_or_resample_candidates, candidates, draw_candidate
 
     cache, head_cache = model.make_cache(8192), head.make_cache(8192)
     key = mx.random.key(seed)
@@ -220,12 +219,8 @@ def _sample_one_round_at_a_time(model, head, prompt, n, sampling, seed, depth):
         logits, hidden = model.forward(mx.concatenate([t, d], axis=1), cache, keep_steps=True, with_hidden=True)
         p_idx, p = candidates(logits, sampling)
         q_idx, q = (mx.stack(part, axis=1) for part in zip(*qs))
-        if on("block-verify") and depth > 1:
-            accepted, nexts = accept_block(p_idx, p, q_idx, q, d, k_check)
-            replacement, bonus = nexts[:, :depth], nexts[:, depth]
-        else:
-            accepted, replacement = accept_or_resample_candidates(p_idx[:, :depth], p[:, :depth], q_idx, q, d, k_check)
-            bonus = draw_candidate(p_idx[:, depth], p[:, depth], k_bonus)
+        accepted, replacement = accept_or_resample_candidates(p_idx[:, :depth], p[:, :depth], q_idx, q, d, k_check)
+        bonus = draw_candidate(p_idx[:, depth], p[:, depth], k_bonus)
         k = 0
         while k < depth and accepted[0, k].item():
             k += 1
