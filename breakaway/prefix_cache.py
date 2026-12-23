@@ -453,7 +453,7 @@ class PrefixCache:
             # Each prefill call reads every expert from the file: one call up to each snapshot kept.
             todo = [b for b in todo if b in new]
         ahead = (after - b for b, after in zip(todo, [*todo[1:], P - 1]))  # how many tokens follow each span
-        a = hit
+        a, stopped = hit, False
         for b in todo:
             if cancel is not None and cancel.is_set():  # the client went away: keep what was made, and where it stopped
                 if a == hit:
@@ -475,8 +475,12 @@ class PrefixCache:
                 _, pending = sp.feed(
                     self.model, self.head, new_ids, self.cache, self.head_cache, pending, self.chunk, then
                 )
-            else:
-                prefill(self.model, new_ids, self.cache, self.chunk, then=then)
+            elif prefill(self.model, new_ids, self.cache, self.chunk, then=then, cancel=cancel) is None:
+                if self.park is not None:
+                    self._wrote(a, self.cache.position, owner)
+                a = self.cache.position
+                todo.append(b)  # so the check above runs again, and ends the request there
+                continue
             if self.park is not None:
                 self._wrote(a, b, owner)
             if b in new:
@@ -495,10 +499,13 @@ class PrefixCache:
                     self.model, self.head, mx.array([ids[a : P - 1]]), self.cache, self.head_cache, pending, self.chunk
                 )
             else:
-                prefill(self.model, mx.array([ids[a : P - 1]]), self.cache, self.chunk)
+                rest = mx.array([ids[a : P - 1]])
+                stopped = prefill(self.model, rest, self.cache, self.chunk, cancel=cancel) is None
             if self.park is not None:
-                self._wrote(a, P - 1, owner)
+                self._wrote(a, self.cache.position, owner)
         self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]
+        if stopped:
+            return None, hit
         self.copies = CopyDrafts(copy_from or ids) if self.copy_drafts else None
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
 
@@ -644,8 +651,10 @@ def load_engine(args) -> PrefixCache:
 
         park = Park(FOLDER, CAP, FLOOR)
         snapshots += KEEP  # each parked conversation holds one
-    # The head checks its guesses in calls of several tokens; experts read from the file run one token a call.
-    mtp = None if args.expert_slots else args.mtp
+    # Checking guesses takes calls of several tokens, and experts read from the file run one token a call.
+    mtp = args.mtp if not args.expert_slots or on("pool-guess") else None
+    # A copy's check is a longer call than their slots allow for.
+    copies = args.copy_drafts and not args.expert_slots
     tools = None
     if on("tools-on-disk"):
         from breakaway.saved_tools import FILE, SavedTools
@@ -656,7 +665,7 @@ def load_engine(args) -> PrefixCache:
         tools = SavedTools(FILE, [__version__, mx.__version__, args.kv_bits, args.expert_slots, switches, made_of])
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
     # The two steps of a depth-2 round are left to the margin; a copy's are large enough to count.
-    steps = COPIED if mtp and args.copy_drafts else 0
+    steps = COPIED if mtp and copies else 0
     cache = sum(cache_bytes(part, len(lens), rows, snapshots, steps) for part in parts)
     del probe, parts
     working_set = mx.device_info().get("max_recommended_working_set_size", 0)
@@ -665,7 +674,12 @@ def load_engine(args) -> PrefixCache:
         files = [*path.glob("model-0*.safetensors"), *([Path(mtp)] if mtp else [])]
         resident = fits(working_set, sum(f.stat().st_size for f in files), cache)
     if args.expert_slots:
-        options = package.Options(expert_slots=args.expert_slots, compile_decode=False, kv_bits=args.kv_bits)
+        options = package.Options(
+            expert_slots=args.expert_slots,
+            expert_rows=args.depth + 1 if mtp else 1,
+            compile_decode=False,
+            kv_bits=args.kv_bits,
+        )
         model = load(path, options=options)
     elif resident:
         model = load(path, options=package.Options(host_gather=False, kv_bits=args.kv_bits), map_host=False)
@@ -673,7 +687,10 @@ def load_engine(args) -> PrefixCache:
         model = load(path, options=package.Options(kv_bits=args.kv_bits))
     head = None
     if mtp:
-        head = load_mtp(model, Path(mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
+        short_only = getattr(args, "draft_lm_head_rows", "all") == "short"
+        head = load_mtp(
+            model, Path(mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None, short_only=short_only
+        )
     in_use = mx.get_active_memory()  # before the engine's first cache rows, which `cache` already counts
     engine = PrefixCache(
         model,
@@ -685,7 +702,7 @@ def load_engine(args) -> PrefixCache:
         route_after=args.route_after,
         slot_lens=args.slot_lens,
         held_cap=args.held_cap or None,
-        copy_drafts=args.copy_drafts,
+        copy_drafts=copies,
         park=park,
         tools=tools,
     )

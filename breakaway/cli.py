@@ -17,14 +17,19 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from breakaway import __version__
+from breakaway.switches import on
 
 STATE = Path.home() / ".breakaway"
 MODEL_DIR = Path(os.environ.get("BREAKAWAY_MODEL_DIR", STATE / "qwen4"))
 REPO = "Anubhav-Goyal01/breakaway"
 ISSUES = f"https://github.com/{REPO}/issues/new"
-# Small Macs: one conversation at a time, the n-gram tables read from the file, two prompt snapshots, the draft head
-# on the main lm_head and few freed buffers kept.
-SMALL = ("--slots", "1", "--tables", "file", "--snapshots", "2", "--draft-lm-head-bits", "0", "--cache-limit-gb", "0.1")
+# Small Macs: one conversation at a time, the n-gram tables read from the file, two prompt snapshots, a draft lm_head
+# of only the likeliest tokens (75 MB; whole, it would take 290 MB more) and few freed buffers kept.
+DRAFT_HEAD = ("4", "--draft-lm-head-rows", "short") if on("small-draft-head") else ("0",)
+SMALL = (
+    *("--slots", "1", "--tables", "file", "--snapshots", "2"),
+    *("--draft-lm-head-bits", *DRAFT_HEAD, "--cache-limit-gb", "0.1"),
+)
 # By Mac size (GB as macOS counts it): the model's bits, its context length and the server's other options.
 PLANS = (
     (48, 4, 131072, ()),
@@ -33,7 +38,7 @@ PLANS = (
     # The 2-bit model thinks longer, so it gets a lower budget.
     (24, 2, 65536, (*SMALL, "--think-budget", "2048")),
     # The 2-bit model doesn't fit: each layer keeps 97 of its 256 routed experts in memory and reads the rest from
-    # the file, and the server runs without the draft head.
+    # the file, and the server runs without the draft head unless the pool-guess switch is on.
     (16, 2, 65536, (*SMALL, "--think-budget", "2048", "--expert-slots", "97")),
 )
 # Small Macs' windows by the GPU memory macOS lets MLX use: MLX's peak (GiB) on a prompt filling each window, by the

@@ -75,11 +75,21 @@ class Qwen4MTP(Runtime, nn.Module):
     def full_lm_head(self) -> QLinear:
         return self.__dict__.get("_draft_lm_head", self._main.lm_head)
 
-    def set_shortlist(self, kept: np.ndarray) -> None:
-        """Copy the lm_head rows of the tokens where `kept` (vocab,) is 1, for shortlisted calls."""
+    def set_shortlist(self, kept: np.ndarray, bits: int | None = None) -> None:
+        """Copy the lm_head rows of the tokens where `kept` (vocab,) is 1, for shortlisted calls.
+        bits: requantize them to these when the lm_head has more."""
         lm, ids = self.full_lm_head, mx.array(np.flatnonzero(kept).astype(np.uint32))
-        short = QLinear(self.d, ids.size, lm.group_size, lm.bits)
-        short.weight, short.scales, short.biases = (a[ids] for a in (lm.weight, lm.scales, lm.biases))
+        if bits is None or lm.bits <= bits:
+            short = QLinear(self.d, ids.size, lm.group_size, lm.bits)
+            short.weight, short.scales, short.biases = (a[ids] for a in (lm.weight, lm.scales, lm.biases))
+        else:
+            short, blocks = QLinear(self.d, ids.size, 64, bits), []
+            for a in range(0, ids.size, 8192):  # unpacked, all the rows at once would take several times the result
+                rows = (x[ids[a : a + 8192]] for x in (lm.weight, lm.scales, lm.biases))
+                w = mx.dequantize(*rows, group_size=lm.group_size, bits=lm.bits)
+                blocks.append(mx.quantize(w, group_size=64, bits=bits))
+                mx.eval(blocks[-1])
+            short.weight, short.scales, short.biases = (mx.concatenate(x) for x in zip(*blocks))
         mx.eval(ids, short.weight, short.scales, short.biases)
         for name, value in (("_short_lm_head", short), ("draft_ids", ids), ("shortlisted", kept.tobytes())):
             object.__setattr__(self, name, value)  # not parameters
@@ -104,11 +114,14 @@ def read_mtp_tensors(path: str | Path) -> dict[str, mx.array]:
     return out
 
 
-def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: int | None = 4) -> Qwen4MTP:
+def load_mtp(
+    main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: int | None = 4, short_only: bool = False
+) -> Qwen4MTP:
     """The MTP head for `main` from the mtp.* tensors at `path`; bf16 ones are quantized to `bits`.
 
     draft_lm_head_bits: guesses are scored with a wider lm_head requantized to these bits, and mostly with only its
-    rows for DRAFT_VOCAB (None: always the whole main one).
+    rows for DRAFT_VOCAB (None: always the whole main one). short_only: requantize only those rows, and score the
+    other calls with the main lm_head.
     Emitted tokens still come from the main lm_head, so output is unchanged.
     """
     head = Qwen4MTP(main, bits)
@@ -159,7 +172,7 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: i
     head.load_weights(list(out.items()), strict=True)
     mx.eval(head.parameters())
     lm = main.lm_head
-    if draft_lm_head_bits is not None and lm.bits > draft_lm_head_bits:
+    if draft_lm_head_bits is not None and lm.bits > draft_lm_head_bits and not short_only:
         w = mx.dequantize(lm.weight, lm.scales, lm.biases, group_size=lm.group_size, bits=lm.bits)
         draft = QLinear(w.shape[1], w.shape[0], 64, draft_lm_head_bits)
         draft.weight, draft.scales, draft.biases = mx.quantize(w, group_size=64, bits=draft_lm_head_bits)
@@ -170,7 +183,9 @@ def load_mtp(main: Qwen4, path: str | Path, bits: int = 4, draft_lm_head_bits: i
     if draft_lm_head_bits is not None:
         kept = np.unpackbits(np.load(DRAFT_VOCAB))
         if kept.size == main.vocab_size:
-            head.set_shortlist(kept)
+            head.set_shortlist(kept, draft_lm_head_bits)
+            if short_only:
+                mx.clear_cache()
         else:
             print(f"breakaway: no draft token list for a vocabulary of {main.vocab_size}", file=sys.stderr, flush=True)
     return head

@@ -3,6 +3,9 @@ in memory. The checkpoint is a small one of random quantized weights, so the tes
 
 import json
 import shutil
+import threading
+import time
+import weakref
 
 import mlx.core as mx
 import numpy as np
@@ -110,6 +113,25 @@ def test_a_pass_reads_only_the_experts_the_slots_lack(checkpoint, monkeypatch):
     assert len(offsets) == (p.E - 4) * len(p.source)
 
 
+def test_a_pass_leaves_the_last_tokens_experts_in_the_slots(checkpoint, monkeypatch):
+    model, warm, routed = pooled(checkpoint), pool.LayerPool.warm, {}
+
+    def recording(self, full):
+        routed[self.li] = np.concatenate([np.array(idx)[0] for idx in full.picks])
+        warm(self, full)
+
+    monkeypatch.setattr(pool, "on", lambda name: True)
+    monkeypatch.setattr(pool.LayerPool, "warm", recording)
+    prefill(model, mx.array([tokens(2 * CHUNK + 2, seed=8)]), model.make_cache(512), CHUNK)
+    for p in model._pools:
+        assert routed[p.li].shape == (CHUNK + 2, 4)  # the last chunk is two tokens, so the one before counts too
+        latest = list(dict.fromkeys(routed[p.li][::-1].reshape(-1).tolist()))[:SLOTS]
+        assert [int(p.expert_in[s]) for s in p.lru] == latest[::-1]
+        full = p.whole()
+        for key in p.source:
+            assert all(np.array_equal(p.rows[key][p.slot_of[e]], full.rows[key][e]) for e in latest), key
+
+
 def test_mlx_reads_the_slots_in_place(checkpoint):
     """A slot filled after MLX has evaluated its view must show in the view: a copy would serve stale experts."""
     model = pooled(checkpoint)
@@ -212,6 +234,87 @@ def test_served_requests_match_the_resident_models(checkpoint, monkeypatch, samp
     assert out[1] == out[0]
 
 
+def test_a_pass_cancelled_between_layers_leaves_a_cache_the_next_request_can_use(checkpoint, monkeypatch):
+    from breakaway.prefix_cache import PrefixCache
+
+    monkeypatch.setattr(pool, "PASS_ROWS", CHUNK)
+    ids, whole, calls, cancel = tokens(300, seed=9), pool.LayerPool.whole, [], threading.Event()
+    replies = []
+    for model in (resident(checkpoint), pooled(checkpoint)):
+        engine = PrefixCache(model, None, 512, snapshots=2, chunk=CHUNK, slots=1)
+        if model.layer_major:
+
+            def cancelling(self):
+                calls.append(self.li)
+                if len(calls) == 5:  # the second pass, whose first layer has then begun
+                    cancel.set()
+                return whole(self)
+
+            monkeypatch.setattr(pool.LayerPool, "whole", cancelling)
+            assert engine.start(ids, 12, None, 0, cancel=cancel) == (None, 0)
+            assert engine.cache.position == CHUNK and [len(e.ids) for e in engine.entries] == [CHUNK]
+            monkeypatch.setattr(pool.LayerPool, "whole", whole)
+        stream, hit = engine.start(ids, 12, None, 0)
+        assert hit == (CHUNK if model.layer_major else 0)
+        replies.append(list(stream))
+    assert replies[1] == replies[0]
+
+
+def test_guesses_read_and_check_what_the_resident_model_gives(checkpoint, monkeypatch):
+    """What the draft head reads from two stretches of a prompt, then calls of three tokens that keep one or two."""
+    from breakaway.speculative import feed
+
+    class Head:
+        def __init__(self):
+            self.ids, self.rows = [], []
+
+        def forward(self, ids, cache, inputs):
+            self.ids += ids[0].tolist()
+            self.rows.append(np.array(inputs[0].astype(mx.float32))[0])
+
+        arrays = staticmethod(list)
+
+    monkeypatch.setattr(pool, "PASS_FROM", 1)
+    monkeypatch.setattr(pool, "PASS_ROWS", CHUNK)
+    ids, out = mx.array([tokens(230, seed=11)]), []
+    for model in (
+        resident(checkpoint),
+        load(checkpoint, options=Options(expert_slots=12, expert_rows=3, compile_decode=False)),
+    ):
+        cache, head, seen = model.make_cache(512), Head(), []
+        _, pending = feed(model, head, ids[:, :150], cache, head, None, CHUNK)
+        logits, pending = feed(model, head, ids[:, 150:190], cache, head, pending, CHUNK)
+        seen += [logits, pending]
+        for i in range(10):
+            logits, hidden = model.forward(ids[:, 190 + 4 * i : 193 + 4 * i], cache, keep_steps=True, with_hidden=True)
+            mx.eval(logits, hidden)
+            model.keep(cache, 1 + i % 2)
+            seen += [logits, hidden]
+        assert head.ids == ids[0, 1:190].tolist()
+        out.append([np.concatenate(head.rows), *(np.array(a.astype(mx.float32)) for a in seen)])
+    assert all(np.array_equal(a, b) for a, b in zip(*out, strict=True))
+
+
+def test_a_pool_shrunk_between_requests_keeps_the_latest_experts_and_the_reply(checkpoint, monkeypatch):
+    full, ours = resident(checkpoint), pooled(checkpoint, 8)
+    ids, caches = mx.array([tokens(100, seed=12)]), (full.make_cache(512), ours.make_cache(512))
+    logits = [prefill(m, ids, c, CHUNK) for m, c in zip((full, ours), caches)]
+    want, got = (decode(m, c, x, 12)[1][-1] for m, c, x in zip((full, ours), caches, logits))
+    old = weakref.ref(ours._pools[1].rows["down_proj", "weight"])
+    latest = [int(ours._pools[1].expert_in[s]) for s in ours._pools[1].lru][-6:]
+    monkeypatch.setattr(pool, "memory_is_short", lambda: False)
+    assert pool.shrink(ours) == 8
+    monkeypatch.setattr(pool, "memory_is_short", lambda: True)
+    assert pool.shrink(ours) == 6
+    p = ours._pools[1]
+    assert [int(p.expert_in[s]) for s in p.lru] == latest
+    mx.synchronize()
+    assert old() is None, "something still holds the old slots, so macOS doesn't get them back"
+    want, got = (decode(m, c, mx.array(x), 24) for m, c, x in zip((full, ours), caches, (want, got)))
+    assert got[0] == want[0] and all(np.array_equal(a, b) for a, b in zip(got[1], want[1]))
+    assert [pool.shrink(ours), pool.shrink(ours)] == [4, 4]  # what one token's experts need, and half of 8
+
+
 def test_a_corrupted_expert_row_is_caught(checkpoint, tmp_path):
     """The comparison above must fail when one expert the run uses differs in the file."""
     full, ours = resident(checkpoint), pooled(checkpoint)
@@ -244,6 +347,23 @@ def test_a_truncated_file_stops_the_read(checkpoint, tmp_path):
     with pytest.raises(OSError, match="short read"):
         p.ensure(np.array([3, 4]))
     assert p.slot_of[3] == -1 and len(p.free) == SLOTS
+
+
+def test_a_failed_read_waits_for_the_others(checkpoint, monkeypatch):
+    p, read, ended = pooled(checkpoint)._pools[0], pool._read, []
+    fails = p.source["gate_proj", "weight"][1] + 3 * p.source["gate_proj", "weight"][2]
+
+    def slow(job):
+        if job[1] == fails:
+            raise OSError("no such expert")
+        time.sleep(0.02)
+        read(job)
+        ended.append(job)
+
+    monkeypatch.setattr(pool, "_read", slow)
+    with pytest.raises(OSError, match="no such expert"):
+        p.ensure(np.array([3, 4]))
+    assert len(ended) == 2 * len(p.source) - 1 and len(p.free) == SLOTS
 
 
 def test_the_pool_refuses_what_it_cannot_serve(checkpoint):

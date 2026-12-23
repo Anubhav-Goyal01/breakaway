@@ -60,16 +60,24 @@ def builds_ahead(model: LanguageModel, cache: Cache, rows: int) -> bool:
 
 
 def prefill(
-    model: LanguageModel, tokens: mx.array, cache: Cache, chunk: int = PREFILL_CHUNK, wait: bool = True, then: int = 0
-) -> mx.array:
+    model: LanguageModel,
+    tokens: mx.array,
+    cache: Cache,
+    chunk: int = PREFILL_CHUNK,
+    wait: bool = True,
+    then: int = 0,
+    cancel=None,
+) -> mx.array | None:
     """Run a prompt (1, S) in chunks to bound peak memory; return the last position's logits (1, 1, vocab).
     wait=False: the last chunk is dispatched but not waited for. then: how many tokens the caller feeds next; if they
-    can be built meanwhile, the last chunk is left running for them."""
+    can be built meanwhile, the last chunk is left running for them.
+    cancel: an event that a model run a layer at a time also checks between layers. If that stops it, the result is
+    None and cache.position tells how far it got."""
     if chunk < 1:
         raise ValueError("chunk must be at least 1")
     if getattr(model, "layer_major", False):
-        last = model.prefill(tokens, cache, chunk)
-        if wait:
+        last = model.prefill(tokens, cache, chunk, cancel)
+        if wait and last is not None:
             mx.eval(last)
         return last
     S = tokens.shape[1]

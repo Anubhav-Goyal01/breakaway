@@ -81,6 +81,8 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
             _run_job(engine, job, eos)
             if on("tools-on-disk"):
                 engine.save_tools()
+            if on("pool-shrink"):
+                engine.model.shrink_experts()
         except Exception as e:  # noqa: BLE001 - _run_job has already ended the job (its finally); keep the worker alive
             print(f"breakaway: worker error after a job ended: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
@@ -713,6 +715,13 @@ def main(argv=None, from_cli: bool = False):
         "main one has more, and mostly only its 65,536 likeliest tokens, for about 75 MB (0: the whole main "
         "lm_head); emitted tokens always use the whole main lm_head",
     )
+    p.add_argument(
+        "--draft-lm-head-rows",
+        choices=["all", "short"],
+        default="all",
+        help="short: requantize only the rows of those 65,536 tokens and score every other guess with the main "
+        "lm_head, which saves about 290 MB (breakaway serve sets it on small Macs)",
+    )
     # Attention keys and values at 8 bits, for measuring the compact cache; not a supported setting yet.
     p.add_argument("--kv-bits", type=int, choices=(0, 8), default=0, help=argparse.SUPPRESS)
     p.add_argument("--host", default="127.0.0.1")
@@ -805,7 +814,8 @@ def main(argv=None, from_cli: bool = False):
         type=int,
         default=0,
         help="routed experts each layer keeps in memory, the rest read from the model file as tokens use them; "
-        "the draft head is then left out (0: all in memory; breakaway serve sets it on 16 GB Macs)",
+        + ("" if on("pool-guess") else "the draft head is then left out ")
+        + "(0: all in memory; breakaway serve sets it on 16 GB Macs)",
     )
     p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)

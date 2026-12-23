@@ -259,6 +259,8 @@ def _has_room(cache, rows: int) -> bool:
 def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: int = PREFILL_CHUNK, then: int = 0):
     """Run tokens (1, S) through the model and the head; returns the last logits and the head's pending row.
     then: as in engine.prefill."""
+    if getattr(model, "layer_major", False):
+        return _feed_by_layer(model, head, tokens, cache, head_cache, pending, chunk)
     S = tokens.shape[1]
     chunks = [tokens[:, s : s + chunk] for s in range(0, S, chunk)]
     if on("prefill-ahead"):
@@ -282,6 +284,28 @@ def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: 
             mx.eval(head_cache.arrays())
             mx.eval(logits, hidden)
     return logits[:, -1:], hidden[:, -1:]
+
+
+def _feed_by_layer(model, head, tokens: mx.array, cache, head_cache, pending, chunk: int):
+    """feed for a model that runs a prompt a layer at a time: it has the hidden states only once a pass ends."""
+    at = 0
+
+    def read(hidden):
+        """Give the head the pending row and all of hidden's but the last, which waits for the token after it."""
+        nonlocal at, pending
+        R = hidden.shape[1]
+        ids, h = tokens[:, at + 1 : at + R], hidden[:, :-1]
+        if pending is not None:
+            ids, h = tokens[:, at : at + R], mx.concatenate([pending, h], axis=1)
+        if ids.shape[1] > 0:
+            head.forward(ids, head_cache, inputs=(h,))
+        pending = hidden[:, mx.array([R - 1])]  # a copy: a slice would keep all of hidden in memory
+        mx.eval(head_cache.arrays(), pending)
+        at += R
+
+    logits = model.prefill(tokens, cache, chunk, on_hidden=read)
+    mx.eval(logits)
+    return logits, pending
 
 
 def _drop(cache, n: int) -> None:
@@ -383,6 +407,9 @@ def _speculate(
         # A mark holds every buffer, so a cache that grew while one is held would be in memory twice.
         # A round adds depth + 1 rows to the model's cache and up to 2 * depth to the head's.
         fits = not on("grow") or _has_room(cache, depth + 1) and _has_room(head_cache, 2 * depth)
+        # Experts read from the file make a round run while it is built: ahead, its writes would copy every buffer
+        # the mark holds, and a discarded round would have read the disk for nothing.
+        fits = fits and not getattr(model, "layer_major", False)
         if not copying and fits and (n is None or emitted + depth + 1 < n):
             mark = _mark(cache), _mark(head_cache)
             nxt = round_(cur.nexts[:, depth:], cur.hidden, mx.concatenate([cur.d, cur.nexts[:, depth:]], axis=1), keys)

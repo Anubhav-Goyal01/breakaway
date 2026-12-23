@@ -64,6 +64,8 @@ class Qwen4Options:
     # Routed experts each layer keeps in memory, the rest read from the file when a token routes to them
     # (pool.py). 0: all of them. Needs load(), host_gather and compile_decode off.
     expert_slots: int = 0
+    # The most tokens one call may have with expert_slots: a round that checks n guesses needs n + 1.
+    expert_rows: int = 1
     # 8: attention keys and values kept at 8 bits (MLX affine, groups of 64), each row its packed values then its
     # groups' bfloat16 scale and bias; 0: bfloat16.
     kv_bits: int = 0
@@ -1202,10 +1204,17 @@ class Qwen4(Runtime, nn.Module):
         """Whether a prompt runs through prefill(), a layer at a time, as pooled experts need."""
         return bool(self.options.expert_slots)
 
-    def prefill(self, tokens, cache, chunk: int):
+    def prefill(self, tokens, cache, chunk: int, cancel=None, on_hidden=None):
         from .pool import prefill
 
-        return prefill(self, tokens, cache, chunk)
+        return prefill(self, tokens, cache, chunk, cancel, on_hidden)
+
+    def shrink_experts(self) -> None:
+        """Give back part of the pooled experts' memory if macOS is short of it. Only between requests."""
+        if self.layer_major:
+            from .pool import shrink
+
+            shrink(self)
 
     def pool_experts(self, path, weights: dict) -> dict:
         """Keep options.expert_slots routed experts a layer in memory; returns weights with the pools' slots."""
