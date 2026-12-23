@@ -11,7 +11,7 @@ NAMES = {  # name: whether it is on by default
     "grow": True,  # never hold a cache's old buffers while it grows
     "reply-state": True,  # keep the state after a reply for the next request
     "hyper-kernel": True,  # hyper-connection up and mix in one kernel for prompts
-    "hyper-read": False,  # the hyper-connection read of a decode round in two launches for 4-bit weights
+    "hyper-read": False,  # the hyper-connection read of a decode round's 2 to 4 rows in two launches
     "prefill-ahead": True,  # build the next prompt chunk's graph while one runs
     "chunk-4096": False,  # read prompts 4,096 tokens at a time
     "bits-2-6": True,  # fused kernels for 2-bit and 6-bit weights

@@ -427,7 +427,7 @@ def gpu_architecture() -> str:
     return mx.device_info(mx.gpu).get("architecture", "")
 
 
-def _gpu_generation() -> int:
+def gpu_generation() -> int:
     gen = re.search(r"applegpu_g(\d+)", gpu_architecture())
     return int(gen.group(1)) if gen else 0
 
@@ -443,7 +443,7 @@ def is_available(variant: str) -> bool:
     if variant == TENSOR_OPS.name:
         # The condition mlx uses for its NAX kernels (generation 18 for p GPUs).
         min_gen = 18 if gpu_architecture().endswith("p") else 17
-        return _gpu_generation() >= min_gen and _macos_version() >= (26, 2)
+        return gpu_generation() >= min_gen and _macos_version() >= (26, 2)
     return variant in VARIANTS and mx.metal.is_available()
 
 
