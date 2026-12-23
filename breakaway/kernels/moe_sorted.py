@@ -409,7 +409,7 @@ _MM_SOURCE = """
 """
 
 
-def nax_header() -> str | None:
+def _nax_header() -> str | None:
     """MLX's steel/gemm/nax.h with the MLX headers it includes inlined once, those metal_kernel prepends left out."""
     root = Path(mx.__file__).parent / "include"
     seen = {
@@ -440,7 +440,7 @@ def nax_header() -> str | None:
 @cache
 def _kernels():
     """The scan and matmul kernels, built on first use; None without MLX's NAX headers."""
-    nax = nax_header()
+    nax = _nax_header()
     if nax is None:
         return None
     scan = mx.fast.metal_kernel(

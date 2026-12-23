@@ -15,13 +15,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from breakaway.kernels import block_select, hc_read, hc_up_mix, moe_fused, moe_sorted, router, sparse_attend, streams
+from breakaway.kernels import block_select, hc_read, moe_fused, moe_sorted, router, sparse_attend, streams
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels.deltanet_prep import deltanet_prep, norm_gate
 from breakaway.kernels.deltanet_prep import fits as prep_fits
 from breakaway.kernels.deltanet_step import deltanet_step
 from breakaway.kernels.deltanet_step import fits as step_fits
-from breakaway.kernels.dilated_conv import dilated_conv
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.kernels.moe_tail import fits as tail_fits
 from breakaway.kernels.moe_tail import moe_tail
@@ -78,12 +77,6 @@ _STACKED_ROWS = 3
 SCORE_ROWS = 256
 
 
-@partial(mx.compile, shapeless=True)
-def _gated(out: mx.array, gate: mx.array) -> mx.array:
-    """The attention's output gate, sigmoid and product fused into one pass."""
-    return out * mx.sigmoid(gate)
-
-
 def _stacked_product(module, name: str, x: mx.array, like):
     """x times module's stacked buffer `name` (quantized like `like`), or None to use the separate products."""
     stacked = module.__dict__.get(name)
@@ -122,14 +115,14 @@ class GatedDeltaNet(nn.Module):
         """qkv, z, b and a read the same input, so they share one stacked buffer."""
         return [(self, "_in", [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a])]
 
-    def prep(self, src: mx.array, mixed: mx.array, past: mx.array, wide: bool = False):
-        """Causal conv over `past` then `mixed`: (conv input, next call's window, q, k, v). wide: as deltanet_prep's."""
+    def prep(self, src: mx.array, mixed: mx.array, past: mx.array):
+        """Causal conv over `past` then `mixed`: (conv input, next call's window, q, k, v)."""
         B, S, _ = mixed.shape
         # L2-normalize q and k; fold the 1/sqrt(dk) read-out scale into q.
         inv = self.dk**-0.5
         eps = 1e-6 * inv**2
         if self.use_kernels and self.dk == self.dv and prep_fits(self.conv_dim, self.key_dim, self.dk, self.kernel):
-            return deltanet_prep(src, past, self.conv1d.weight, self.key_dim, self.dk, eps, inv**2, inv, wide)
+            return deltanet_prep(src, past, self.conv1d.weight, self.key_dim, self.dk, eps, inv**2, inv)
 
         conv_in = mx.concatenate([past, mixed], axis=1)
         window = mx.contiguous(conv_in[:, -(self.kernel - 1) :])
@@ -198,7 +191,7 @@ class GatedDeltaNet(nn.Module):
                 record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
                 record_steps(state, "state", steps[0])
             return self.out_proj(out)
-        conv_in, state.conv, q, k, v = self.prep(src, mixed, past, wide=on("hyper-kernel"))
+        conv_in, state.conv, q, k, v = self.prep(src, mixed, past)
         if keep:
             record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
 
@@ -244,7 +237,7 @@ def delta_rule(q, k, v, decay, beta, state, steps: bool = False):
         kt = k[:, t, :, None, :]
         delta = (v[:, t] - (state * kt).sum(axis=-1)) * beta[:, t, :, None]
         state = state + kt * delta[..., None]
-        ys.append((state * q[:, t, :, None, :]).sum(axis=-1).astype(v.dtype))
+        ys.append((state * q[:, t, :, None, :]).sum(axis=-1).astype(q.dtype))
         if (t + 1) % 256 == 0 and t + 1 < T:
             # One graph would keep every step's state alive; evaluating in pieces changes no value.
             # Never reached inside a compiled step.
@@ -552,8 +545,6 @@ class Attention(nn.Module):
         else:
             out = self._attend_selections(q, st, k, v, *selection)
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-        if self.use_kernels and on("hyper-kernel"):
-            return self.o_proj(_gated(out, gate))
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _attend_selections(self, q, st, k, v, tok, valid):
@@ -931,11 +922,8 @@ class PLE(nn.Module):
         st.conv = mx.contiguous(full[:, -self.conv_state_len :])
         if keeping_steps():
             record_steps(st, "conv", window_steps(full, self.conv_state_len))
-        if on("hyper-kernel") and x.shape[1] >= 64:  # a prompt
-            conv = dilated_conv(full, self.conv1d.weight, self.dilation)
-        else:
-            conv = mx.conv1d(full, self.conv1d.weight, dilation=self.dilation, groups=x.shape[-1])
-        return gated + nn.silu(conv)
+        conv = nn.silu(mx.conv1d(full, self.conv1d.weight, dilation=self.dilation, groups=x.shape[-1]))
+        return gated + conv
 
 
 class GatedResidual(nn.Module):
@@ -979,8 +967,6 @@ class GatedResidual(nn.Module):
         down = self.input_mix_weight_down(normed)
         w = nn.silu(down[..., : self.lowrank] / self.hc)
         inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc) if self.inject else None
-        if fused and on("hyper-kernel") and hc_up_mix.fits(w, normed, self.input_mix_weight_up, self.d):
-            return h, hc_up_mix.up_mix(w, normed, self.input_mix_weight_up, self.d), inject
         gate = self.input_mix_weight_up(w)
         if fused:
             mixed = streams.mix_streams(gate, normed, self.d)

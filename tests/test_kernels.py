@@ -247,29 +247,6 @@ def test_streams_mix_is_the_separate_ops(rows, compiled):
     assert mx.array_equal(a, b).item(), mx.abs(a.astype(mx.float32) - b.astype(mx.float32)).max()
 
 
-@pytest.mark.parametrize("bits", [6, 8])
-@pytest.mark.parametrize("rows", [65, 200, 2048])
-def test_up_mix_is_the_separate_ops(bits, rows):
-    """The up-projection and the stream mix in one kernel equal quantized_matmul and streams.mix_streams."""
-    from breakaway.kernels import hc_up_mix, indexed_attention
-    from breakaway.kernels.streams import mix_streams
-    from breakaway.nn import QLinear
-
-    if not indexed_attention.is_available("tensor_ops"):
-        pytest.skip("hc_up_mix runs on the tensor units (M5 and later, macOS 26.2+)")
-    mx.random.seed(300 + rows)
-    d = 2048
-    up = QLinear(256, 4 * d, 64, bits)
-    w = (0.2 * mx.random.normal((4 * d, 256))).astype(mx.bfloat16)
-    up.weight, up.scales, up.biases = mx.quantize(w, group_size=64, bits=bits)
-    x = mx.random.normal((1, rows, 256)).astype(mx.bfloat16)
-    normed = mx.random.normal((1, rows, 4 * d)).astype(mx.bfloat16)
-    assert hc_up_mix.fits(x, normed, up, d)
-    a, b = mix_streams(up(x), normed, d), hc_up_mix.up_mix(x, normed, up, d)
-    assert a.dtype == b.dtype and a.shape == b.shape
-    assert mx.array_equal(a, b).item(), (a != b).sum()
-
-
 @pytest.mark.parametrize("rows", [1, 2, 7])
 @pytest.mark.parametrize("ties", [False, True])
 @pytest.mark.parametrize("compiled", [False, True])
@@ -515,39 +492,6 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
         for a, b in zip(*runs):
             assert a.dtype == b.dtype and a.shape == b.shape
             assert mx.array_equal(a, b).item()
-
-
-def test_dilated_conv_is_mlx_conv1d():
-    from breakaway.kernels.dilated_conv import dilated_conv
-
-    mx.random.seed(3)
-    C = 8192
-    x = (3 * mx.random.normal((1, 2048 + 9, C))).astype(mx.bfloat16)
-    w = (0.5 * mx.random.normal((C, 4, 1))).astype(mx.bfloat16)
-    a, b = mx.conv1d(x, w, dilation=3, groups=C), dilated_conv(x, w, 3)
-    assert a.dtype == b.dtype and a.shape == b.shape
-    assert mx.array_equal(a, b).item(), (a != b).sum()
-
-
-def test_delta_rule_with_wide_q_and_k_is_the_same():
-    """q and k stored as float32 by deltanet_prep hold the bfloat16 values, and the delta rule gives the same bits."""
-    from breakaway.kernels.delta_rule import delta_rule_kernel
-    from breakaway.kernels.deltanet_prep import deltanet_prep
-
-    mx.random.seed(2)
-    S, C = 40, 64 * 128
-    src = (3 * mx.random.normal((1, S, C))).astype(mx.bfloat16)
-    past = (3 * mx.random.normal((1, 3, C))).astype(mx.bfloat16)
-    weight = (0.5 * mx.random.normal((C, 4, 1))).astype(mx.bfloat16)
-    decay = mx.random.uniform(0.9, 1.0, (1, S, 32))
-    beta = mx.random.uniform(0, 1, (1, S, 32)).astype(mx.bfloat16)
-    runs = []
-    for wide in (False, True):
-        _, _, q, k, v = deltanet_prep(src, past, weight, 2048, 128, 1e-6 / 128, 1 / 128, 128**-0.5, wide)
-        assert q.dtype == k.dtype == (mx.float32 if wide else mx.bfloat16)
-        runs.append((q.astype(mx.bfloat16), k.astype(mx.bfloat16), *delta_rule_kernel(q, k, v, decay, beta, None)))
-    for a, b in zip(*runs):
-        assert a.dtype == b.dtype and mx.array_equal(a, b).item()
 
 
 @pytest.mark.parametrize("n_sel", [512, 2048, 2052])

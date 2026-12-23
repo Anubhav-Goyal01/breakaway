@@ -117,7 +117,7 @@ _PACKED_SOURCE = """
 
     const device InT* q_ = q + ((size_t)b * T * Hk + hk) * Dk + sub * N;
     const device InT* k_ = k + ((size_t)b * T * Hk + hk) * Dk + sub * N;
-    const device OutT* v_ = v + ((size_t)b * T * Hv + hv) * Dv;
+    const device InT* v_ = v + ((size_t)b * T * Hv + hv) * Dv;
     device OutT* y_ = y + ((size_t)b * T * Hv + hv) * Dv;
     const device float* g_ = g + (size_t)b * T * Hv;
     const device BetaT* beta_ = beta + (size_t)b * T * Hv;
@@ -247,9 +247,8 @@ def _packed_fits(q, v, decay, state_dtype) -> bool:
 
 def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, lanes: int | None = None):
     """models.qwen4.model.delta_rule's contract: q, k (B, T, Hk, Dk); v (B, T, Hv, Dv); decay,
-    beta (B, T, Hv); state (B, Hv, Dv, Dk) or None. Returns y in v's dtype and the new state as
-    state_dtype (the math is float32; q and k may be wider than v). lanes overrides PACKED_LANES
-    (bench/delta_lanes.py)."""
+    beta (B, T, Hv); state (B, Hv, Dv, Dk) or None. Returns y in q's dtype and the new state as
+    state_dtype (the math is float32). lanes overrides PACKED_LANES (bench/delta_lanes.py)."""
     B, T, Hk, Dk = q.shape
     Hv, Dv = v.shape[-2:]
     assert Dk % 32 == 0 and Hv % Hk == 0
@@ -264,7 +263,7 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, lanes
                 inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
                 template=[
                     ("InT", q.dtype),
-                    ("OutT", v.dtype),
+                    ("OutT", q.dtype),
                     ("BetaT", beta.dtype),
                     ("StateT", state_dtype),
                     ("LANES", lanes),
@@ -276,17 +275,17 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, lanes
                 grid=(32, Dv // (32 // lanes), B * Hv),
                 threadgroup=(32, 2, 1),
                 output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
-                output_dtypes=[v.dtype, state_dtype],
+                output_dtypes=[q.dtype, state_dtype],
             )
         )
     rows = B * Hv * Dv
     y, new_state = _kernel(
         inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
-        template=[("OutT", v.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
+        template=[("OutT", q.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
         grid=(32, rows, 1),
         threadgroup=(32, ROWS_PER_THREADGROUP, 1),
         output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk)],
-        output_dtypes=[v.dtype, state_dtype],
+        output_dtypes=[q.dtype, state_dtype],
     )
     return y, new_state
 
@@ -307,7 +306,7 @@ def delta_rule_steps_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32)
                 inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
                 template=[
                     ("InT", q.dtype),
-                    ("OutT", v.dtype),
+                    ("OutT", q.dtype),
                     ("BetaT", beta.dtype),
                     ("StateT", state_dtype),
                     ("LANES", lanes),
@@ -319,16 +318,16 @@ def delta_rule_steps_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32)
                 grid=(32, Dv // (32 // lanes), B * Hv),
                 threadgroup=(32, 2, 1),
                 output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk), (T - 1, B, Hv, Dv, Dk)],
-                output_dtypes=[v.dtype, state_dtype, state_dtype],
+                output_dtypes=[q.dtype, state_dtype, state_dtype],
             )
         )
     return tuple(
         _steps_kernel(
             inputs=[q, k, v, decay, beta, state.astype(state_dtype)],
-            template=[("OutT", v.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
+            template=[("OutT", q.dtype), ("StateT", state_dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv)],
             grid=(32, B * Hv * Dv, 1),
             threadgroup=(32, ROWS_PER_THREADGROUP, 1),
             output_shapes=[(B, T, Hv, Dv), (B, Hv, Dv, Dk), (T - 1, B, Hv, Dv, Dk)],
-            output_dtypes=[v.dtype, state_dtype, state_dtype],
+            output_dtypes=[q.dtype, state_dtype, state_dtype],
         )
     )

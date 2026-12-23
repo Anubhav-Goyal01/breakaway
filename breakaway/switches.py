@@ -10,7 +10,6 @@ NAMES = {  # name: whether it is on by default
     "early-ngram": True,  # compute the kept n-gram history before the gather needs it
     "grow": True,  # never hold a cache's old buffers while it grows
     "reply-state": True,  # keep the state after a reply for the next request
-    "hyper-kernel": True,  # hyper-connection up and mix in one kernel for prompts
     "bits-2-6": True,  # fused kernels for 2-bit and 6-bit weights
     "park": False,  # park idle conversations on disk
     "pool-copy": True,  # copy experts already in the pool into a prompt pass
