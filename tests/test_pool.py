@@ -5,6 +5,7 @@ import json
 import shutil
 import threading
 import time
+import weakref
 
 import mlx.core as mx
 import numpy as np
@@ -292,6 +293,26 @@ def test_guesses_read_and_check_what_the_resident_model_gives(checkpoint, monkey
         assert head.ids == ids[0, 1:190].tolist()
         out.append([np.concatenate(head.rows), *(np.array(a.astype(mx.float32)) for a in seen)])
     assert all(np.array_equal(a, b) for a, b in zip(*out, strict=True))
+
+
+def test_a_pool_shrunk_between_requests_keeps_the_latest_experts_and_the_reply(checkpoint, monkeypatch):
+    full, ours = resident(checkpoint), pooled(checkpoint, 8)
+    ids, caches = mx.array([tokens(100, seed=12)]), (full.make_cache(512), ours.make_cache(512))
+    logits = [prefill(m, ids, c, CHUNK) for m, c in zip((full, ours), caches)]
+    want, got = (decode(m, c, x, 12)[1][-1] for m, c, x in zip((full, ours), caches, logits))
+    old = weakref.ref(ours._pools[1].rows["down_proj", "weight"])
+    latest = [int(ours._pools[1].expert_in[s]) for s in ours._pools[1].lru][-6:]
+    monkeypatch.setattr(pool, "memory_is_short", lambda: False)
+    assert pool.shrink(ours) == 8
+    monkeypatch.setattr(pool, "memory_is_short", lambda: True)
+    assert pool.shrink(ours) == 6
+    p = ours._pools[1]
+    assert [int(p.expert_in[s]) for s in p.lru] == latest
+    mx.synchronize()
+    assert old() is None, "something still holds the old slots, so macOS doesn't get them back"
+    want, got = (decode(m, c, mx.array(x), 24) for m, c, x in zip((full, ours), caches, (want, got)))
+    assert got[0] == want[0] and all(np.array_equal(a, b) for a, b in zip(got[1], want[1]))
+    assert [pool.shrink(ours), pool.shrink(ours)] == [4, 4]  # what one token's experts need, and half of 8
 
 
 def test_a_corrupted_expert_row_is_caught(checkpoint, tmp_path):

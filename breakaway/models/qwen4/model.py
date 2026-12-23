@@ -1159,6 +1159,13 @@ class Qwen4(Runtime, nn.Module):
 
         return prefill(self, tokens, cache, chunk, cancel, on_hidden)
 
+    def shrink_experts(self) -> None:
+        """Give back part of the pooled experts' memory if macOS is short of it. Only between requests."""
+        if self.layer_major:
+            from .pool import shrink
+
+            shrink(self)
+
     def pool_experts(self, path, weights: dict) -> dict:
         """Keep options.expert_slots routed experts a layer in memory; returns weights with the pools' slots."""
         from .pool import attach

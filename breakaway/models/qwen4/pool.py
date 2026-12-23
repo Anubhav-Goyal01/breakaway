@@ -5,9 +5,11 @@ experts are read from the file into the least recently used slots. A prompt rout
 runs a layer at a time: the layer brings all its experts into memory once, copying those in its slots and reading the
 rest, and runs every chunk of the prompt. It then leaves the experts of the prompt's last tokens in the slots."""
 
+import ctypes
 import fcntl
 import mmap
 import os
+import sys
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
@@ -42,6 +44,16 @@ def _host_array(shape: tuple, dtype) -> np.ndarray:
 def _wrap(a: np.ndarray, dtype: mx.Dtype) -> mx.array:
     m = mx.from_dlpack(a, copy=False)
     return m if m.dtype == dtype else m.view(dtype)
+
+
+def memory_is_short() -> bool:
+    """Whether macOS reports memory pressure: 1 is normal, 2 a warning, 4 critical."""
+    if sys.platform != "darwin":
+        return False
+    level, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    name = b"kern.memorystatus_vm_pressure_level"
+    failed = ctypes.CDLL(None).sysctlbyname(name, ctypes.byref(level), ctypes.byref(size), None, ctypes.c_size_t(0))
+    return not failed and level.value >= 2
 
 
 def _read(job: tuple) -> None:
@@ -148,6 +160,14 @@ class LayerPool:
         latest = list(dict.fromkeys(rows[::-1].reshape(-1).tolist()))[: self.K]
         for s in self.ensure(np.array(latest[::-1]), full):
             self.lru.move_to_end(int(s))  # ensure() puts the ones already held before the new ones
+
+    def smaller(self, K: int) -> "LayerPool":
+        """A pool of K slots in memory of its own, holding the experts this one used last."""
+        new = LayerPool(self.li, self.index, K, self.fds)
+        new.most_picks = self.most_picks
+        if held := [int(self.expert_in[s]) for s in self.lru][-K:]:
+            new.ensure(np.array(held), self)
+        return new
 
     def serve(self, experts: Experts, cls: type) -> None:
         """Make this pool's rows the weights `experts` reads, as class cls."""
@@ -256,6 +276,25 @@ def attach(model, path: Path, weights: dict) -> dict:
         for f in FIELDS
     }
     return {**weights, **slots}
+
+
+def shrink(model) -> int:
+    """When memory is short, take a quarter of expert_slots from every layer, but never more than half in all; returns
+    the slots each layer then has. Only between requests.
+
+    A slot's pages can't be given back while MLX has the buffer around them, so each layer moves to a smaller pool.
+    The old one's memory is unmapped, and so back with macOS, once nothing refers to it: MLX never wires or keeps
+    memory it didn't allocate. A layer at a time, so only one is held twice."""
+    pools, slots = model._pools, model.options.expert_slots
+    K = pools[-1].K - slots // 4
+    if K < max(slots - slots // 2, pools[-1].most_picks) or not memory_is_short():
+        return pools[-1].K
+    for li, layer in enumerate(model.model.layers):
+        if pools[li].K > K:  # not one that an earlier call, failing halfway, got to
+            pools[li] = pools[li].smaller(K)
+            pools[li].serve(layer.mlp.switch_mlp, PooledExperts)
+    print(f"breakaway: memory is short, keeping {K} experts a layer in memory", file=sys.stderr, flush=True)
+    return K
 
 
 def prefill(model, tokens: mx.array, cache, chunk: int, cancel=None, on_hidden=None) -> mx.array | None:
