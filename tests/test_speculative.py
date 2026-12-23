@@ -537,7 +537,8 @@ def test_a_stream_can_stop_anywhere_in_a_copied_run(k, close):
         assert tokens == copies.tokens == [(4 + i) % 11 for i in range(n)]
         assert cache.position == 3 + n - 1 and head_cache.position == cache.position - 1
         assert copies.accepted == ([k] if n > 4 else [])
-        assert (stats.copy_rounds, stats.copy_accepted) == ((1, k) if n > 4 else (0, 0))
+        counts = stats.copy_rounds, stats.copy_offered, stats.copy_accepted
+        assert counts == ((1, COPIED, k) if n > 4 else (0, 0, 0))
         assert stats.accepted == k * (n > 4) + 2 * (stats.rounds - stats.copy_rounds)
 
 
@@ -758,3 +759,18 @@ def test_requests_with_copies_on_and_off_give_the_same_tokens(filled, tight):
     copies, cancel = on.copies, Event()
     cancel.set()
     assert on.start(ids, n, None, 0, cancel=cancel) == (None, 0) and on.copies is copies
+
+
+def test_copies_from_another_text_change_the_guesses_only(filled):
+    """The prompt numbers its lines of 8 tokens with a 3, so its own matches are too short."""
+    m, h = _Scripted(filled[0]), _Scripted(filled[1], 2)
+    engine = PrefixCache(m, h, max_len=512, chunk=16, slots=1, copy_drafts=True)
+    text, turn, n = list(range(5, 61)), list(range(5, 31)), 40
+    ids = [t for i in range(0, len(text), 8) for t in (3, *text[i : i + 8])] + turn
+    copied = []
+    for copy_from in (None, text + turn, text[:36] + [3] * 20 + turn):
+        stream, _ = engine.start(ids, n, None, 0, copy_from=copy_from)
+        assert list(stream) == list(range(31, 31 + n))
+        copied.append((engine.stats.copy_offered, engine.stats.copy_accepted))
+    (none, _), (offered, right), (_, wrong) = copied
+    assert none == 0 and offered >= right > wrong > 0

@@ -113,7 +113,8 @@ def accept_or_resample_candidates(p_idx, p, q_idx, q, d, key=None):
 class Stats:
     rounds: int = 0
     accepted: int = 0  # guesses accepted (one a round at most at depth 1)
-    copy_rounds: int = 0  # the rounds that checked a copy, and their guesses accepted: counted above too
+    copy_rounds: int = 0  # the rounds that checked a copy, their guesses and those accepted: counted above too
+    copy_offered: int = 0
     copy_accepted: int = 0
     tokens: list = field(default_factory=list)
     pending: object = None  # the head's pending row (see feed) once the stream is closed
@@ -301,6 +302,7 @@ def _speculate(
         stats.accepted += k
         if copying:
             stats.copy_rounds += 1
+            stats.copy_offered += cur.d.shape[1]
             stats.copy_accepted += k
             copies.observe(k)
         shortlist.saw(out)
@@ -400,7 +402,7 @@ def speculative_greedy_stream(
 ):
     """Greedy speculative decoding: the tokens after `prompt` (1, P), n of them or until closed.
 
-    copies: holds every token up to the end of `prompt`; a round checks its proposal, if any, instead of the head's."""
+    copies: the text to copy from, up to the end of `prompt`; a round checks its proposal, if any, not the head's."""
     cache = cache or model.make_cache()
     head_cache = head_cache or head.make_cache(cache.max_len)
     stats = stats if stats is not None else Stats()

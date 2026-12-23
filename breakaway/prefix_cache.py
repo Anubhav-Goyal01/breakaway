@@ -227,9 +227,11 @@ class PrefixCache:
         reserve: int | None = None,
         cancel=None,
         turn_end: int | None = None,
+        copy_from: list | None = None,
     ):
         """A token stream for the reply to ids (sampling None: greedy), and how many prompt tokens came from the cache.
-        The last snapshot is taken at turn_end when given, else at P - 1."""
+        The last snapshot is taken at turn_end when given, else at P - 1. copy_from: the prompt as copies should read
+        it, when that is not ids; it only changes the guesses."""
         from breakaway import speculative as sp
         from breakaway.copy_drafts import CopyDrafts
         from breakaway.engine import prefill
@@ -312,7 +314,7 @@ class PrefixCache:
             else:
                 prefill(self.model, x[:, a : P - 1], self.cache, self.chunk)
         self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]
-        self.copies = CopyDrafts(ids) if self.copy_drafts else None
+        self.copies = CopyDrafts(copy_from or ids) if self.copy_drafts else None
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
 
     def resume(self, position: int, tokens: list, n: int, sampling, seed: int):

@@ -447,6 +447,7 @@ def server(qwen4, head, qwen4_path):
         after_tool_think_budget=0,
         default_effort=None,
         api_key=None,
+        copy_drafts=False,
         log=None,
     )
     srv = serve(args, make_engine=lambda: PrefixCache(qwen4, head, 8192))
@@ -1776,7 +1777,7 @@ class _FakeEngine:
             raise RuntimeError("numbers failed")
         return {"slot": 0, "hit": 0}
 
-    def start(self, ids, n, sampling, seed, pin=None, reserve=None, cancel=None, turn_end=None):
+    def start(self, ids, n, sampling, seed, pin=None, reserve=None, cancel=None, turn_end=None, copy_from=None):
         self.calls += 1
         self.started.append((ids, turn_end))
         if self.hold:
@@ -1817,6 +1818,7 @@ def _fake_server(qwen4_path, engine, log=None):
         after_tool_think_budget=0,
         default_effort=None,
         api_key=None,
+        copy_drafts=False,
         log=log,
     )
     srv = serve(args, make_engine=lambda: engine)
@@ -1961,7 +1963,7 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
     reserved = []
 
     class Engine:
-        def start(self, ids, n, sampling, seed, pin, reserve, cancel, turn_end):
+        def start(self, ids, n, sampling, seed, pin, reserve, cancel, turn_end, copy_from):
             reserved.append(reserve)
             raise RuntimeError("no model here")
 
@@ -1976,6 +1978,7 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
         after_tool_think_budget=512,
         default_effort=None,
         api_key=None,
+        copy_drafts=False,
         log=str(tmp_path / "log"),
     )
     srv = server.serve(args, make_engine=Engine)
@@ -1997,6 +2000,76 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
         server.stop(srv)
     assert [r - 2048 for r in reserved] == [2048, 512, 1024]
     assert [r["after_tool"] for r in logged] == [False, True, False]
+
+
+def test_line_numbers_come_out_of_tool_results_only():
+    from breakaway.api import without_line_numbers
+
+    def tool(text):
+        return {"role": "tool", "tool_call_id": "t", "content": text}
+
+    read = "9\timport os\n10\t\n11\t\tpass\n12\t3\tx"
+    edit = "Updated.\n1\ta = 1\n2\tb = 2\n...\n40\tc = 3\n41\t"
+    apart = "1\tone\n5\tfive\nplain\n6\tsix"
+    chat = [{"role": "user", "content": read}, {"role": "assistant", "content": read}]
+    chat += [tool(t) for t in (read, edit, apart, "")]
+    got = without_line_numbers(chat)
+    assert got[:2] == chat[:2] and got[4:] == chat[4:]
+    assert [m["content"] for m in got[2:4]] == [
+        "import os\n\n\tpass\n3\tx",
+        "Updated.\na = 1\nb = 2\n...\nc = 3\n",
+    ]
+    assert chat[2] == tool(read)
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_copies_read_the_prompt_without_line_numbers(on):
+    """The model's own prompt keeps them; without any, the prompt is not encoded again."""
+    from types import SimpleNamespace
+
+    from breakaway.server import Server, ServerConfig
+
+    seen = []
+
+    def put(job):
+        seen.append((bytes(job.ids), job.copy_from and bytes(job.copy_from)))
+        job.events.put(("error", RuntimeError("no model here")))
+
+    chat = SimpleNamespace(special={}, defaults={}, encode=lambda chat, **options: list(chat[-1]["content"].encode()))
+    srv = Server(("127.0.0.1", 0), ServerConfig(copy_drafts=on), chat, SimpleNamespace(put=put))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}
+    try:
+        for text in ("1\tx = 1\n2\ty = 2", "x = 1"):
+            result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": text}]}
+            messages = [{"role": "user", "content": "look at a.py"}, call, result]
+            with pytest.raises(urllib.error.HTTPError):
+                _post(f"http://127.0.0.1:{srv.server_address[1]}/v1/messages", {"max_tokens": 8, "messages": messages})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert seen == [(b"1\tx = 1\n2\ty = 2", b"x = 1\ny = 2" if on else None), (b"x = 1", None)]
+
+
+@pytest.mark.parametrize("copy_from", [None, [7, 8]])
+def test_a_reply_reread_after_its_thinking_copies_from_the_same_text(copy_from):
+    from breakaway.server import Job, _run_job
+
+    started = []
+
+    class Engine:
+        head, last, mx = None, {}, mx
+
+        def start(self, ids, *args, copy_from, **kw):
+            started.append((ids, copy_from))
+            return (t for t in ([5, 6] if len(started) == 1 else [0])), 0
+
+        def resume(self, *args):
+            return None
+
+    job = Job([3, 1], 8, None, 0, think_budget=1, think_end=2, think_close=(2,), copy_from=copy_from)
+    _run_job(Engine(), job, {0})
+    assert started == [([3, 1], copy_from), ([3, 1, 5, 2], copy_from and [7, 8, 5, 2])]
 
 
 def test_the_after_tool_budget_is_off_unless_asked_for(monkeypatch):
@@ -2479,6 +2552,20 @@ def test_round_times_count_every_round_with_an_accepted_guess_as_accepted():
 
     log = [(t, k, False) for t, k in [(0.0, 2), (0.030, 0), (0.050, 1), (0.060, 2), (0.090, 0)]]
     assert _round_times(log) == {"round_after_ok_ms": 30.0, "round_after_miss_ms": 20.0}
+
+
+def test_the_log_counts_the_copies_tried_offered_and_accepted():
+    from types import SimpleNamespace
+
+    from breakaway.server import _job_info, _stats_of
+    from breakaway.speculative import Stats
+
+    keys = ("copy_rounds", "copy_offered", "copy_accepted")
+    for counts in ((2, 14, 6), (0, 0, 0)):
+        stats = Stats(rounds=5, accepted=9, **dict(zip(keys, counts)))
+        engine = SimpleNamespace(head=object(), last={}, mx=mx, stats=stats)
+        info = _job_info(engine, {}, [_stats_of(engine)] * 2)
+        assert tuple(info[key] for key in keys) == tuple(2 * c for c in counts)
 
 
 def test_round_times_keep_copy_rounds_apart():

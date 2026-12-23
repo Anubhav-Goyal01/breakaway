@@ -185,6 +185,25 @@ def to_chat(body: dict, default_effort: str | None = None) -> tuple[list[dict], 
     return chat, options
 
 
+_LINE_NUMBER = re.compile(r"([0-9]{1,9})\t")
+
+
+def without_line_numbers(chat: list[dict]) -> list[dict]:
+    """chat with the line numbers taken out of its tool results, where Claude Code writes a file's lines as
+    "12<tab>text". A number counts only next to a line numbered one less or one more."""
+
+    def strip(text):
+        lines = text.split("\n")
+        marks = [_LINE_NUMBER.match(line) for line in lines]
+        numbers = [m and int(m[1]) for m in marks]
+        for i, (m, before, after) in enumerate(zip(marks, [None, *numbers], [*numbers[1:], None])):
+            if m and (before == numbers[i] - 1 or after == numbers[i] + 1):
+                lines[i] = lines[i][m.end() :]
+        return "\n".join(lines)
+
+    return [{**m, "content": strip(m["content"])} if m["role"] == "tool" else m for m in chat]
+
+
 # ---- tokens -> content blocks ------------------------------------------------------------
 
 

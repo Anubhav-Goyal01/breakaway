@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from breakaway import __version__
-from breakaway.api import EFFORTS, UNREADABLE, Assembler, RequestError, to_chat
+from breakaway.api import EFFORTS, UNREADABLE, Assembler, RequestError, to_chat, without_line_numbers
 from breakaway.chat import ChatFormat
 from breakaway.cli import home_relative
 from breakaway.prefix_cache import DEPTH, load_engine
@@ -48,6 +48,7 @@ class Job:
     think_close: tuple = ()
     pin: int | None = None  # PrefixCache.start's pin: where the first turn ends
     turn_end: int | None = None  # PrefixCache.start's turn_end: just past the last message's <|im_start|>
+    copy_from: list | None = None  # PrefixCache.start's copy_from
     events: queue.Queue = field(default_factory=queue.Queue)
     cancel: threading.Event = field(default_factory=threading.Event)
 
@@ -95,6 +96,7 @@ def _run_job(engine, job, eos: set) -> None:
                 reserve=reserve,
                 cancel=job.cancel,
                 turn_end=job.turn_end,
+                copy_from=job.copy_from,
             )
             job.events.put(("start", hit))
             thinking = job.think_budget is not None
@@ -135,7 +137,13 @@ def _run_job(engine, job, eos: set) -> None:
                 )
                 if stream is None:  # the live cache can't be trusted: reread from the last snapshot
                     stream, hit2 = engine.start(
-                        job.ids + out, left, job.sampling, job.seed + 1, reserve=2048, cancel=job.cancel
+                        job.ids + out,
+                        left,
+                        job.sampling,
+                        job.seed + 1,
+                        reserve=2048,
+                        cancel=job.cancel,
+                        copy_from=job.copy_from and job.copy_from + out,
                     )
                     think["think_resume_hit"] = hit2
                 think["think_resume_s"] = round(time.perf_counter() - t0, 3)
@@ -169,6 +177,7 @@ def _job_info(engine, think: dict, logs: list) -> dict:
             rounds=sum(x["rounds"] for x in logs),
             accepted=sum(x["accepted"] for x in logs),
             copy_rounds=sum(x["copy_rounds"] for x in logs),
+            copy_offered=sum(x["copy_offered"] for x in logs),
             copy_accepted=sum(x["copy_accepted"] for x in logs),
             **_round_times(sum((x["round_log"] for x in logs), [])),
         )
@@ -184,6 +193,7 @@ def _stats_of(engine) -> dict:
         rounds=st.rounds,
         accepted=st.accepted,
         copy_rounds=st.copy_rounds,
+        copy_offered=st.copy_offered,
         copy_accepted=st.copy_accepted,
         round_log=list(st.round_log or []),
     )
@@ -400,6 +410,9 @@ class Handler(BaseHTTPRequestHandler):
                 chat_format.special["</think>"],
                 chat_format.think_close,
             )
+        if self.server.config.copy_drafts:
+            plain = without_line_numbers(chat)
+            job.copy_from = self._encode(plain, options) if plain != chat else None
         self.stats.update(think_budget=job.think_budget, after_tool=after_tool)
         self.server.jobs.put(job)
         asm = Assembler(
@@ -604,6 +617,7 @@ class ServerConfig:
     after_tool_think_budget: int = 0  # 0: think_budget
     default_effort: str | None = None
     api_key: str | None = None
+    copy_drafts: bool = False
 
 
 class Server(ThreadingHTTPServer):
@@ -635,6 +649,7 @@ def serve(args, make_engine=None) -> Server:
         after_tool_think_budget=args.after_tool_think_budget,
         default_effort=args.default_effort,
         api_key=args.api_key,
+        copy_drafts=args.copy_drafts,
     )
     return Server((args.host, args.port), config, chat, jobs, thread, open(args.log, "a") if args.log else None)
 
