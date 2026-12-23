@@ -581,13 +581,16 @@ class Attention(nn.Module):
             kept_k, kept_v = st.keys, st.values  # whole, so gathering from them copies nothing else
         elif beside is not None:
             kept_k, kept_v = _put_beside(kept_k, kept_v, mx.arange(L + 1)[None, None], beside)
-        k, v = self._unpack(kept_k), self._unpack(kept_v)
         if selection is None:
+            k, v = self._unpack(kept_k), self._unpack(kept_v)
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal" if S > 1 else None)
         elif S == 1:
             out = self._attend_selected(q, kept_k, kept_v, *selection, beside)
+        elif self.kv_bits and B == 1 and S * selection[0].shape[-1] < L + S:
+            # A few tokens pick fewer rows than the cache holds: unpack only those.
+            out = self._attend_selected_rows(q, st.keys, st.values, *selection)
         else:
-            out = self._attend_selections(q, st, k, v, *selection)
+            out = self._attend_selections(q, st, self._unpack(kept_k), self._unpack(kept_v), *selection)
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
         return self.o_proj(out * mx.sigmoid(gate))
 
