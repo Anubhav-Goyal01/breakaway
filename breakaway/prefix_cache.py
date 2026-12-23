@@ -5,6 +5,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from breakaway.switches import on
+
 
 @dataclass
 class _Entry:
@@ -56,7 +58,10 @@ class PrefixCache:
         self.mx, self.model, self.head = mx, model, head
         self.max_len, self.keep, self.chunk = max_len, snapshots, chunk or PREFILL_CHUNK
         self.route_after = route_after
-        if depth not in (1, 2):
+        if depth == 3 and on("three-guesses"):
+            if getattr(head, "draft_ids", None) is None:
+                raise ValueError("depth 3 needs a draft head that scores its short list of tokens")
+        elif depth not in (1, 2):
             raise ValueError(f"depth: 1 or 2, not {depth!r}")
         self.depth = depth
         self.copy_drafts = copy_drafts and head is not None
