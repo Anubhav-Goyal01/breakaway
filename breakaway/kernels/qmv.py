@@ -41,6 +41,45 @@ inline uint32_t bx_unpack(const thread uint32_t* raw, short i) {
 """
 
 
+# qmv_wide_impl's inner loop (quantized.h) for one group of a weight row, added to ROWS inputs that lie `stride`
+# apart in x: 8 values at a time, each dequantized once for all of them.
+WIDE = (
+    UNPACK
+    + """
+template <typename T, int GS, int BITS, int ROWS>
+inline void bx_wide_group(
+    const device uint32_t* w, float scale, float bias, const threadgroup T* x, int stride, thread float* result) {
+  #pragma unroll
+  for (int k = 0; k < GS; k += 32) {
+    uint32_t raw[BITS];
+    #pragma unroll
+    for (int i = 0; i < BITS; i++) {
+      raw[i] = w[k / 32 * BITS + i];
+    }
+    #pragma unroll
+    for (int sub = 0; sub < 32; sub += 8) {
+      float w_dq[8];
+      #pragma unroll
+      for (int i = 0; i < 8; i++) {
+        w_dq[i] = scale * float(bx_unpack<BITS>(raw, sub + i)) + bias;
+      }
+      #pragma unroll
+      for (int v = 0; v < ROWS; v++) {
+        const threadgroup T* xc = x + v * stride + k + sub;
+        float acc = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+          acc += static_cast<float>(xc[i]) * w_dq[i];
+        }
+        result[v] += acc;
+      }
+    }
+  }
+}
+"""
+)
+
+
 # load_vector and qdot from mlx/backend/metal/kernels/quantized.h (MLX v0.32.5, MIT,
 # Copyright Apple Inc.), for the bit widths in BITS, unchanged but for
 # the input vector's pointer type (device or threadgroup memory).
