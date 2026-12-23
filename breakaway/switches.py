@@ -12,7 +12,6 @@ NAMES = {  # name: whether it is on by default
     "reply-state": True,  # keep the state after a reply for the next request
     "hyper-kernel": True,  # hyper-connection up and mix in one kernel for prompts
     "bits-2-6": True,  # fused kernels for 2-bit and 6-bit weights
-    "one-gather": True,  # one n-gram table gather a round instead of 48 reads
     "park": False,  # park idle conversations on disk
     "pool-copy": True,  # copy experts already in the pool into a prompt pass
     "parallel-pages": True,  # read cold n-gram table pages in parallel

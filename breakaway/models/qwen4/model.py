@@ -1107,14 +1107,13 @@ class Qwen4(Runtime, nn.Module):
         index = safetensors_index(path)
         freed = 0
         self._host_layers = []
-        files = {}  # one map of each whole file, which its tables are slices of
         for li, layer in enumerate(self.model.layers):
             if not hasattr(layer, "ple"):
                 continue
             e = layer.ple.ple_embedding
-            maps, items = {}, {}
+            maps = {}
             for f in ("weight", "scales", "biases"):
-                tabs, columns = [], {}
+                tabs = []
                 for i, q in enumerate(e.ngram_embedding):
                     suffix = f".ple.ple_embedding.ngram_embedding.{i}.{f}"
                     name = next((k for k in index if k.endswith(suffix) and f".layers.{li}." in k), None)
@@ -1124,31 +1123,15 @@ class Qwen4(Runtime, nn.Module):
                     want = (*q[f].shape[:-1], q[f].shape[-1] * q[f].itemsize)
                     if mapped_shape(entry) != want:
                         raise ValueError(f"{name}: expected shape {want}, got {mapped_shape(entry)} ({entry['dtype']})")
-                    file, start = entry["file"], entry["offset"]
-                    if on("one-gather"):
-                        if file not in files:
-                            files[file] = np.memmap(file, dtype=np.uint8, mode="r")
-                        tab = files[file][start : start + math.prod(want)].reshape(want)
-                        tab.offset = start  # PageReader's; a slice has the whole map's, 0
-                        columns.setdefault(file, []).append(i)
-                    else:
-                        tab = np.memmap(file, dtype=np.uint8, mode="r", offset=start, shape=want)
-                    tabs.append(tab)
+                    tabs.append(
+                        np.memmap(
+                            entry["file"], dtype=np.uint8, mode="r", offset=entry["offset"], shape=mapped_shape(entry)
+                        )
+                    )
                     freed += q[f].nbytes
                     q.pop(f)
                 maps[f] = tabs
-                row = np.dtype((np.void, want[1]))
-                items[f] = [
-                    (
-                        np.array(cols),
-                        np.array([tabs[i].offset for i in cols])[:, None, None],
-                        # Item b is the row starting at byte b: one index then reaches every table in the file.
-                        np.ndarray(files[file].size - row.itemsize + 1, row, buffer=files[file], strides=(1,)),
-                    )
-                    for file, cols in columns.items()
-                ]
             object.__setattr__(e, "_maps", maps)
-            object.__setattr__(e, "_items", items)
             object.__setattr__(e, "_pages", PageReader([(m, i) for tabs in maps.values() for i, m in enumerate(tabs)]))
             self._host_layers.append(li)
         if len(self._host_layers) != 1:
@@ -1269,13 +1252,9 @@ class Qwen4(Runtime, nn.Module):
             past = np.array(history).astype(np.int64)
             rows = e.host_rows(ids, past)
             e._pages.read(rows)
-            by_table = rows.transpose(2, 0, 1)
             for f, buf in zip(("weight", "scales", "biases"), bufs):
-                if not e._items[f]:
-                    for i in range(rows.shape[-1]):
-                        buf[i] = e._maps[f][i][rows[..., i]]
-                for cols, starts, items in e._items[f]:
-                    buf.view(items.dtype)[..., 0][cols] = items[starts + by_table[cols] * items.itemsize]
+                for i in range(rows.shape[-1]):
+                    buf[i] = e._maps[f][i][rows[..., i]]
 
     @property
     def vocab_size(self) -> int:

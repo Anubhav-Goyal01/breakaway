@@ -8,14 +8,11 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from breakaway.models.qwen4 import Options, build, ngram
+from breakaway.models.qwen4 import ngram
 from breakaway.models.qwen4.cache import PLEState
-from breakaway.models.qwen4.config import Qwen4Config
 from breakaway.models.qwen4.model import NGramEmbedding
-from breakaway.switches import on
 
 from .reference import eval_ids
-from .test_ngram import _TINY_DEFAULTS
 
 VOCAB, N, HEADS, EOS, BASE = 248320, 3, 8, 248044, 1_000_003  # Qwen4's vocab, sizes and eos; a smaller table base
 
@@ -49,34 +46,6 @@ def test_host_rows_are_the_graph_rows(S):
             assert host.shape == graph.shape == (1, S, (N - 1) * HEADS)
             assert (host == graph).all()
             assert (host >= 0).all() and (host < e._np_rows).all()
-
-
-@pytest.mark.parametrize("one", [True, False])
-def test_one_gather_reads_each_tables_own_rows(tmp_path, monkeypatch, one):
-    """The tables lie in two files, interleaved with each other."""
-    monkeypatch.setattr("breakaway.models.qwen4.model.on", lambda name: one if name == "one-gather" else on(name))
-    small = {"vocab_size": 512, "eos_token_id": 3, "ngram_vocab_size_base": 1000}
-    model = build(Qwen4Config(**{**_TINY_DEFAULTS, **small}), Options(use_kernels=False))
-    e = model.model.layers[1].ple.ple_embedding
-    rng, want, files = np.random.default_rng(0), {}, ({}, {})
-    for i, table in enumerate(e.ngram_embedding):
-        for f in ("weight", "scales", "biases"):
-            shape = (*table[f].shape[:-1], table[f].shape[-1] * table[f].itemsize)
-            want[f, i] = rng.integers(0, 256, shape, dtype=np.uint8)
-            name = f"model.layers.1.ple.ple_embedding.ngram_embedding.{i}.{f}"
-            files[i % 2][name] = mx.array(want[f, i]).view(table[f].dtype)
-    for i, tensors in enumerate(files):
-        mx.save_safetensors(str(tmp_path / f"{i}.safetensors"), tensors)
-    model.detach_host_tables(tmp_path)
-    ids, past = rng.integers(0, 512, (1, 3)), rng.integers(0, 512, (1, 2))
-    rows = e.host_rows(ids, past)
-    bufs = [np.zeros((rows.shape[-1], 1, 3, e._maps[f][0].shape[1]), np.uint8) for f in ("weight", "scales", "biases")]
-    model._fill_host_inputs([(mx.array(ids), mx.array(past), e, bufs)])
-    assert all(len(e._items[f]) == 2 * one for f in e._items)
-    for f, buf in zip(("weight", "scales", "biases"), bufs):
-        for i in range(rows.shape[-1]):
-            assert np.array_equal(buf[i], want[f, i][rows[..., i]]), (f, i)
-            assert np.array_equal(buf[i], e._maps[f][i][rows[..., i]]), (f, i)
 
 
 def test_host_gathered_rows_give_the_same_logits(pair, pair_with, qwen4_path):
