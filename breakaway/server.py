@@ -813,9 +813,9 @@ def main(argv=None, from_cli: bool = False):
         "--expert-slots",
         type=int,
         default=0,
-        help="routed experts each layer keeps in memory, the rest read from the model file as tokens use them; "
-        + ("" if on("pool-guess") else "the draft head is then left out ")
-        + "(0: all in memory; breakaway serve sets it on 16 GB Macs)",
+        help="routed experts each layer keeps in memory, the rest read from the model file as tokens use them"
+        + ("" if on("pool-guess") else "; the draft head is then left out")
+        + " (0: all in memory; breakaway serve sets it on 16 GB Macs)",
     )
     p.add_argument("--log", help="append one JSON line of numbers per request (sizes, cache hit, times, acceptance)")
     args = p.parse_args(argv)

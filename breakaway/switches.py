@@ -10,7 +10,6 @@ NAMES = {  # name: whether it is on by default
     "early-ngram": True,  # compute the kept n-gram history before the gather needs it
     "grow": True,  # never hold a cache's old buffers while it grows
     "reply-state": True,  # keep the state after a reply for the next request
-    "generation-snapshot": True,  # keep a snapshot at the start of the generation prompt
     "hyper-kernel": True,  # hyper-connection up and mix in one kernel for prompts
     "hyper-read": False,  # the hyper-connection read of a decode round in two launches for 4-bit weights
     "prefill-ahead": True,  # build the next prompt chunk's graph while one runs
@@ -24,14 +23,13 @@ NAMES = {  # name: whether it is on by default
     "replay-state": True,  # keep DeltaNet's inputs for a check's rows, not a copy of its state for each
     "warm-pool": True,  # fill the expert pool from the prompt's own routing
     "pool-guess": False,  # guess ahead when experts are read from the file
-    "small-draft-head": True,  # a 4-bit draft lm_head of only the short list's rows on small plans
+    "small-draft-head": False,  # a 4-bit draft lm_head of only the short list's rows on small plans
     "pool-shrink": False,  # give back expert slots between requests when memory is short
     "sparse-kernels": True,  # score blocks inside the selection kernel and skip padding picks
     "three-guesses": False,  # allow three guesses a round
     "block-verify": True,  # accept or reject a round's guesses as a block
     "bigger-cache": False,  # keep more conversation in memory on 48 GB
     "tools-on-disk": False,  # save the end-of-tools snapshot on disk
-    "turn-start": True,  # keep the prompt's start the same across a new turn
     "indexer-ring": True,  # keep only the last raw rows of the sparse-attention indexer's keys, not every position
     "early-experts": False,  # small Macs: send the picks and the shared expert before the CPU reads the picks
 }
