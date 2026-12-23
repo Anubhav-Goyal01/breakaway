@@ -137,10 +137,13 @@ def test_lanes_that_do_not_fit_are_refused():
 
 
 @pytest.mark.parametrize("variant", ["tensor_ops", "simdgroup_matrix"])
-@pytest.mark.parametrize("L,N,topk", [(1, 300, 64), (17, 4096, 2048), (512, 9000, 2048), (64, 70000, 2048)])
+@pytest.mark.parametrize(
+    "L,N,topk", [(1, 300, 64), (17, 4096, 2048), (512, 9000, 2048), (64, 70000, 2048), (300, 9000, 2052)]
+)
 def test_indexed_attention_is_the_references(variant, L, N, topk):
     """Our port of the sparse attention kernel against mlx-lm's own, bit for bit, at
-    Qwen4's QSA sizes (16 heads over 2 kv heads, head_dim 256), with skipped (-1) slots."""
+    Qwen4's QSA sizes (16 heads over 2 kv heads, head_dim 256), with skipped (-1) slots and
+    with Qwen4's selection width of 2,052, whose last block is mostly padding."""
     ref_kernels = pytest.importorskip("mlx_lm.kernels.sparse_attention")
     from breakaway.kernels import indexed_attention as ours
 
@@ -245,6 +248,29 @@ def test_streams_mix_is_the_separate_ops(rows, compiled):
     a, b = separate(gate, normed), fused(gate, normed)
     assert a.dtype == b.dtype and a.shape == b.shape
     assert mx.array_equal(a, b).item(), mx.abs(a.astype(mx.float32) - b.astype(mx.float32)).max()
+
+
+@pytest.mark.parametrize("bits", [6, 8])
+@pytest.mark.parametrize("rows", [65, 200, 2048])
+def test_up_mix_is_the_separate_ops(bits, rows):
+    """The up-projection and the stream mix in one kernel equal quantized_matmul and streams.mix_streams."""
+    from breakaway.kernels import hc_up_mix, indexed_attention
+    from breakaway.kernels.streams import mix_streams
+    from breakaway.nn import QLinear
+
+    if not indexed_attention.is_available("tensor_ops"):
+        pytest.skip("hc_up_mix runs on the tensor units (M5 and later, macOS 26.2+)")
+    mx.random.seed(300 + rows)
+    d = 2048
+    up = QLinear(256, 4 * d, 64, bits)
+    w = (0.2 * mx.random.normal((4 * d, 256))).astype(mx.bfloat16)
+    up.weight, up.scales, up.biases = mx.quantize(w, group_size=64, bits=bits)
+    x = mx.random.normal((1, rows, 256)).astype(mx.bfloat16)
+    normed = mx.random.normal((1, rows, 4 * d)).astype(mx.bfloat16)
+    assert hc_up_mix.fits(x, normed, up, d)
+    a, b = mix_streams(up(x), normed, d), hc_up_mix.up_mix(x, normed, up, d)
+    assert a.dtype == b.dtype and a.shape == b.shape
+    assert mx.array_equal(a, b).item(), (a != b).sum()
 
 
 @pytest.mark.parametrize("rows", [1, 2, 7])
@@ -494,6 +520,39 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
             assert mx.array_equal(a, b).item()
 
 
+def test_dilated_conv_is_mlx_conv1d():
+    from breakaway.kernels.dilated_conv import dilated_conv
+
+    mx.random.seed(3)
+    C = 8192
+    x = (3 * mx.random.normal((1, 2048 + 9, C))).astype(mx.bfloat16)
+    w = (0.5 * mx.random.normal((C, 4, 1))).astype(mx.bfloat16)
+    a, b = mx.conv1d(x, w, dilation=3, groups=C), dilated_conv(x, w, 3)
+    assert a.dtype == b.dtype and a.shape == b.shape
+    assert mx.array_equal(a, b).item(), (a != b).sum()
+
+
+def test_delta_rule_with_wide_q_and_k_is_the_same():
+    """q and k stored as float32 by deltanet_prep hold the bfloat16 values, and the delta rule gives the same bits."""
+    from breakaway.kernels.delta_rule import delta_rule_kernel
+    from breakaway.kernels.deltanet_prep import deltanet_prep
+
+    mx.random.seed(2)
+    S, C = 40, 64 * 128
+    src = (3 * mx.random.normal((1, S, C))).astype(mx.bfloat16)
+    past = (3 * mx.random.normal((1, 3, C))).astype(mx.bfloat16)
+    weight = (0.5 * mx.random.normal((C, 4, 1))).astype(mx.bfloat16)
+    decay = mx.random.uniform(0.9, 1.0, (1, S, 32))
+    beta = mx.random.uniform(0, 1, (1, S, 32)).astype(mx.bfloat16)
+    runs = []
+    for wide in (False, True):
+        _, _, q, k, v = deltanet_prep(src, past, weight, 2048, 128, 1e-6 / 128, 1 / 128, 128**-0.5, wide)
+        assert q.dtype == k.dtype == (mx.float32 if wide else mx.bfloat16)
+        runs.append((q.astype(mx.bfloat16), k.astype(mx.bfloat16), *delta_rule_kernel(q, k, v, decay, beta, None)))
+    for a, b in zip(*runs):
+        assert a.dtype == b.dtype and mx.array_equal(a, b).item()
+
+
 @pytest.mark.parametrize("n_sel", [512, 2048, 2052])
 @pytest.mark.parametrize("S", [2, 3, 5, 8])
 @pytest.mark.parametrize("compiled", [False, True])
@@ -696,7 +755,7 @@ def _moe_block(bits):
     return m
 
 
-@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8), (5, 5, 5)])
+@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8), (5, 5, 5), (2, 2, 6), (3, 3, 6)])
 @pytest.mark.parametrize("rows", [1, 2, 3, 7])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_fused_moe_is_the_separate_ops(bits, rows, compiled, monkeypatch):
@@ -764,7 +823,7 @@ def test_grouped_moe_is_the_separate_ops(bits, rows, skewed, monkeypatch):
     assert mx.array_equal(grouped, copied).item(), (grouped != copied).sum()
 
 
-@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8)])
+@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8), (2, 2, 6), (3, 3, 6)])
 @pytest.mark.parametrize("rows", [128, 129, 512, 1000, 2047, 2048])
 @pytest.mark.parametrize("skewed", [False, True])
 def test_in_place_gate_up_is_the_separate_ops(bits, rows, skewed, monkeypatch):
@@ -809,7 +868,7 @@ def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
     assert not calls
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [4, 6, 8])
 @pytest.mark.parametrize("inject", [True, False])
 @pytest.mark.parametrize("residual", [True, False])
 @pytest.mark.parametrize("rows", [1, 3])
@@ -817,7 +876,7 @@ def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
 @pytest.mark.parametrize("lowrank", [256, 64])
 def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compiled, lowrank, monkeypatch):
     """A hyper-connection read in two kernels (kernels.hc_read) equals GatedResidual.read's ops
-    bit for bit, at Qwen4's shapes, for both up-product paths MLX takes and both bit widths."""
+    bit for bit, at Qwen4's shapes, for both up-product paths MLX takes and the bit widths the files use."""
     from types import SimpleNamespace
 
     from breakaway.kernels import hc_read
@@ -854,8 +913,8 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
     real = hc_read.read
     monkeypatch.setattr(hc_read, "read", lambda *a, **k: calls.append(1) or real(*a, **k))
     fused = run()
-    if lowrank % ((32 // bits) * 2 * 32) and lowrank not in (64, 128):
-        # 4-bit rows of 256: MLX's plain qmv (not qmv_fast, whose block is 512), which hc_read does not do
+    if lowrank % {4: 512, 6: 256, 8: 256}[bits] and (bits == 6 or lowrank not in (64, 128)):
+        # 4-bit rows of 256 and 6-bit rows of 64: MLX's plain qmv, which hc_read does not do
         assert not calls  # the up product is outside qmv_fast and qmv_quad: the separate ops run
         return
     assert calls
@@ -1068,6 +1127,29 @@ def test_block_select_is_argpartition_selection(n, k, S, ties):
     last_visible = at[:, None]
     want = _select_reference(scores, n_complete, last_visible, n * r + 7, r, k)
     got = block_select.select(scores, n_complete, last_visible, n * r + 7, r, k)
+    for g, w in zip(got, want):
+        assert g.shape == w.shape and g.dtype == w.dtype
+        assert mx.array_equal(g, w).item()
+
+
+@pytest.mark.parametrize("n,S", [(1024, 256), (8192, 256), (8192, 59), (4096, 1)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_block_select_heads_is_the_score_ops(n, S, masked):
+    """kernels.block_select.select_heads, which scores blocks from the 4 heads' q . key products
+    itself, equals the indexer's relu, head sum, divide and mask followed by select, bit for bit."""
+    from breakaway.kernels import block_select
+
+    mx.random.seed(n + S)
+    r, scale = 4, 128**0.5
+    heads = mx.random.normal((1, 4, S, n))
+    at = n * r - S + mx.arange(S) if masked else n * r + mx.arange(S)
+    n_complete = mx.broadcast_to(((at + 1) // r)[None], (1, S))
+    last_visible = at[:, None]
+    scores = mx.maximum(heads, 0).sum(axis=1) / scale
+    if masked:
+        scores = mx.where(mx.arange(n) < n_complete[..., None], scores, -mx.inf)
+    want = block_select.select(scores, n_complete, last_visible, n * r + 7, r, 512)
+    got = block_select.select_heads(heads, scale, masked, n_complete, last_visible, n * r + 7, r, 512)
     for g, w in zip(got, want):
         assert g.shape == w.shape and g.dtype == w.dtype
         assert mx.array_equal(g, w).item()

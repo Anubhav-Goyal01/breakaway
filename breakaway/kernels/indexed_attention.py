@@ -12,6 +12,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from breakaway.switches import on
+
 # Shared by both variants; each variant defines SmlaFrag, its fragment layout and products.
 _HEADER = r"""
 #include <metal_stdlib>
@@ -240,7 +242,8 @@ struct SmlaFrag {
 """
 
 # Inputs: q [H, L, R], kv and v [KVH * N, R], idx [L, TOPK] (entries outside
-# [0, N) skipped). QK_UNROLL stays partial: full unrolling hoists all its loads and spills.
+# [0, N) skipped; columns from width[0] on are padding). QK_UNROLL stays partial: full
+# unrolling hoists all its loads and spills.
 _SOURCE = r"""
   using F = SmlaFrag;
   using ScoreTile = SmlaTile<F, 32>;
@@ -298,8 +301,11 @@ _SOURCE = r"""
     SMLA_UNROLL for (short i = 0; i < TM; i++) {
       SMLA_UNROLL for (short n = 0; n < ScoreTile::kN; n++) s.f[i][n] = 0;
     }
-    QK_UNROLL for (int c = 0; c < R; c += F::kStep) {
-      smla_score_step<F, T>(s, qrow, kr, c);
+    // A simdgroup whose 32 picks are all padding has every score masked below, so it skips the products.
+    if (!SKIP || k0 < width[0]) {
+      QK_UNROLL for (int c = 0; c < R; c += F::kStep) {
+        smla_score_step<F, T>(s, qrow, kr, c);
+      }
     }
 
     bool valid[ScoreTile::kCols];
@@ -346,7 +352,9 @@ _SOURCE = r"""
       SMLA_UNROLL for (short c = 0; c < OutTile::kCols; c++) o.at(r, c) *= fac[r];
     }
 
-    PV_UNROLL for (short t = 0; t < BLK / F::kSize; t++) {
+    // Tiles of padding hold p = 0 only, which adds nothing to o.
+    const short tiles = SKIP ? (min(BLK, width[0] - kb) + F::kSize - 1) / F::kSize : BLK / F::kSize;
+    PV_UNROLL for (short t = 0; t < tiles; t++) {
       typename F::template frag<float> p[TM];
       SMLA_UNROLL for (short i = 0; i < TM; i++) {
         const threadgroup float* pr = pbuf + (t * TM + i) * FE + lane * FV;
@@ -404,7 +412,7 @@ def _kernel(variant: Variant):
     )
     return mx.fast.metal_kernel(
         name=f"sparse_gqa_{variant.name}_u{variant.qk_unroll}_{variant.pv_unroll}",
-        input_names=["q", "kv", "v", "idx", "scale"],
+        input_names=["q", "kv", "v", "idx", "scale", "width"],
         output_names=["out"],
         header=_HEADER + variant.header,
         source=source,
@@ -506,13 +514,21 @@ def indexed_attention(
     group = _group(heads, kv_heads)
     wn = _simdgroups(dim)
     indices = indices.astype(mx.int32)
+    width = mx.array([indices.shape[-1]], mx.int32)
     block = 32 * wn
     if indices.shape[-1] % block:
         pad = block - indices.shape[-1] % block
         indices = mx.concatenate([indices, mx.full((L, pad), -1, mx.int32)], axis=-1)
     return _kernel(VARIANTS[variant])(
-        inputs=[q, k.reshape(-1, dim), v.reshape(-1, dim), indices, mx.array([scale], mx.float32)],
-        template=[("T", q.dtype), ("R", dim), ("WN", wn), ("G", group), ("KVH", kv_heads or 1)],
+        inputs=[q, k.reshape(-1, dim), v.reshape(-1, dim), indices, mx.array([scale], mx.float32), width],
+        template=[
+            ("T", q.dtype),
+            ("R", dim),
+            ("WN", wn),
+            ("G", group),
+            ("KVH", kv_heads or 1),
+            ("SKIP", on("sparse-kernels")),
+        ],
         grid=(32 * wn, L * (heads // group), 1),
         threadgroup=(32 * wn, 1, 1),
         output_shapes=[(heads, L, dim)],

@@ -233,9 +233,9 @@ def fits(h: mx.array, d: int, down, up, lowrank: int) -> bool:
         and d % (N_READS * 32) == 0
         and d // N_READS <= 1024
         and h.shape[-1] == streams * d
-        and bits_d in (4, 5, 8)
+        and bits_d in qmv.BITS
         and h.shape[-1] % qmv.block(bits_d) == 0
-        and bits_u in (4, 5, 8)
+        and bits_u in qmv.BITS
         and gs_u in (32, 64, 128)
         and lowrank % gs_u == 0
         and (

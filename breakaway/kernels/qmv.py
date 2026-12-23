@@ -3,10 +3,15 @@ ops around it: bx_rows is qmv_fast_impl's arithmetic, bx_quad_row qmv_quad_impl'
 share partial sums, so which rows a simdgroup or quad takes changes no bits.
 """
 
+from breakaway.switches import on
+
+BITS = (2, 3, 4, 5, 6, 8) if on("bits-2-6") else (4, 5, 8)
+
 
 def block(bits: int) -> int:
-    """Input values one simdgroup reads per step of qmv_fast; inputs must be a multiple of it."""
-    return (8 if bits == 5 else 32 // bits) * 2 * 32
+    """Input values one simdgroup reads per step of qmv_fast (quantized.cpp's qmv_fast_k_alignment);
+    inputs must be a multiple of it."""
+    return {3: 8, 5: 8, 6: 4}.get(bits, 32 // bits) * (1 if bits == 2 else 2) * 32
 
 
 # silu(g) * u as MLX computes nn.silu(g) * u in T: its Sigmoid (unary_ops.h), then the two products.
@@ -21,8 +26,23 @@ inline T bx_silu_mul(T g, T u) {
 """
 
 
+# Value i of consecutive BITS-bit values, low bits first, in 32-bit words; one can start in a word and end in the next.
+UNPACK = """
+template <int BITS>
+inline uint32_t bx_unpack(const thread uint32_t* raw, short i) {
+  const short at = i * BITS;
+  const short sh = at & 31;
+  uint32_t v = raw[at >> 5] >> sh;
+  if (sh + BITS > 32) {
+    v |= raw[(at >> 5) + 1] << (32 - sh);
+  }
+  return v & ((1u << BITS) - 1u);
+}
+"""
+
+
 # load_vector and qdot from mlx/backend/metal/kernels/quantized.h (MLX v0.32.5, MIT,
-# Copyright Apple Inc.), for the bit widths used here (4, 5, 8), unchanged but for
+# Copyright Apple Inc.), for the bit widths in BITS, unchanged but for
 # the input vector's pointer type (device or threadgroup memory).
 HEADER = (
     """
@@ -40,7 +60,28 @@ inline constexpr short bx_bytes_per_pack() {
 template <typename T, typename U, int values_per_thread, int bits, typename P>
 inline U bx_load_vector(P x, thread U* x_thread) {
   U sum = 0;
-  if (bits == 4) {
+  if (bits == 2) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 4.0f;
+      x_thread[i + 2] = x[i + 2] / 16.0f;
+      x_thread[i + 3] = x[i + 3] / 64.0f;
+    }
+  } else if (bits == 3) {
+    for (int i = 0; i < values_per_thread; i += 8) {
+      sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]) + U(x[i + 4]) +
+          U(x[i + 5]) + U(x[i + 6]) + U(x[i + 7]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 8.0f;
+      x_thread[i + 2] = x[i + 2] / 64.0f;
+      x_thread[i + 3] = x[i + 3] / 2.0f;
+      x_thread[i + 4] = x[i + 4] / 16.0f;
+      x_thread[i + 5] = x[i + 5] / 128.0f;
+      x_thread[i + 6] = x[i + 6] / 4.0f;
+      x_thread[i + 7] = x[i + 7] / 32.0f;
+    }
+  } else if (bits == 4) {
     for (int i = 0; i < values_per_thread; i += 4) {
       sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
       x_thread[i] = x[i];
@@ -61,6 +102,14 @@ inline U bx_load_vector(P x, thread U* x_thread) {
       x_thread[i + 6] = x[i + 6] / 64.0f;
       x_thread[i + 7] = x[i + 7] / 8.0f;
     }
+  } else if (bits == 6) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 64.0f;
+      x_thread[i + 2] = x[i + 2] / 16.0f;
+      x_thread[i + 3] = x[i + 3] / 4.0f;
+    }
   } else if (bits == 8) {
     for (int i = 0; i < values_per_thread; i++) {
       sum += x[i];
@@ -73,7 +122,31 @@ inline U bx_load_vector(P x, thread U* x_thread) {
 template <typename U, int values_per_thread, int bits>
 inline U bx_qdot(const device uint8_t* w, const thread U* x_thread, U scale, U bias, U sum) {
   U accum = 0;
-  if (bits == 4) {
+  if (bits == 2) {
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (w[i] & 0x03) +
+           x_thread[4 * i + 1] * (w[i] & 0x0c) +
+           x_thread[4 * i + 2] * (w[i] & 0x30) +
+           x_thread[4 * i + 3] * (w[i] & 0xc0));
+    }
+  } else if (bits == 3) {
+    for (int i = 0; i < (values_per_thread / 8); i++) {
+      x_thread += 8 * i;
+      w += 3 * i;
+
+      accum += (w[0] & 0x07) * x_thread[0];
+      accum += (w[0] & 0x38) * x_thread[1];
+      accum += (w[0] & 0xc0) * x_thread[2];
+      accum += (w[1] & 0x01) * (x_thread[2] * 256.0f);
+      accum += (w[1] & 0x0e) * x_thread[3];
+      accum += (w[1] & 0x70) * x_thread[4];
+      accum += (w[1] & 0x80) * x_thread[5];
+      accum += (w[2] & 0x03) * (x_thread[5] * 256.0f);
+      accum += (w[2] & 0x1c) * x_thread[6];
+      accum += (w[2] & 0xe0) * x_thread[7];
+    }
+  } else if (bits == 4) {
     const device uint16_t* ws = (const device uint16_t*)w;
     for (int i = 0; i < (values_per_thread / 4); i++) {
       accum +=
@@ -99,6 +172,18 @@ inline U bx_qdot(const device uint8_t* w, const thread U* x_thread, U scale, U b
       accum += (w[3] & 0xc0) * x_thread[6];
       accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
       accum += (w[4] & 0xf8) * x_thread[7];
+    }
+  } else if (bits == 6) {
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      x_thread += 4 * i;
+      w += 3 * i;
+
+      accum += (w[0] & 0x3f) * x_thread[0];
+      accum += (w[0] & 0xc0) * x_thread[1];
+      accum += (w[1] & 0x0f) * (x_thread[1] * 256.0f);
+      accum += (w[1] & 0xf0) * x_thread[2];
+      accum += (w[2] & 0x03) * (x_thread[2] * 256.0f);
+      accum += (w[2] & 0xfc) * x_thread[3];
     }
   } else if (bits == 8) {
     for (int i = 0; i < values_per_thread; i++) {
