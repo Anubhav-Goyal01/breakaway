@@ -2471,8 +2471,18 @@ def test_a_prompt_that_goes_on_from_the_reply_starts_at_its_end(with_head):
     assert engine.start(ids + out + more, 8, None, 0)[1] == end
 
 
-@pytest.mark.parametrize("copy_drafts, parking", [(False, False), (True, False), (False, True)])
-def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeypatch, tmp_path, copy_drafts, parking):
+@pytest.mark.parametrize(
+    "copy_drafts, parking, held_cap",
+    [
+        (False, False, 0),
+        (True, False, 0),
+        (False, True, 0),
+        (False, False, 16),  # one slot longer than the cap: the cap never cuts back the slot in use
+    ],
+)
+def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(
+    monkeypatch, tmp_path, copy_drafts, parking, held_cap
+):
     """load_engine's estimate against the arrays real slots hold: full length, all snapshots and the pinned one, and
     the snapshot of each parked conversation."""
     from types import SimpleNamespace
@@ -2503,7 +2513,7 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
     monkeypatch.setattr(prefix_cache, "on", lambda name: name == "park" and parking)
     monkeypatch.setattr(park, "FOLDER", tmp_path)
     monkeypatch.setattr(park, "FLOOR", 16)
-    rows, slots, snapshots = model.grow_by, 1 if parking else 2, 3
+    rows, slots, snapshots = model.grow_by, 1 if parking or held_cap else 2, 3
     args = SimpleNamespace(
         cache_limit_gb=0.5,
         model_dir=str(tmp_path),
@@ -2511,7 +2521,7 @@ def test_the_cache_estimate_covers_the_head_and_every_state_a_slot_keeps(monkeyp
         slot_lens=None,
         max_len=rows,
         slots=slots,
-        held_cap=0,
+        held_cap=held_cap,
         snapshots=snapshots,
         mtp="head",
         draft_lm_head_bits=0,

@@ -516,6 +516,7 @@ class PrefixCache:
 
 
 MARGIN = 4 << 30
+TOOLS_ROWS = 16384  # cache rows a slot cut back to Claude Code's tools keeps
 
 
 def fits(working_set: int, model_bytes: int, cache_bytes: int) -> bool:
@@ -538,6 +539,14 @@ def cache_bytes(model, slots: int, rows: int, snapshots: int, steps: int = 0) ->
     return rows * per_row + fixed * (slots * (snapshots + 3) + (slots + 1) * steps)
 
 
+def most_rows(lens: list, held_cap: int | None) -> int:
+    """The most cache rows slots of these lengths hold in all. held_cap cuts back only the slots not in use, and none
+    below its first turn, the tools."""
+    if not held_cap:
+        return sum(lens)
+    return min(sum(lens), max(held_cap, max(lens) + (len(lens) - 1) * TOOLS_ROWS))
+
+
 def load_engine(args) -> PrefixCache:
     import mlx.core as mx
 
@@ -553,7 +562,7 @@ def load_engine(args) -> PrefixCache:
     # Sized on a model built without weights: arrays that are never evaluated take no memory.
     probe = package.build(package.Config.from_file(path / "config.json"), package.Options(kv_bits=args.kv_bits))
     lens = args.slot_lens or [args.max_len] * args.slots
-    rows = min(sum(lens), args.held_cap or sum(lens))
+    rows = most_rows(lens, args.held_cap)
     park, snapshots = None, args.snapshots
     if on("park") and len(lens) == 1:
         from breakaway.park import CAP, FLOOR, FOLDER, KEEP, Park
