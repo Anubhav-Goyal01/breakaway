@@ -16,6 +16,7 @@ import mlx.core as mx
 import numpy as np
 
 from breakaway.runtime import state_arrays
+from breakaway.switches import on
 from breakaway.tables import DTYPES, safetensors_index
 
 from .model import _HOST_ROWS, Experts
@@ -28,6 +29,9 @@ PASS_FROM = 64
 PASS_ROWS = 16384
 # The prompt's last tokens whose experts fill the slots: more than it takes to name an expert for each.
 WARM_ROWS = 256
+JOIN_READS = on("join-reads")
+# Most bytes of one joined read: a longer run is split, so that all the readers have work until a layer's last reads.
+JOINED_BYTES = 1 << 20
 _READERS = ThreadPoolExecutor(8, thread_name_prefix="expert-reads")
 _AHEAD = ThreadPoolExecutor(1, thread_name_prefix="expert-layer-ahead")
 
@@ -44,8 +48,8 @@ def _wrap(a: np.ndarray, dtype: mx.Dtype) -> mx.array:
 
 
 def _read(job: tuple) -> None:
-    fd, offset, row = job
-    if os.preadv(fd, [memoryview(row).cast("B")], offset) != row.nbytes:
+    fd, offset, rows = job
+    if os.preadv(fd, [memoryview(rows).cast("B")], offset) != rows.nbytes:
         raise OSError(f"short read of an expert at byte {offset}: the model file is incomplete")
 
 
@@ -96,7 +100,7 @@ class LayerPool:
         for e in want:
             if self.slot_of[e] >= 0:
                 self.lru.move_to_end(int(self.slot_of[e]))
-        jobs, copies = [], []
+        runs, jobs, copies = [], [], []  # a run: its first expert, that one's slot, how many experts
         for e in missing:
             if self.free:
                 s = self.free.pop()
@@ -109,8 +113,15 @@ class LayerPool:
             if warm is not None and warm.slot_of[e] >= 0:
                 copies.extend((self.rows[key][s], warm.rows[key][warm.slot_of[e]]) for key in self.source)
                 continue
+            if JOIN_READS and runs and (e, s) == (runs[-1][0] + runs[-1][2], runs[-1][1] + runs[-1][2]):
+                runs[-1][2] += 1
+            else:
+                runs.append([e, s, 1])
+        for e, s, n in runs:
             for key, (fd, offset, stride) in self.source.items():
-                jobs.append((fd, offset + e * stride, self.rows[key][s]))
+                most = max(JOINED_BYTES // stride, 1)
+                for i in range(0, n, most):
+                    jobs.append((fd, offset + (e + i) * stride, self.rows[key][s + i : s + min(i + most, n)]))
         reads = [_READERS.submit(_read, job) for job in jobs]
         # One row at a time, on this thread while the readers wait on the disk: no temporary to hold.
         for row, held in copies:

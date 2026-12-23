@@ -1,5 +1,4 @@
-"""What can be turned on or off without an option of its own: what the server may keep on disk, and ways of reading
-a prompt.
+"""What can be switched on or off, and whether it is on by default.
 
 BREAKAWAY_OFF and BREAKAWAY_ON take names from NAMES, separated by commas. Both are read once, at import."""
 
@@ -12,6 +11,7 @@ NAMES = {  # name: whether it is on by default
     "mlx-delta": False,  # run a prompt chunk's linear attention on MLX's own kernel (M5 and later)
     "a8-prefill": False,  # read prompts with the experts' inputs in INT8 (M5); changes the output slightly
     "dense-a8": False,  # the same for the inputs of the linear attention and of the attention's q, k and v
+    "join-reads": False,  # read experts that are neighbours in the model file together
 }
 
 

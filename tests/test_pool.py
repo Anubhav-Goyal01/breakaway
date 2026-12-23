@@ -116,6 +116,26 @@ def test_a_pass_reads_only_the_experts_the_slots_lack(checkpoint, monkeypatch):
     assert len(offsets) == (p.E - 4) * len(p.source)
 
 
+def test_joined_reads_bring_the_same_bytes(checkpoint, monkeypatch):
+    """Slots 0 to 5 end up with experts 2, 3, 6, 4, 7, 8, so a pass lacks 0 and 1, 5, and 9 to 15."""
+    read, jobs, got = pool._read, [], []
+    monkeypatch.setattr(pool, "_read", lambda job: (jobs.append(job), read(job)))
+    for joined in (False, True):
+        monkeypatch.setattr(pool, "JOIN_READS", joined)
+        p = pooled(checkpoint)._pools[1]
+        monkeypatch.setattr(pool, "JOINED_BYTES", 3 * max(stride for _, _, stride in p.source.values()))
+        for ids in ([9, 5, 6, 1], [6, 7, 8], [2, 3, 4]):
+            p.ensure(np.array(ids))
+        assert p.expert_in.tolist() == [2, 3, 6, 4, 7, 8]
+        jobs.clear()
+        full = p.whole()
+        most = [pool.JOINED_BYTES // stride for _, _, stride in p.source.values()]
+        assert len(jobs) == (sum(-(-n // m) for n in (2, 1, 7) for m in most) if joined else 10 * len(p.source))
+        assert max(rows.nbytes for _, _, rows in jobs) <= pool.JOINED_BYTES
+        got.append([rows[key].tobytes() for rows in (p.rows, full.rows) for key in p.source])
+    assert got[0] == got[1]
+
+
 def test_a_pass_leaves_the_last_tokens_experts_in_the_slots(checkpoint, monkeypatch):
     model, warm, routed = pooled(checkpoint), pool.LayerPool.warm, {}
 
@@ -329,6 +349,18 @@ def test_a_truncated_file_stops_the_read(checkpoint, tmp_path):
     with pytest.raises(OSError, match="short read"):
         p.ensure(np.array([3, 4]))
     assert p.slot_of[3] == -1 and len(p.free) == SLOTS
+
+
+def test_a_joined_read_cut_short_is_an_error(checkpoint, tmp_path, monkeypatch):
+    monkeypatch.setattr(pool, "JOIN_READS", True)
+    shutil.copytree(checkpoint, tmp_path / "short")
+    p = pooled(tmp_path / "short")._pools[2]
+    _, offset, stride = p.source["up_proj", "weight"]
+    with open(next((tmp_path / "short").glob("*.safetensors")), "r+b") as f:
+        f.truncate(offset + 4 * stride + 8)  # expert 3 is whole, 4 is cut
+    with pytest.raises(OSError, match="short read"):
+        p.ensure(np.array([3, 4]))
+    assert p.slot_of[3] == p.slot_of[4] == -1 and len(p.free) == SLOTS
 
 
 def test_a_failed_read_waits_for_the_others(checkpoint, monkeypatch):
