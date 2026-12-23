@@ -47,6 +47,7 @@ WINDOW_PEAKS = {3: ((65536, 19.10), (49152, 18.71)), 2: ((65536, 15.37), (49152,
 # The same for the plan that reads experts from the file, measured at 64K only.
 EXPERT_SLOTS_PEAKS = ((65536, 9.49),)
 SMALLEST_WINDOW = 49152
+IN_USE = "breakaway-in-use"  # in the model folder: the bits of the model setup last chose, when that was a choice
 CLAUDE_ENV = {
     "ANTHROPIC_MODEL": "qwen4",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "qwen4",
@@ -71,6 +72,46 @@ def prepared_bits(model_dir: Path | None) -> int | None:
         return None
     source = (marker.read_text().split() or [SOURCES[4][0]])[0]  # marked before sources were recorded: the 4-bit
     return next((bits for bits, (repo, _) in SOURCES.items() if repo == source), None)
+
+
+def chosen_bits(root: Path) -> int | None:
+    """The bits setup recorded as in use in this model folder; None when it recorded none."""
+    try:
+        text = (root / IN_USE).read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(text) if text in ("2", "3", "4") else None
+
+
+def choose_bits(root: Path, bits: int) -> None:
+    """Record the bits of the model to use, in one step: a stop leaves the earlier choice."""
+    root.mkdir(parents=True, exist_ok=True)
+    part = root / f"{IN_USE}.part"
+    part.write_text(f"{bits}\n")
+    os.replace(part, root / IN_USE)
+
+
+def model_folder(root: Path, bits: int) -> Path:
+    """Where a Mac that can run the 4-bit keeps the model with these bits: root for the first of the 3-bit and 4-bit
+    set up there (the 4-bit if neither is), a folder inside it for the other, so a switch replaces neither."""
+    from breakaway.prepare import PREPARED
+
+    own = root / f"qwen4-{bits}bit"
+    if (own / PREPARED).is_file():
+        return own
+    held = prepared_bits(root)
+    return own if held != bits and 3 in (bits, held) else root
+
+
+def model_in_use(root: Path) -> Path:
+    """The folder of the model serve, claude and doctor use."""
+    bits = chosen_bits(root)
+    return model_folder(root, bits) if bits else root
+
+
+def model_name(folder: Path) -> str:
+    bits = prepared_bits(folder)
+    return f"the {bits}-bit model" if bits else "the model"
 
 
 def config_bits(model_dir: Path) -> int | None:
@@ -153,6 +194,9 @@ def server_argv(model_dir: Path, mtp: bool, rest: list[str], memory: float) -> l
             f"serving {context // 1024}K tokens",
             file=sys.stderr,
         )
+    if bits == 4 and prepared_bits(model_dir) == 3:
+        # Chosen to leave memory free: with a smaller file, auto could find room for the tables and fill it again.
+        options = (*options, "--tables", "file")
     defaults = ["--max-len", str(context), *options]
     plan_args = [a for flag, value in zip(defaults[::2], defaults[1::2]) if flag not in given for a in (flag, value)]
     head = ["--mtp", str(model_dir / "model-mtp.safetensors")] if mtp else []
@@ -181,14 +225,33 @@ def probe(port: int) -> str | None:
     return "breakaway" if server.startswith("breakaway/") else "other"
 
 
-def warn_of_another_version(port: int) -> None:
-    name, _, version = (server_header(port) or "").partition("/")
-    if name == "breakaway" and version != __version__:
-        print(
-            f"the server on port {port} is breakaway {version} and this is {__version__}. To restart it, run "
-            "`breakaway stop`, or press Ctrl-C where `breakaway serve` runs, then run `breakaway claude` again",
-            file=sys.stderr,
-        )
+def running_server(port: int) -> tuple[str | None, int | None]:
+    """The version of the breakaway server on the port and its model's bits, each None when not known."""
+    product, _, model = (server_header(port) or "").partition(" ")
+    name, _, version = product.partition("/")
+    if name != "breakaway":
+        return None, None
+    bits = model.removeprefix("(").removesuffix("-bit)")
+    return version, int(bits) if bits.isdecimal() else None
+
+
+def warn_of_another_server(port: int, model_dir: Path) -> None:
+    """Say so when the running server is another version, or uses another model than the one set up."""
+    version, bits = running_server(port)
+    set_up = prepared_bits(model_dir)
+    if version is None:
+        return
+    if version != __version__:
+        differs = f"is breakaway {version} and this is {__version__}"
+    elif bits and set_up and bits != set_up:
+        differs = f"uses the {bits}-bit model and the {set_up}-bit is set up"
+    else:
+        return
+    print(
+        f"the server on port {port} {differs}. To restart it, run "
+        "`breakaway stop`, or press Ctrl-C where `breakaway serve` runs, then run `breakaway claude` again",
+        file=sys.stderr,
+    )
 
 
 def in_use(port: int) -> str:
@@ -332,23 +395,58 @@ def servers() -> list[int]:
 
 
 def setup(args) -> None:
-    from breakaway.prepare import PREPARED, SOURCES, complete, prepare
+    from breakaway.prepare import PREPARED, SOURCES, STARTED, complete, prepare
 
-    bits = plan(machine()[2])[0]
-    on_disk = prepared_bits(args.model_dir)  # None from a folder of the user's own: theirs to keep
-    set_up = (args.model_dir / PREPARED).is_file() and on_disk in (None, bits) and complete(args.model_dir)
+    root, memory = args.model_dir, machine()[2]
+    planned = plan(memory)[0]
+    choices = (3, 4) if planned == 4 else (planned,)
+    if args.bits not in (None, *choices):
+        takes = " or ".join(map(str, choices))
+        sys.exit(f"--bits {args.bits} isn't for this Mac ({memory:.0f} GB): it takes {takes}. Nothing was changed.")
+    before, chosen = model_in_use(root), chosen_bits(root)
+    bits = args.bits or (chosen if chosen in choices else planned)
+    folder = model_folder(root, bits)
+    if planned != 4 and not (folder / PREPARED).is_file():
+        folder = root  # smaller Macs keep one model
+    on_disk = prepared_bits(folder)  # None from a folder of the user's own: theirs to keep
+    set_up = (folder / PREPARED).is_file() and on_disk in (None, bits) and complete(folder)
     if set_up and not args.force:
-        print(f"already set up in {home_relative(args.model_dir)} (pass --force to prepare it again)")
-        return
-    # A running server maps the weight files: rewriting them under it can crash it.
-    if (args.model_dir / "config.json").exists() and servers():
-        sys.exit(
-            "a breakaway server is running: stop it first (`breakaway stop`, or Ctrl-C where `breakaway serve` runs)"
+        print(f"already set up in {home_relative(folder)} (pass --force to prepare it again)")
+    else:
+        # A running server maps the weight files: rewriting them under it can crash it.
+        if (folder / "config.json").exists() and servers():
+            sys.exit(
+                "a breakaway server is running: stop it first "
+                "(`breakaway stop`, or Ctrl-C where `breakaway serve` runs)"
+            )
+        if on_disk not in (None, bits):
+            print(f"the {bits}-bit model will replace {model_name(folder)} in {home_relative(folder)}")
+        if folder != before and (before / "config.json").exists():
+            print(
+                f"{model_name(before)} in {home_relative(before)} stays in use until this finishes. "
+                f"If it stops, run `breakaway setup --bits {bits}` to go on"
+            )
+        elif folder != root:
+            choose_bits(root, bits)  # no model to keep in use: a plain `breakaway setup` resumes this one
+        try:
+            prepare(folder, SOURCES[bits][0], delete_source=not args.keep_download)
+        except KeyboardInterrupt:  # a re-run resumes the download, and an unfinished model is prepared again
+            sys.exit(130)
+    if chosen != bits and (args.bits or chosen or folder != root):
+        choose_bits(root, bits)
+    print(f"in use: {model_name(folder)} in {home_relative(folder)}")
+    for other in (root, root / "qwen4-3bit", root / "qwen4-4bit"):
+        size = sum(file.stat().st_size for file in other.glob("*.safetensors"))
+        if other != folder and size and ((other / PREPARED).is_file() or (other / STARTED).is_file()):
+            print(
+                f"not in use: {model_name(other)} in {home_relative(other)} ({size / 1e9:.1f} GB). "
+                "To free that space, delete the .safetensors files directly in that folder"
+            )
+    if folder != before and servers():
+        print(
+            "a running server keeps the model it started with: to change it, stop it "
+            "(`breakaway stop`, or Ctrl-C where `breakaway serve` runs) and start it again"
         )
-    try:
-        prepare(args.model_dir, SOURCES[bits][0], delete_source=not args.keep_download)
-    except KeyboardInterrupt:  # a re-run resumes the download, and an unfinished model is prepared again
-        sys.exit(130)
     print("next: `breakaway claude`, or `breakaway serve` for the server alone")
 
 
@@ -390,7 +488,7 @@ def claude(args, rest: list[str]) -> None:
             if running is None:
                 start_server(args)
             else:
-                warn_of_another_version(args.port)
+                warn_of_another_server(args.port, args.model_dir)
             (sessions(args.port) / str(os.getpid())).touch()
     except KeyboardInterrupt:
         sys.exit(130)
@@ -522,7 +620,8 @@ def doctor(args) -> None:
     }
     error, warning = machine_check(system, arch, memory)
     if not error:
-        bits, context, _ = plan(memory)
+        planned, context, _ = plan(memory)
+        bits = prepared_bits(args.model_dir) or planned
         limit = gpu_limit()
         facts["free memory"] = f"{available_memory() / 2**30:.1f} GiB before swapping"
         facts["GPU memory"] = f"{limit / 2**30:.1f} GiB for MLX" if limit else "not reported"
@@ -531,6 +630,10 @@ def doctor(args) -> None:
             if too_big(memory, args.model_dir)
             else f"{bits}-bit model, {context // 1024}K tokens"
         )
+    version, serving = running_server(args.port)
+    if version:
+        model = f", {serving}-bit model" if serving else ""
+        facts["server"] = f"breakaway {version} on port {args.port}{model}"
     for name, value in facts.items():
         print(f"{name:12} {value}")
     if error or warning:
@@ -556,6 +659,13 @@ def main(argv=None) -> None:
     s = sub.add_parser("setup", help="download and prepare the model (52 to 70 GB free disk by Mac size while it runs)")
     s.add_argument("--keep-download", action="store_true", help="keep the downloaded files in the Hugging Face cache")
     s.add_argument("--force", action="store_true", help="prepare the model again even if it is set up")
+    s.add_argument(
+        "--bits",
+        type=int,
+        metavar="N",
+        help="the model to use on a Mac with 36 GB or more: 4 (default) or 3, which takes less memory. Later runs "
+        "keep the choice, and a model already set up stays on disk",
+    )
     s = sub.add_parser(
         "serve",
         add_help=False,
@@ -569,7 +679,8 @@ def main(argv=None) -> None:
     s.add_argument("--no-mtp", action="store_true", help="run without speculative decoding")
     s = sub.add_parser("stop", help="stop a server that `breakaway claude` started")
     s.add_argument("--port", type=int, default=8080)
-    sub.add_parser("doctor", help="print what a bug report needs")
+    s = sub.add_parser("doctor", help="print what a bug report needs")
+    s.add_argument("--port", type=int, default=8080, help="where to look for a running server")
     args, rest = p.parse_known_args(argv)
     if rest and args.command not in ("serve", "claude"):
         p.error(f"unrecognized arguments: {' '.join(rest)}")
@@ -579,6 +690,8 @@ def main(argv=None) -> None:
             sys.exit(f"{error}\n\nTo ask a question, open {DISCUSSIONS}")
         if warning:
             print(warning, file=sys.stderr)
+    if args.command in ("serve", "claude", "doctor"):
+        args.model_dir = model_in_use(args.model_dir)
     {
         "setup": lambda: setup(args),
         "serve": lambda: serve(args, rest),

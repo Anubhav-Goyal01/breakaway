@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 from breakaway import __version__
 from breakaway.api import EFFORTS, UNREADABLE, Assembler, RequestError, to_chat, without_line_numbers
 from breakaway.chat import ChatFormat
-from breakaway.cli import home_relative
+from breakaway.cli import home_relative, prepared_bits
 from breakaway.prefix_cache import DEPTH, load_engine
 from breakaway.switches import on
 
@@ -231,7 +231,9 @@ class Handler(BaseHTTPRequestHandler):
     server_version = f"breakaway/{__version__}"
 
     def version_string(self):
-        return self.server_version
+        """The Server header; its comment tells `breakaway claude` and `doctor` which model this is."""
+        bits = self.server.config.bits
+        return f"{self.server_version} ({bits}-bit)" if bits else self.server_version
 
     def log_message(self, fmt, *args):
         if self.server.config.verbose:
@@ -644,6 +646,7 @@ class ServerConfig:
     default_effort: str | None = None
     api_key: str | None = None
     copy_drafts: bool = False
+    bits: int | None = None  # the model's, when setup prepared it
 
 
 class Server(ThreadingHTTPServer):
@@ -677,6 +680,7 @@ def serve(args, make_engine=None) -> Server:
         default_effort=args.default_effort,
         api_key=args.api_key,
         copy_drafts=args.copy_drafts and args.mtp is not None and not args.expert_slots,
+        bits=prepared_bits(Path(args.model_dir)),
     )
     return Server((args.host, args.port), config, chat, jobs, thread, open(args.log, "a") if args.log else None)
 

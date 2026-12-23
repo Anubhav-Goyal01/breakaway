@@ -1477,3 +1477,222 @@ def test_the_16_gb_plans_window_is_its_own(monkeypatch, tmp_path, capsys):
     argv = cli.server_argv(model, True, [], 16.0)
     assert argv[argv.index("--max-len") + 1] == "49152"
     assert "macOS lets the GPU use 9.0 GiB" in capsys.readouterr().err
+
+
+@pytest.fixture
+def setups(monkeypatch, tmp_path):
+    """setup on a Mac of the size given, its preparing replaced by one that writes small files and the mark."""
+    from types import SimpleNamespace
+
+    from breakaway import prepare
+
+    kit = SimpleNamespace(root=tmp_path / "qwen4", ran=[], during=lambda dst: None)
+    kit.three, kit.four = kit.root / "qwen4-3bit", kit.root / "qwen4-4bit"
+    bits_of = {repo: bits for bits, (repo, _) in prepare.SOURCES.items()}
+
+    def mark(folder, bits):
+        _cached_copy(folder)
+        (folder / "model-00001-of-00002.safetensors").write_text(f"{bits}-bit weights")
+        (folder / prepare.PREPARED).write_text(" ".join(prepare.SOURCES[bits]) + "\n")
+
+    def fake_prepare(dst, source, delete_source=False):
+        kit.ran.append((dst, bits_of[source]))
+        kit.during(dst)
+        mark(dst, bits_of[source])
+
+    def run(memory, *options):
+        monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", memory))
+        cli.main(["--model-dir", str(kit.root), "setup", *options])
+
+    kit.mark, kit.run = mark, run
+    monkeypatch.setattr(cli, "servers", lambda: [])
+    monkeypatch.setattr(prepare, "prepare", fake_prepare)
+    return kit
+
+
+def _files(folder):
+    return {f.name: f.read_bytes() for f in folder.iterdir() if f.is_file()}
+
+
+@pytest.mark.parametrize("memory, window", [(36.0, "65536"), (48.0, "131072"), (128.0, "131072")])
+def test_the_3_bit_keeps_a_bigger_macs_window_and_slots(monkeypatch, setups, memory, window):
+    """The window is the Mac's, whatever the 3-bit's peaks on small Macs say; only the tables' place is set."""
+    monkeypatch.setattr(cli, "gpu_limit", lambda: 19 * 2**30)
+    setups.run(memory, "--bits", "3")
+    assert setups.ran == [(setups.three, 3)] and cli.model_in_use(setups.root) == setups.three
+    argv = cli.server_argv(setups.three, False, [], memory)
+    assert argv == [str(setups.three), "--max-len", window, "--tables", "file"]
+    assert cli.server_argv(setups.three, False, ["--tables=auto"], memory)[1:] == ["--max-len", window, "--tables=auto"]
+    assert cli.tested_env(memory)["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == window
+
+
+def test_switching_keeps_both_models_and_says_where_they_are(setups, capsys):
+    setups.mark(setups.root, 4)
+    before = _files(setups.root)
+    setups.run(48.0, "--bits", "3")
+    out = capsys.readouterr().out
+    assert f"in use: the 3-bit model in {setups.three}" in out
+    assert f"not in use: the 4-bit model in {setups.root} (0.0 GB)" in out
+    assert before.items() <= _files(setups.root).items()
+    setups.run(48.0)  # a plain setup keeps the choice
+    out = capsys.readouterr().out
+    assert "already set up" in out and f"in use: the 3-bit model in {setups.three}" in out
+    setups.run(48.0, "--bits", "4")
+    assert f"in use: the 4-bit model in {setups.root}" in capsys.readouterr().out
+    assert cli.model_in_use(setups.root) == setups.root and (setups.three / "config.json").exists()
+    setups.run(48.0, "--bits", "3")
+    assert cli.model_in_use(setups.root) == setups.three
+    assert setups.ran == [(setups.three, 3)]  # neither was prepared again
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit("download failed")])
+def test_a_switch_that_stops_leaves_the_model_in_use(setups, capsys, stop):
+    setups.mark(setups.root, 4)
+    before = _files(setups.root)
+
+    def stopped(dst):
+        dst.mkdir()
+        (dst / "model-00001-of-00002.safetensors").write_text("part")
+        raise stop
+
+    setups.during = stopped
+    with pytest.raises(SystemExit):
+        setups.run(48.0, "--bits", "3")
+    assert "stays in use until this finishes" in capsys.readouterr().out
+    assert _files(setups.root) == before and cli.model_in_use(setups.root) == setups.root
+    assert cli.server_argv(cli.model_in_use(setups.root), False, [], 48.0) == [str(setups.root), "--max-len", "131072"]
+
+
+def test_a_first_setup_of_the_3_bit_that_stops_is_resumed_by_a_plain_one(setups):
+    def stopped(dst):
+        raise KeyboardInterrupt
+
+    setups.during = stopped
+    with pytest.raises(SystemExit):
+        setups.run(48.0, "--bits", "3")
+    setups.during = lambda dst: None
+    setups.run(48.0)
+    assert setups.ran == [(setups.three, 3)] * 2
+
+
+@pytest.mark.parametrize(
+    "memory, bits, takes",
+    [(16.0, "3", "2"), (24.0, "3", "2"), (24.0, "4", "2"), (32.0, "4", "3"), (32.0, "2", "3"), (48.0, "2", "3 or 4")],
+)
+def test_bits_a_mac_does_not_take_change_nothing(setups, memory, bits, takes):
+    with pytest.raises(SystemExit) as e:
+        setups.run(memory, "--bits", bits)
+    assert f"it takes {takes}. Nothing was changed" in e.value.code
+    assert setups.ran == [] and not setups.root.exists()
+
+
+def test_without_the_option_setup_records_no_choice(setups):
+    """The folder a new setup makes, and one from an earlier version, are as they were."""
+    setups.run(48.0)
+    before = _files(setups.root)
+    assert setups.ran == [(setups.root, 4)] and cli.IN_USE not in before
+    setups.run(48.0)
+    assert setups.ran == [(setups.root, 4)] and _files(setups.root) == before
+    assert cli.model_in_use(setups.root) == setups.root
+
+
+def test_a_3_bit_from_a_smaller_mac_is_used_where_it_is(setups):
+    setups.mark(setups.root, 3)
+    setups.run(48.0, "--bits", "3")
+    assert setups.ran == [] and cli.model_in_use(setups.root) == setups.root
+    setups.run(48.0, "--bits", "4")
+    assert setups.ran == [(setups.four, 4)] and cli.model_in_use(setups.root) == setups.four
+    assert cli.prepared_bits(setups.root) == 3
+
+
+def test_the_3_bit_chosen_on_a_bigger_mac_is_used_on_a_32_gb_one_and_replaced_on_a_24_gb_one(setups):
+    setups.mark(setups.root, 4)
+    setups.mark(setups.three, 3)
+    cli.choose_bits(setups.root, 3)
+    setups.run(32.0)
+    assert setups.ran == [] and cli.model_in_use(setups.root) == setups.three
+    setups.run(24.0)
+    assert setups.ran == [(setups.root, 2)] and cli.model_in_use(setups.root) == setups.root
+
+
+def test_a_broken_choice_counts_as_none(tmp_path):
+    for text in (b"", b"5", b"three", b"\xff"):
+        (tmp_path / cli.IN_USE).write_bytes(text)
+        assert cli.chosen_bits(tmp_path) is None and cli.model_in_use(tmp_path) == tmp_path
+
+
+def test_setup_says_a_running_server_keeps_its_model(monkeypatch, setups, capsys):
+    """The other model goes in its own folder, so the server's files are left alone."""
+    setups.mark(setups.root, 4)
+    monkeypatch.setattr(cli, "servers", lambda: [4242])
+    setups.run(48.0, "--bits", "3")
+    assert setups.ran == [(setups.three, 3)]
+    assert "a running server keeps the model it started with" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("serving, said", [(" (4-bit)", True), (" (3-bit)", False), ("", False)])
+def test_claude_says_when_the_running_server_uses_the_other_model(
+    monkeypatch, tmp_path, a_48gb_mac, signals, setups, capsys, serving, said
+):
+    _fake_session(monkeypatch, tmp_path, lambda argv, env: 0)
+    setups.mark(setups.root, 4)
+    setups.mark(setups.three, 3)
+    cli.choose_bits(setups.root, 3)
+    monkeypatch.setattr(cli, "server_header", lambda port: f"breakaway/{cli.__version__}{serving}")
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(setups.root), "claude"])
+    err = capsys.readouterr().err
+    assert e.value.code == 0 and ("uses the 4-bit model and the 3-bit is set up" in err) == said
+    assert said or err == ""
+
+
+def test_serve_and_claude_start_the_model_in_use(monkeypatch, tmp_path, a_48gb_mac, setups):
+    from breakaway import server
+
+    setups.mark(setups.root, 4)
+    setups.mark(setups.three, 3)
+    cli.choose_bits(setups.root, 3)
+    started = []
+    monkeypatch.setattr(server, "main", lambda argv, from_cli=False: started.append(argv[0]))
+    cli.main(["--model-dir", str(setups.root), "serve"])
+
+    def popen(argv, **kw):
+        started.append(argv[3])
+        raise OSError("not started")
+
+    monkeypatch.setattr(cli, "STATE", tmp_path)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/true")
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(cli, "probe", lambda port: None)
+    monkeypatch.setattr(cli.subprocess, "Popen", popen)
+    with pytest.raises(OSError, match="not started"):
+        cli.main(["--model-dir", str(setups.root), "claude"])
+    assert started == [str(setups.three)] * 2
+
+
+def test_a_server_names_its_models_bits():
+    from breakaway.server import Server, ServerConfig
+
+    for bits in (3, None):
+        srv = _running(Server(("127.0.0.1", 0), ServerConfig(bits=bits)))
+        try:
+            port = srv.server_address[1]
+            assert cli.probe(port) == "breakaway" and cli.running_server(port) == (cli.__version__, bits)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_doctor_names_the_model_in_use_and_the_running_servers(monkeypatch, setups, a_48gb_mac, capsys):
+    import types
+
+    setups.mark(setups.root, 4)
+    setups.mark(setups.three, 3)
+    cli.choose_bits(setups.root, 3)
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="Apple M5 Pro"))
+    monkeypatch.setattr("breakaway.runtime.available_memory", lambda: 20 * 2**30)
+    monkeypatch.setattr(cli, "server_header", lambda port: "breakaway/0.1.8 (4-bit)")
+    cli.main(["--model-dir", str(setups.root), "doctor"])
+    out = capsys.readouterr().out
+    assert f"{setups.three} (ready)" in out and "plan         3-bit model, 128K tokens" in out
+    assert "server       breakaway 0.1.8 on port 8080, 4-bit model" in out
