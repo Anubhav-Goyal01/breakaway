@@ -53,6 +53,7 @@ class PrefixCache:
         held_cap=None,
         depth=DEPTH,
         copy_drafts=False,
+        park=None,
     ):
         import mlx.core as mx
 
@@ -76,6 +77,10 @@ class PrefixCache:
         # back, least recently used first.
         self.held_cap = held_cap
         self.slot, self.clock, self.last = self.slots[0], 0, {}
+        # park: a breakaway.park.Park, to move a conversation another agent cuts back to disk (one slot only).
+        if park is not None and len(self.slots) != 1:
+            raise ValueError("parking needs exactly one cache slot")
+        self.park = park
 
     def _new_slot(self, n: int) -> _Slot:
         cache = self.model.make_cache(n)
@@ -192,6 +197,8 @@ class PrefixCache:
         done = []
         if self._rows(self.slot) > self._round(rows):
             t0, before = time.perf_counter(), self._rows(self.slot)
+            if self.park is not None:
+                self._overwrite(self._round(rows), before, None, head=(self._round(rows), before))
             self.model.shrink(self.cache, rows)
             if self.head:
                 self.head.shrink(self.head_cache, rows)
@@ -214,6 +221,81 @@ class PrefixCache:
             g = self.model.grow_by
             done.append(self._truncate(slot, max(allowed // g * g, 0)))
         return done
+
+    def _caches(self) -> dict:
+        return {"main": self.cache, **({"head": self.head_cache} if self.head else {})}
+
+    def _overwrite(self, lo: int, hi: int, owner, head: tuple | None = None) -> None:
+        """Main rows [lo, hi) are about to hold owner's cache (None: generated tokens); parked rows there go to disk
+        first. The draft head writes a row behind: a prompt's [lo - 1, hi - 1), generated tokens up to hi; head
+        gives its rows instead."""
+        spans = {"main": (lo, hi)}
+        if self.head:
+            spans["head"] = head or ((lo - 1, hi - 1) if owner is not None else (lo - 1, hi))
+        self.park.save_before(self._caches(), spans, owner)
+
+    def _wrote(self, lo: int, hi: int, owner) -> None:
+        """Main rows [lo, hi) and the draft head's a row behind hold owner's prompt."""
+        self.park.wrote("main", lo, hi, owner)
+        if self.head:
+            self.park.wrote("head", lo - 1, hi - 1, owner)
+
+    def _valid(self, e: _Entry) -> bool:
+        """Whether e's snapshot still restores: the cache has not gone back before it since."""
+        seen = e.main.restores_seen
+        return e.main.position <= min([self.cache.position, *self.cache.restores[seen:]])
+
+    def _switch(self, ids: list) -> None:
+        """Before ids cut the slot back: park the conversation it holds if that leaves at least park.floor of it,
+        and read back a parked conversation ids continue if that beats the slot's own match by park.floor."""
+        from breakaway.park import common
+
+        park, P = self.park, len(ids)
+        park.last = {}
+        match = max(
+            (
+                len(e.ids)
+                for e in self.slot.ends
+                if len(e.ids) < P and tuple(ids[: len(e.ids)]) == e.ids and self._valid(e)
+            ),
+            default=0,
+        )
+        back = park.find(ids, match + park.floor)
+        live = max((e for e in self.entries if self._valid(e)), key=lambda e: len(e.ids), default=None)
+        if live is not None and len(live.ids) - max(common(tuple(ids), live.ids), match) >= park.floor:
+            snaps = {"main": live.main, **({"head": live.head} if self.head else {})}
+            park.park(live.ids, snaps, live.pending, self._caches(), {"main": 0, "head": 1})
+            park.last["parked"] = len(live.ids)
+        if back is None:
+            return
+        parts = {"main": self.model, "head": self.head}
+
+        def grow(name, n):
+            cache = self._caches()[name]
+            if cache.capacity < n:
+                parts[name].grow(cache, n)
+
+        try:
+            park.restore(back, self._caches(), grow)
+        except Exception as e:  # noqa: BLE001 - restore has marked what it rewrote: the request reads it again
+            park.last["restore_error"] = f"{type(e).__name__}: {e}"[:200]
+            park.drop(back)
+            return
+        for name, cache in self._caches().items():
+            snap = back.snapshots[name]
+            cache.set_kept_arrays(snap.arrays)
+            cache.position = snap.position
+        head = self.head.snapshot(self.head_cache) if self.head else None
+        self.slot.entries.append(_Entry(back.ids, self.model.snapshot(self.cache), head, back.pending))
+        park.drop(back)  # its rows are in the slot again; parking it later writes what is overwritten then
+
+    def _ahead(self) -> None:
+        """Before the stream's first step and between steps: parked rows the next positions may overwrite go to disk.
+        Called only where no step is built but unfilled, so evaluating cache rows runs nothing early."""
+        at = self.cache.position
+        if at + 16 > self._saved_to:
+            lo, self._saved_to = max(at, self._saved_to), at + 256
+            self._overwrite(lo, self._saved_to, None)
 
     def _head_snapshot(self):
         return self.head.snapshot(self.head_cache) if self.head else None
@@ -252,6 +334,8 @@ class PrefixCache:
         self.slot.used = self.clock
         held = max((len(e.ids) for e in self.slot.ends), default=0)
         div = self._divergence(ids)  # before this slot's snapshots past the match go
+        if self.park is not None:
+            self._switch(ids)
         start, ends = self.empty, sorted(self.slot.ends, key=lambda e: -len(e.ids))
         reply, self.slot.reply = self.slot.reply, None
         for e in ends:
@@ -276,6 +360,10 @@ class PrefixCache:
         path = tuple(ids[:hit])
         self.slot.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
         self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": held - hit, **div}
+        if self.park is not None:
+            self.last["park"] = self.park.last
+            owner = tuple(ids)
+            self._wrote(0, hit, owner)
         truncated = self._make_room(P + (n if reserve is None else min(reserve, n)) + 2)
         if truncated:
             self.last["truncated"] = truncated
@@ -308,10 +396,14 @@ class PrefixCache:
                 self.slot.entries = [e for i, e in enumerate(self.entries) if i in kept]
                 return None, hit
             reply = None
+            if self.park is not None:
+                self._overwrite(a, b, owner)
             if self.head:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
             else:
                 prefill(self.model, x[:, a:b], self.cache, self.chunk)
+            if self.park is not None:
+                self._wrote(a, b, owner)
             if b in new:
                 self.entries.append(
                     _Entry(
@@ -321,12 +413,16 @@ class PrefixCache:
             a = b
         reply = None
         if a < P - 1:
+            if self.park is not None:
+                self._overwrite(a, P - 1, owner)
             if self.head:
                 _, pending = sp.feed(
                     self.model, self.head, x[:, a : P - 1], self.cache, self.head_cache, pending, self.chunk
                 )
             else:
                 prefill(self.model, x[:, a : P - 1], self.cache, self.chunk)
+            if self.park is not None:
+                self._wrote(a, P - 1, owner)
         self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]
         self.copies = CopyDrafts(copy_from or ids) if self.copy_drafts else None
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
@@ -357,6 +453,9 @@ class PrefixCache:
         elif held != 0:
             return None  # the worker rereads from the last snapshot
         x = self.mx.array(tokens)[None]
+        if self.park is not None:
+            at = self.cache.position
+            self._overwrite(at, at + len(tokens), None)
         pending = None
         if x.shape[1] > 1:
             if self.head:
@@ -375,10 +474,15 @@ class PrefixCache:
     def _stream(self, last, n: int, sampling, seed: int, pending):
         from breakaway import speculative as sp
 
+        on_step = None
+        if self.park is not None:
+            self._saved_to = self.cache.position
+            self._ahead()
+            on_step = self._ahead
         if not self.head:
             if sampling:
-                return sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n)
-            return sp.greedy_stream(self.model, last, self.cache, n=n)
+                return sp.sample_stream(self.model, last, sampling, self.cache, seed=seed, n=n, on_step=on_step)
+            return sp.greedy_stream(self.model, last, self.cache, n=n, on_step=on_step)
         self.stats = stats = sp.Stats(round_log=[])
         if sampling:
             return sp.speculative_sample_stream(
@@ -394,6 +498,7 @@ class PrefixCache:
                 pending=pending,
                 depth=self.depth,
                 copies=self.copies,
+                on_step=on_step,
             )
         return sp.speculative_greedy_stream(
             self.model,
@@ -406,6 +511,7 @@ class PrefixCache:
             pending=pending,
             depth=self.depth,
             copies=self.copies,
+            on_step=on_step,
         )
 
 
@@ -448,12 +554,18 @@ def load_engine(args) -> PrefixCache:
     probe = package.build(package.Config.from_file(path / "config.json"), package.Options(kv_bits=args.kv_bits))
     lens = args.slot_lens or [args.max_len] * args.slots
     rows = min(sum(lens), args.held_cap or sum(lens))
+    park, snapshots = None, args.snapshots
+    if on("park") and len(lens) == 1:
+        from breakaway.park import CAP, FLOOR, FOLDER, KEEP, Park
+
+        park = Park(FOLDER, CAP, FLOOR)
+        snapshots += KEEP  # each parked conversation holds one
     # The head checks its guesses in calls of several tokens; experts read from the file run one token a call.
     mtp = None if args.expert_slots else args.mtp
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
     # The two steps of a depth-2 round are left to the margin; a copy's are large enough to count.
     steps = COPIED if mtp and args.copy_drafts else 0
-    cache = sum(cache_bytes(part, len(lens), rows, args.snapshots, steps) for part in parts)
+    cache = sum(cache_bytes(part, len(lens), rows, snapshots, steps) for part in parts)
     del probe, parts
     working_set = mx.device_info().get("max_recommended_working_set_size", 0)
     resident = args.tables == "resident"
@@ -482,6 +594,7 @@ def load_engine(args) -> PrefixCache:
         slot_lens=args.slot_lens,
         held_cap=args.held_cap or None,
         copy_drafts=args.copy_drafts,
+        park=park,
     )
     engine.keep_windows = args.log_divergence
     if working_set and not fits(working_set, in_use, cache):

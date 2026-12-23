@@ -150,8 +150,9 @@ def _step_after(model, cache, y, pick):
     return tok, nxt
 
 
-def greedy_stream(model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None):
-    """Plain greedy decoding, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
+def greedy_stream(model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUNK, n: int | None = None, on_step=None):
+    """Plain greedy decoding, pipelined: the tokens after `prompt` (1, P), n of them or until closed.
+    on_step: called before each step is built, when nothing built is left unfilled."""
     cache = cache or model.make_cache()
     y = mx.argmax(prefill(model, prompt, cache, chunk, wait=False)[:, -1], axis=-1)[:, None]
     mx.async_eval(y)  # runs while the next step is built
@@ -160,6 +161,8 @@ def greedy_stream(model, prompt: mx.array, cache=None, chunk: int = PREFILL_CHUN
         if n is not None and emitted + 1 == n:  # the last token: nothing to queue
             yield y.item()
             return
+        if on_step is not None:
+            on_step()
         tok, y = _step_after(model, cache, y, lambda logits: mx.argmax(logits, axis=-1))
         yield tok
         emitted += 1
@@ -178,8 +181,10 @@ def sample_stream(
     chunk: int = PREFILL_CHUNK,
     seed=0,
     n: int | None = None,
+    on_step=None,
 ):
-    """Plain sampling, pipelined: the tokens after `prompt` (1, P), n of them or until closed."""
+    """Plain sampling, pipelined: the tokens after `prompt` (1, P), n of them or until closed (on_step: as
+    greedy_stream's)."""
     cache = cache or model.make_cache()
     key = mx.random.key(seed)
     last = prefill(model, prompt, cache, chunk, wait=False)
@@ -192,6 +197,8 @@ def sample_stream(
             yield y.item()
             return
         key, k = mx.random.split(key)
+        if on_step is not None:
+            on_step()
         tok, y = _step_after(model, cache, y, lambda logits, k=k: draw_candidate(*candidates(logits, sampling), k))
         yield tok
         emitted += 1
@@ -248,9 +255,25 @@ class _Round:
 
 
 def _speculate(
-    model, head, cache, head_cache, round_, copy_round, next_keys, t, pending, stats, n, depth, shortlist, copies
+    model,
+    head,
+    cache,
+    head_cache,
+    round_,
+    copy_round,
+    next_keys,
+    t,
+    pending,
+    stats,
+    n,
+    depth,
+    shortlist,
+    copies,
+    on_step=None,
 ):
-    """The pipelined round loop after the first token t: of a round's guesses, k accepted yield k + 1 tokens."""
+    """The pipelined round loop after the first token t: of a round's guesses, k accepted yield k + 1 tokens.
+    on_step: called before each round after the first is built, when the round in flight is filled and nothing
+    else built is held."""
     if n is not None and n < 1:
         return
     stats.pending = pending
@@ -294,6 +317,8 @@ def _speculate(
     emitted, copying = 1, False
     while True:
         mark = nxt = None
+        if on_step is not None:
+            on_step()
         keys = next_keys()
         # Copies stay within the rows allocated, so they never grow the cache.
         room = copies is not None and cache.capacity - cache.position > COPIED
@@ -414,6 +439,7 @@ def speculative_greedy_stream(
     pending=None,
     depth: int = DEPTH,
     copies: CopyDrafts | None = None,
+    on_step=None,
 ):
     """Greedy speculative decoding: the tokens after `prompt` (1, P), n of them or until closed.
 
@@ -456,7 +482,21 @@ def speculative_greedy_stream(
 
     no_keys = lambda: None
     yield from _speculate(
-        model, head, cache, head_cache, round_, copy_round, no_keys, t, pending, stats, n, depth, shortlist, copies
+        model,
+        head,
+        cache,
+        head_cache,
+        round_,
+        copy_round,
+        no_keys,
+        t,
+        pending,
+        stats,
+        n,
+        depth,
+        shortlist,
+        copies,
+        on_step,
     )
 
 
@@ -483,6 +523,7 @@ def speculative_sample_stream(
     pending=None,
     depth: int = DEPTH,
     copies: CopyDrafts | None = None,
+    on_step=None,
 ):
     """Speculative sampling: tokens after `prompt` (1, P), each distributed exactly as plain sampling's.
 
@@ -551,7 +592,21 @@ def speculative_sample_stream(
         return _Round([accepted, d, nexts, packet], d, nexts, hidden, read)
 
     yield from _speculate(
-        model, head, cache, head_cache, round_, copy_round, next_keys, t, pending, stats, n, depth, shortlist, copies
+        model,
+        head,
+        cache,
+        head_cache,
+        round_,
+        copy_round,
+        next_keys,
+        t,
+        pending,
+        stats,
+        n,
+        depth,
+        shortlist,
+        copies,
+        on_step,
     )
 
 
