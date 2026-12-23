@@ -655,7 +655,7 @@ def serve(args, make_engine=None) -> Server:
         after_tool_think_budget=args.after_tool_think_budget,
         default_effort=args.default_effort,
         api_key=args.api_key,
-        copy_drafts=args.copy_drafts,
+        copy_drafts=args.copy_drafts and args.mtp is not None and not args.expert_slots,
     )
     return Server((args.host, args.port), config, chat, jobs, thread, open(args.log, "a") if args.log else None)
 
@@ -746,11 +746,10 @@ def main(argv=None, from_cli: bool = False):
     p.add_argument(
         "--depth",
         type=int,
-        choices=[1, 2, 3] if on("three-guesses") else [1, 2],
-        default=DEPTH,
-        help=f"guesses the head chains a round (default: {DEPTH})",
+        choices=[1, 2, 3],
+        help=f"guesses the head chains a round (default: 3, or {DEPTH} when it scores every token)",
     )
-    p.add_argument("--copy-drafts", action="store_true", default=on("copies"), help=argparse.SUPPRESS)
+    p.add_argument("--copy-drafts", action=argparse.BooleanOptionalAction, default=True, help=argparse.SUPPRESS)
     p.add_argument(
         "--log-divergence",
         action="store_true",

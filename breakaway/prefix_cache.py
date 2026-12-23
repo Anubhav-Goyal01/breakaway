@@ -37,7 +37,7 @@ class _Slot:
     ends = property(lambda self: [*self.entries, self.reply] if self.reply else self.entries)
 
 
-DEPTH = 2  # guesses the head chains a round unless --depth says otherwise
+DEPTH = 2  # guesses the head chains a round when it scores every token
 
 
 class PrefixCache:
@@ -66,11 +66,11 @@ class PrefixCache:
         self.mx, self.model, self.head = mx, model, head
         self.max_len, self.keep, self.chunk = max_len, snapshots, chunk or PREFILL_CHUNK
         self.route_after = route_after
-        if depth == 3 and on("three-guesses"):
+        if depth == 3:
             if getattr(head, "draft_ids", None) is None:
                 raise ValueError("depth 3 needs a draft head that scores its short list of tokens")
         elif depth not in (1, 2):
-            raise ValueError(f"depth: 1 or 2, not {depth!r}")
+            raise ValueError(f"depth: 1, 2 or 3, not {depth!r}")
         self.depth = depth
         self.copy_drafts = copy_drafts and head is not None
         self.copies = None  # the current request's CopyDrafts
@@ -670,7 +670,7 @@ def load_engine(args) -> PrefixCache:
     if args.expert_slots:
         options = package.Options(
             expert_slots=args.expert_slots,
-            expert_rows=args.depth + 1 if mtp else 1,
+            expert_rows=(args.depth or 3) + 1 if mtp else 1,
             compile_decode=False,
             kv_bits=args.kv_bits,
         )
@@ -685,6 +685,7 @@ def load_engine(args) -> PrefixCache:
         head = load_mtp(
             model, Path(mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None, short_only=short_only
         )
+    depth = args.depth or (3 if getattr(head, "draft_ids", None) is not None else DEPTH)
     in_use = mx.get_active_memory()  # before the engine's first cache rows, which `cache` already counts
     engine = PrefixCache(
         model,
@@ -692,7 +693,7 @@ def load_engine(args) -> PrefixCache:
         args.max_len,
         args.snapshots,
         slots=args.slots,
-        depth=args.depth,
+        depth=depth,
         route_after=args.route_after,
         slot_lens=args.slot_lens,
         held_cap=args.held_cap or None,
