@@ -4,8 +4,6 @@ from typing import Any, Protocol
 
 import mlx.core as mx
 
-from breakaway.switches import on
-
 
 class Cache(Protocol):
     """One sequence's state. The next token goes at `position`; `capacity` grows toward `max_len`."""
@@ -49,28 +47,16 @@ class LanguageModel(Protocol):
 PREFILL_CHUNK = 2048
 
 
-def builds_ahead(model: LanguageModel, cache: Cache, rows: int) -> bool:
-    """Whether the next `rows` tokens' graph can be built while the GPU runs the ones before. Growing the cache then
-    would copy buffers the running chunk still holds."""
-    return (
-        on("prefill-ahead")
-        and getattr(model, "builds_ahead", False)
-        and min(cache.position + rows, cache.max_len) <= cache.capacity
-    )
-
-
 def prefill(
     model: LanguageModel,
     tokens: mx.array,
     cache: Cache,
     chunk: int = PREFILL_CHUNK,
     wait: bool = True,
-    then: int = 0,
     cancel=None,
 ) -> mx.array | None:
     """Run a prompt (1, S) in chunks to bound peak memory; return the last position's logits (1, 1, vocab).
-    wait=False: the last chunk is dispatched but not waited for. then: how many tokens the caller feeds next; if they
-    can be built meanwhile, the last chunk is left running for them.
+    wait=False: the last chunk is dispatched but not waited for.
     cancel: an event that a model run a layer at a time also checks between layers. If that stops it, the result is
     None and cache.position tells how far it got."""
     if chunk < 1:
@@ -82,16 +68,10 @@ def prefill(
         return last
     S = tokens.shape[1]
     last = None
-    chunks = [tokens[:, start : start + chunk] for start in range(0, S, chunk)]
-    if on("prefill-ahead"):
-        mx.eval(chunks)  # read on the host while a chunk runs, a slice would wait behind it
-    for i, ids in enumerate(chunks):
-        last = model.forward(ids, cache, last_logits=True)[:, -1:]
-        if on("prefill-ahead"):
-            mx.synchronize()  # the chunk before holds the cache's buffers until it ends: writing them now copies them
-        after = chunks[i + 1].shape[1] if i + 1 < len(chunks) else then
-        if (after and builds_ahead(model, cache, after)) or (i + 1 == len(chunks) and not wait):
-            mx.async_eval(last)
-        else:
+    for start in range(0, S, chunk):
+        last = model.forward(tokens[:, start : start + chunk], cache, last_logits=True)[:, -1:]
+        if wait or start + chunk < S:
             mx.eval(last)  # left lazy, every chunk's activations would be alive at once
+        else:
+            mx.async_eval(last)
     return last

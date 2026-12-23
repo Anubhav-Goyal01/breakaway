@@ -49,7 +49,6 @@ class Qwen4MTP(Runtime, nn.Module):
     vocab_size = property(lambda self: self._main.vocab_size)
     decode_variant = Qwen4.decode_variant
     compiles = Qwen4.compiles
-    builds_ahead = Qwen4.builds_ahead
 
     def new_states(self, capacity: int) -> list[LayerState]:
         st = AttentionState()

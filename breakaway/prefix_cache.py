@@ -452,7 +452,6 @@ class PrefixCache:
         if getattr(self.model, "layer_major", False):
             # Each prefill call reads every expert from the file: one call up to each snapshot kept.
             todo = [b for b in todo if b in new]
-        ahead = (after - b for b, after in zip(todo, [*todo[1:], P - 1]))  # how many tokens follow each span
         a, stopped = hit, False
         for b in todo:
             if cancel is not None and cancel.is_set():  # the client went away: keep what was made, and where it stopped
@@ -464,18 +463,13 @@ class PrefixCache:
                     )
                 kept = self._evict([(len(e.ids), e.pinned) for e in self.entries])
                 self.slot.entries = [e for i, e in enumerate(self.entries) if i in kept]
-                mx.synchronize()  # the last chunk may still run
                 return None, hit
-            # Its own array: a slice would be computed on the GPU, behind the chunk that runs.
-            new_ids, then = mx.array([ids[a:b]]), min(next(ahead), self.chunk)
             reply = None
             if self.park is not None:
                 self._overwrite(a, b, owner)
             if self.head:
-                _, pending = sp.feed(
-                    self.model, self.head, new_ids, self.cache, self.head_cache, pending, self.chunk, then
-                )
-            elif prefill(self.model, new_ids, self.cache, self.chunk, then=then, cancel=cancel) is None:
+                _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
+            elif prefill(self.model, x[:, a:b], self.cache, self.chunk, cancel=cancel) is None:
                 if self.park is not None:
                     self._wrote(a, self.cache.position, owner)
                 a = self.cache.position
@@ -496,11 +490,10 @@ class PrefixCache:
                 self._overwrite(a, P - 1, owner)
             if self.head:
                 _, pending = sp.feed(
-                    self.model, self.head, mx.array([ids[a : P - 1]]), self.cache, self.head_cache, pending, self.chunk
+                    self.model, self.head, x[:, a : P - 1], self.cache, self.head_cache, pending, self.chunk
                 )
             else:
-                rest = mx.array([ids[a : P - 1]])
-                stopped = prefill(self.model, rest, self.cache, self.chunk, cancel=cancel) is None
+                stopped = prefill(self.model, x[:, a : P - 1], self.cache, self.chunk, cancel=cancel) is None
             if self.park is not None:
                 self._wrote(a, self.cache.position, owner)
         self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]

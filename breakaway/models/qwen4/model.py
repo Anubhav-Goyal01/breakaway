@@ -332,16 +332,8 @@ class Indexer(nn.Module):
                 scores = mx.where(cols < n_complete[:, i:j, None], scores, -mx.inf)
             last_visible = kv_len - S + mx.arange(i, j)[:, None]
             picks.append(self._select(scores, cols, n_complete[:, i:j], last_visible, kv_len - 1))
-            if S <= SCORE_ROWS:
-                continue
-            # A few parts' scores at a time: left lazy, every part's would be alive at once.
-            if on("prefill-ahead"):
-                if i == 0:
-                    mx.synchronize()  # this writes the cache, whose buffers the prompt chunk before may still hold
-                mx.async_eval(picks[-1])
-                mx.eval(picks[-2:-1])
-            else:
-                mx.eval(picks[-1])
+            if S > SCORE_ROWS:
+                mx.eval(picks[-1])  # one part's scores at a time: left lazy, every part's would be alive at once
         if len(picks) == 1:
             return picks[0]
         return tuple(mx.concatenate(part, axis=1) for part in zip(*picks))
@@ -1178,19 +1170,9 @@ class Qwen4(Runtime, nn.Module):
         if getattr(self, "_host_layers", None) and not inputs:
             jobs = _DEFER.get()
             inputs = self._host_inputs(tokens, cache) if jobs is None else self._placeholder_inputs(tokens, cache, jobs)
-        out = super().forward(
+        return super().forward(
             tokens, cache, keep_steps=keep_steps, with_hidden=with_hidden, inputs=inputs, last_logits=last_logits
         )
-        if on("prefill-ahead") and self.gathers_on_host and tokens.shape[1] > max(self.compiled_lengths):
-            # The next chunk's gather reads it while this one runs: on its own it is computed before this one.
-            mx.async_eval(cache.states[self._host_layers[0]].ple.history)
-        return out
-
-    @property
-    def builds_ahead(self) -> bool:
-        """Whether a prompt chunk can be built while the one before runs. Pooled experts and the delta rule without
-        its kernel evaluate each layer as it is built, which writes caches the running chunk still holds."""
-        return self.options.use_kernels and not self.options.expert_slots
 
     def finish_step(self, carry, tokens, cache, inputs: tuple = ()):
         if getattr(self, "_host_layers", None) and not inputs:
