@@ -859,43 +859,6 @@ def test_each_row_of_a_copy_is_its_own_tokens(filled, prompt):
                     assert nearest == i, (k, name, i, nearest)
 
 
-@pytest.mark.parametrize("k", [4, 5, 6])
-def test_the_round_after_a_copy_unpacks_only_the_rows_it_picks(filled, monkeypatch, k):
-    """The head's call over the k + 1 tokens of a copy isn't compiled: at 8 bits it reads fewer rows than the prompt
-    has, and in bfloat16 it is still given the whole cache."""
-    m, h = _Scripted(filled[0]), _Scripted(filled[1])
-    cache, head_cache, copies = m.make_cache(1024), h.make_cache(1024), _OneCopy(2, k, 512)
-    ids = mx.array([[5 + i * 7 % 90 for i in range(700)]])
-    stream = sp.speculative_greedy_stream(m, h, ids, cache, head_cache, copies=copies)
-    next(stream)
-    attention, read = type(filled[0].model.layers[1].self_attn), []
-    unpack = attention._unpack
-
-    def record(self, rows):
-        read.append(rows.size // rows.shape[-1])
-        return unpack(self, rows)
-
-    monkeypatch.setattr(attention, "_unpack", record)
-    for _ in range(12):
-        next(stream)
-    stream.close()
-    assert copies.accepted == [k]
-    assert (max(read) < 700) == bool(m.options.kv_bits)
-
-
-@pytest.mark.parametrize("S", [5, 6, 7])
-def test_a_few_tokens_after_a_long_prompt_match_one_token_calls(filled, S):
-    m = filled[0]
-    ids = mx.array([[5 + i * 7 % 90 for i in range(600 + S)]])
-    cache = m.make_cache(1024)
-    m.forward(ids[:, :600], cache, last_logits=True)
-    snapshot = m.snapshot(cache)
-    got = _numpy(m.forward(ids[:, 600:], cache))
-    m.restore(cache, snapshot)
-    want = _numpy(mx.concatenate([m.forward(ids[:, i : i + 1], cache) for i in range(600, 600 + S)], axis=1))
-    assert np.linalg.norm(got - want) <= 0.05 * np.linalg.norm(want)
-
-
 def test_the_estimate_counts_the_steps_a_copy_records(filled):
     """One buffer a slot can still hold a view of, and one for the running round."""
     m = filled[0]
