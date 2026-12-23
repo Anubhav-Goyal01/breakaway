@@ -10,6 +10,7 @@ NAMES = {  # name: whether it is on by default
     "tools-on-disk": True,  # save the end-of-tools snapshot on disk
     "whole-chunk-scores": False,  # score a prompt chunk's blocks in one go where memory allows (48 GB and up)
     "mlx-delta": False,  # run a prompt chunk's linear attention on MLX's own kernel (M5 and later)
+    "a8-prefill": False,  # read prompts with the experts' inputs in INT8 (M5); changes the output slightly
 }
 
 

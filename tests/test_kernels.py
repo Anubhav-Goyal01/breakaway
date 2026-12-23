@@ -860,6 +860,136 @@ def test_in_place_gate_up_is_the_separate_ops(bits, rows, skewed, monkeypatch):
     assert mx.array_equal(fused, separate).item(), (fused != separate).sum()
 
 
+def _a8_case(bits, group_size=64, dtype=mx.bfloat16):
+    """16 experts of 64 outputs, 320 wide, and 150 tokens' rows sorted into uneven runs: (x, row_map, ids, gate, up)."""
+    from breakaway.nn import QExperts
+
+    mx.random.seed(300 + bits)
+    E, n, K, T = 16, 64, 320, 150
+    layers = []
+    for _ in range(2):
+        layer = QExperts(E, K, n, group_size, bits)
+        w = (mx.random.normal((E, n, K)) * K**-0.5).astype(dtype)
+        layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=group_size, bits=bits)
+        layers.append(layer)
+    x = mx.random.normal((T, 1, K))
+    x[1] = 0  # a row with no scale of its own
+    x[2, 0, 64:128] = 0
+    x[3, 0, 7] = 40  # an outlier
+    x[4] *= 1e-3
+    runs = [0, 1, 15, 16, 17, 0, 33, 63, 64, 65, 128, 129, 200, 2, 48, 0]  # no rows, partial tiles, several tiles
+    ids = mx.array([e for e, rows in enumerate(runs) for _ in range(rows)], dtype=mx.uint32)
+    row_map = mx.concatenate([mx.arange(T), mx.random.randint(0, T, (ids.size - T,))]).astype(mx.uint32)
+    return x.astype(dtype), row_map, ids, *layers
+
+
+def _a8_codes(x, per_group):
+    """The activations' INT8 codes (T, G, 64) and scales (T, G, 1), in plain ops."""
+    groups = x.astype(mx.float32).reshape(x.shape[0], -1, 64)
+    most = mx.abs(groups).max(axis=-1 if per_group else (-2, -1), keepdims=True)
+    scale = mx.broadcast_to(mx.where(most > 0, most / 127, 1), (*groups.shape[:2], 1))
+    return mx.clip(mx.round(groups / scale), -127, 127).astype(mx.int32), scale
+
+
+def _a8_product(layer, codes, scale, ids):
+    """Sorted rows' product with integer sums, in plain ops: codes and scale by sorted row."""
+    E, n, words = layer.weight.shape
+    s, b = layer.scales.astype(mx.float32), layer.biases.astype(mx.float32)
+    qw = mx.dequantize(layer.weight, mx.ones_like(s), mx.zeros_like(b), group_size=64, bits=layer.bits)
+    qw = qw.astype(mx.int32).reshape(E, n, -1, 64)
+    acc = mx.concatenate([(codes[i : i + 32, None] * qw[ids[i : i + 32]]).sum(-1) for i in range(0, ids.size, 32)])
+    sums = codes.sum(-1)[:, None]
+    return (scale[:, None, :, 0] * (s[ids] * acc + b[ids] * sums)).sum(-1)
+
+
+@pytest.fixture
+def tensor_ops():
+    from breakaway.kernels import indexed_attention
+
+    if not indexed_attention.is_available("tensor_ops"):
+        pytest.skip("moe_a8 runs on the tensor units (M5 and later, macOS 26.2+)")
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+@pytest.mark.parametrize("per_group", [False, True])
+def test_a8_codes_are_the_plain_ops(bits, per_group, tensor_ops):
+    """The INT8 activation codes, their scales and their sums equal the plain ops'. For 4-bit weights the
+    codes of a group are stored with the even and odd values of each 8 apart."""
+    from breakaway.kernels import moe_a8
+
+    x = _a8_case(bits)[0]
+    codes, scale = _a8_codes(x, per_group)
+    qa, sa, ra = moe_a8.quantized(x, bits, per_group)
+    assert mx.array_equal(sa, scale[..., 0]).item()
+    assert mx.array_equal(ra.astype(mx.int32), codes.sum(-1)).item()
+    stored = codes.reshape(-1, 4, 2).swapaxes(1, 2) if bits == 4 else codes
+    assert mx.array_equal(qa.astype(mx.int32), stored.reshape(qa.shape)).item()
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+@pytest.mark.parametrize("per_group", [False, True])
+def test_a8_gate_up_is_the_plain_ops(bits, per_group, tensor_ops):
+    """The gate and up products on INT8 activations, over uneven runs of rows and partial tiles, are those of
+    integer sums in plain ops up to float32 rounding, and close to the products on bf16 activations."""
+    from breakaway.kernels import moe_a8, moe_sorted
+
+    x, row_map, ids, gate, up = _a8_case(bits)
+    assert moe_a8.fits(x, ids, gate, up)
+    codes, scale = _a8_codes(x, per_group)
+    g, u = (_a8_product(p, codes[row_map], scale[row_map], ids).astype(x.dtype) for p in (gate, up))
+    want = (mx.sigmoid(g) * g * u).astype(mx.float32)
+    got = moe_a8.gate_up(x, row_map, ids, gate, up, per_group)
+    assert got.shape == (ids.size, 1, 64) and got.dtype == x.dtype
+    got = got[:, 0].astype(mx.float32)
+    # A product that lands next to a tie may round the other way in bf16.
+    room = mx.abs(want) / 32 + 1e-5 * mx.abs(want).max()
+    assert (mx.abs(got - want) <= room).all().item(), (mx.abs(got - want) > room).sum()
+    exact = moe_sorted.gate_up(x, row_map, ids, gate, up)[:, 0].astype(mx.float32)
+    usual = row_map != 3  # all but the row with the outlier
+    error = (mx.abs(got - exact).mean(-1) * usual).sum() / (mx.abs(exact).mean(-1) * usual).sum()
+    assert 0 < error.item() < 0.05
+
+
+def test_a8_leaves_other_calls_alone(tensor_ops):
+    """Calls of under 128 tokens, and widths, groups and types it has no kernel for, are not moe_a8's."""
+    from breakaway.kernels import moe_a8, moe_sorted
+
+    x, row_map, ids, gate, up = _a8_case(4)
+    assert moe_a8.fits(x[:128], ids, gate, up) and not moe_a8.fits(x[:127], ids, gate, up)
+    for case in (_a8_case(6), _a8_case(8), _a8_case(4, group_size=32), _a8_case(4, dtype=mx.float16)):
+        x, _, ids, gate, up = case
+        assert moe_sorted.fits(x, ids, gate, up) and not moe_a8.fits(x, ids, gate, up)
+
+
+@pytest.mark.parametrize("rows, switched, taken", [(128, True, "a8"), (127, True, None), (128, False, "sorted")])
+def test_a8_runs_only_when_switched_on(rows, switched, taken, monkeypatch, tensor_ops):
+    """A prompt-sized MoE call takes moe_a8 with the switch on and moe_sorted with it off, as it is by default."""
+    from breakaway.kernels import moe_a8, moe_sorted
+    from breakaway.models.qwen4.model import Experts
+    from breakaway.switches import NAMES
+
+    assert NAMES["a8-prefill"] is False
+    m, calls = _moe_block((4, 4, 4)), []
+    for name, kernel in (("a8", moe_a8), ("sorted", moe_sorted)):
+        real = kernel.gate_up
+        monkeypatch.setattr(kernel, "gate_up", lambda *a, name=name, real=real: calls.append(name) or real(*a))
+    monkeypatch.setattr(Experts, "a8", switched)
+    mx.eval(m(mx.random.normal((1, rows, 2048)).astype(mx.bfloat16)))
+    assert calls == ([taken] if taken else [])
+
+
+def test_a8_leaves_the_draft_layer_alone(monkeypatch):
+    from breakaway.models.qwen4.model import Experts
+    from breakaway.models.qwen4.mtp import Qwen4MTP
+
+    from .test_speculative import _random_tiny
+
+    monkeypatch.setattr(Experts, "a8", True)
+    model = _random_tiny()
+    assert all(layer.mlp.switch_mlp.a8 for layer in model.model.layers)
+    assert not Qwen4MTP(model).layers[0].mlp.switch_mlp.a8
+
+
 def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
     """Calls of several rows not built a row at a time keep the batched ops."""
     from breakaway.kernels import moe_fused

@@ -65,6 +65,9 @@ oMLX (https://github.com/jundot/omlx), 0.8.8
   breakaway/copy_drafts.py: from omlx/patches/mlx_lm_mtp/context_copy.py (the three-token index, the
     longest-match search and the pause after misses), changed to copies of one length. oMLX credits
     the matching rule to TensorFold's SuffixLookupProposer (MIT License).
+  breakaway/kernels/moe_a8.py: from omlx/patches/m5_gather_qmm_a8.py (the INT8 by INT8 tensor-unit
+    product of a prompt's expert rows), trimmed to affine weights, and the activation codes, scales
+    and sums that omlx/custom_kernels/quant_matmul/fast.py describes.
 
 transformers (https://github.com/huggingface/transformers)
   Copyright The HuggingFace Team. Apache License 2.0; its text is in LICENSES/Apache-2.0.txt.
