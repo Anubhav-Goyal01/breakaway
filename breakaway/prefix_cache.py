@@ -37,7 +37,7 @@ class _Slot:
     ends = property(lambda self: [*self.entries, self.reply] if self.reply else self.entries)
 
 
-DEPTH = 2  # guesses the head chains a round when it scores every token
+DEPTH = 2  # guesses the head chains a round unless --depth says otherwise
 
 
 class PrefixCache:
@@ -667,7 +667,7 @@ def load_engine(args) -> PrefixCache:
     if args.expert_slots:
         options = package.Options(
             expert_slots=args.expert_slots,
-            expert_rows=(args.depth or 3) + 1 if mtp else 1,
+            expert_rows=args.depth + 1 if mtp else 1,
             compile_decode=False,
             kv_bits=args.kv_bits,
         )
@@ -682,7 +682,6 @@ def load_engine(args) -> PrefixCache:
         head = load_mtp(
             model, Path(mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None, short_only=short_only
         )
-    depth = args.depth or (3 if getattr(head, "draft_ids", None) is not None else DEPTH)
     in_use = mx.get_active_memory()  # before the engine's first cache rows, which `cache` already counts
     engine = PrefixCache(
         model,
@@ -690,7 +689,7 @@ def load_engine(args) -> PrefixCache:
         args.max_len,
         args.snapshots,
         slots=args.slots,
-        depth=depth,
+        depth=args.depth,
         route_after=args.route_after,
         slot_lens=args.slot_lens,
         held_cap=args.held_cap or None,
