@@ -201,6 +201,22 @@ _STEPS = """
             }
         }"""
 
+# What the delta rule reads, for a replay of the first tokens (delta_rule.delta_rule_replay).
+_RECORD = """
+        if (sg == 0) {
+            for (int ii = 0; ii < N_READS; ii++) {
+                uint c = lane * N_READS + ii;
+                v_rows[(row * Hv + hv) * D + c] = vs[c];
+                if (writes_qk) {
+                    k_rows[(row * Hk + hk) * D + c] = ks[c];
+                }
+            }
+            if (lane == 0) {
+                decay_rows[row * Hv + hv] = decay;
+                beta_rows[row * Hv + hv] = beta;
+            }
+        }"""
+
 _INPUTS = [
     "src",
     "past",
@@ -229,6 +245,14 @@ _steps_kernel = mx.fast.metal_kernel(
     input_names=_INPUTS,
     output_names=["out", "state_out", "window", "conv_in", "steps"],
     source=_SOURCE.replace("WRITE_STEPS", _STEPS),
+    header=_HEADER,
+)
+
+_inputs_kernel = mx.fast.metal_kernel(
+    name="deltanet_step_inputs",
+    input_names=_INPUTS,
+    output_names=["out", "state_out", "window", "conv_in", "k_rows", "v_rows", "decay_rows", "beta_rows"],
+    source=_SOURCE.replace("WRITE_STEPS", _RECORD),
     header=_HEADER,
 )
 
@@ -269,11 +293,12 @@ def deltanet_step(
     norm_w,
     eps_n,
     steps: bool = False,
+    inputs: bool = False,
 ):
     """src (B, S, >= conv_dim), qkv inputs in its first conv_dim columns; past (B, kernel - 1,
     conv_dim); z, b, a: (array (B, S, .), column offset) each; state (B, n_v, d, d) float32 or
     None. Returns (out (B, S, n_v * d), new state, next window, joined window), plus with steps
-    the state after each token but the last."""
+    the state after each token but the last, or with inputs the k, v, decay and beta of every token."""
     B, S, stride = src.shape
     conv_dim, K = conv_w.shape[0], conv_w.shape[1]
     T = src.dtype
@@ -285,8 +310,11 @@ def deltanet_step(
     if steps:
         outs.append((S - 1, B, n_v, d, d))
         dts.append(mx.float32)
+    elif inputs:
+        outs += [(B, S, n_k, d), (B, S, n_v, d), (B, S, n_v), (B, S, n_v)]
+        dts += [T, T, mx.float32, T]
     return tuple(
-        (_steps_kernel if steps else _kernel)(
+        (_steps_kernel if steps else _inputs_kernel if inputs else _kernel)(
             inputs=[
                 src,
                 past,

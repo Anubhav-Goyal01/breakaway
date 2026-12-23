@@ -163,16 +163,14 @@ _out = mx.fast.metal_kernel(
     header=qmv.HEADER,
 )
 
-_BITS = (4, 5, 8)
-
 
 def fits(x: mx.array, scores: mx.array, k: int, gate_up, shared_in, down, shared_down) -> bool:
     """Whether these kernels take the shapes: inputs multiples of the qmv_fast block, rows in
-    groups of 4, bits 4, 5 or 8, scales and biases in x's dtype, float32 scores."""
+    groups of 4, bits in qmv.BITS, scales and biases in x's dtype, float32 scores."""
     mats = [gate_up, shared_in, down, shared_down]
     if x.dtype not in (mx.bfloat16, mx.float16) or scores.dtype != mx.float32 or not router.fits(scores, k) or k > 16:
         return False
-    if any(b not in _BITS or s.dtype != x.dtype or bb.dtype != x.dtype for (_, s, bb), _, b in mats):
+    if any(b not in qmv.BITS or s.dtype != x.dtype or bb.dtype != x.dtype for (_, s, bb), _, b in mats):
         return False
     (wr, *_), _, bits_r = gate_up
     (ws, *_), _, bits_s = shared_in

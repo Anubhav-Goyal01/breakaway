@@ -13,6 +13,8 @@ from dataclasses import dataclass, field, fields, is_dataclass
 
 import mlx.core as mx
 
+from breakaway.switches import on
+
 GROW_BY = 8192
 MEMORY_RESERVE = 2 << 30
 
@@ -26,9 +28,12 @@ def positional(axis: int, every: int = 1):
     return field(default=None, metadata={"kind": POSITIONAL, "axis": axis, "every": every})
 
 
-def recurrent():
-    """A field summarising all past tokens; snapshots keep it."""
-    return field(default=None, metadata={"kind": RECURRENT})
+def recurrent(replay=None):
+    """A field summarising all past tokens; snapshots keep it.
+
+    replay(n, before, *inputs): its value after a call's first n tokens, from the one before the call and the inputs
+    record_steps was given."""
+    return field(default=None, metadata={"kind": RECURRENT, "replay": replay})
 
 
 def ring():
@@ -37,6 +42,9 @@ def ring():
 
 
 _KEEPING = contextvars.ContextVar("keeping_steps", default=False)
+
+
+_REPLAYING = contextvars.ContextVar("replaying_state", default=False)
 
 
 _ROWWISE = contextvars.ContextVar("one_row_at_a_time", default=False)
@@ -104,8 +112,14 @@ def keeping_steps() -> bool:
     return _KEEPING.get()
 
 
-def record_steps(state, name: str, steps: mx.array) -> None:
-    """Record field `name`'s values after each of a call's first S - 1 tokens, as (S - 1, ...)."""
+def replaying_state() -> bool:
+    """Whether a field with a replay may record its update's inputs instead of its values."""
+    return _REPLAYING.get()
+
+
+def record_steps(state, name: str, steps: mx.array | tuple) -> None:
+    """Record field `name`'s values after each of a call's first S - 1 tokens, as (S - 1, ...), or, if
+    replaying_state(), a tuple of the inputs its replay takes."""
     state.__dict__.setdefault("_steps", {})[name] = steps
 
 
@@ -152,7 +166,7 @@ def set_state_arrays(states, arrays, kinds=None) -> None:
         setattr(obj, name, a)
 
 
-def _collect_steps(states) -> list[mx.array]:
+def _collect_steps(states) -> list:
     out = []
     for obj, name in _slots(states, KEPT_BY_SNAPSHOTS):
         recorded = obj.__dict__.get("_steps", {})
@@ -189,6 +203,9 @@ class Cache:
     def __post_init__(self):
         self._all = list(_slots(self.states))
         self._kept = list(_slots(self.states, KEPT_BY_SNAPSHOTS))
+        self._replays = [
+            f.metadata.get("replay") for _, f in _fields(self.states) if f.metadata["kind"] in KEPT_BY_SNAPSHOTS
+        ]
         self._positional = [
             (o, f.name, f.metadata["axis"], f.metadata["every"])
             for o, f in _fields(self.states)
@@ -354,6 +371,8 @@ class Runtime:
             self.grow(cache, cache.position + S)
         rowwise = getattr(self.options, "exact_short_calls", False) and 1 < S <= max(self.compiled_lengths)
         mark, row_mark, hid_mark = _KEEPING.set(keep_steps), _ROWWISE.set(rowwise), _HIDDEN.set(with_hidden)
+        replay_mark = _REPLAYING.set(on("replay-state"))
+        before = cache.kept_arrays() if keep_steps else []
         last_mark = _LAST_LOGITS.set(False)  # off while a compiled step traces, or the cut is baked in
         try:
             if (
@@ -368,17 +387,21 @@ class Runtime:
                 steps = _collect_steps(cache.states) if keep_steps else None
         finally:
             _KEEPING.reset(mark)
+            _REPLAYING.reset(replay_mark)
             _ROWWISE.reset(row_mark)
             _HIDDEN.reset(hid_mark)
             _LAST_LOGITS.reset(last_mark)
         hidden = None
         if with_hidden:
             logits, hidden = logits
+        recorded = [a for s in steps or [] for a in (s if isinstance(s, tuple) else (s,))]
         if keep_steps:
+            # Only a field that is replayed holds its old value; no kernel writes one in place, so none is copied.
+            steps = [(old, *s) if isinstance(s, tuple) else s for old, s in zip(before, steps, strict=True)]
             cache.pending = (cache.position, S, steps)
         cache.position += S
         # Evaluating the logits must also compute the new state; otherwise unread state stays queued.
-        logits = mx.depends(logits, cache.arrays() + (steps or []))
+        logits = mx.depends(logits, cache.arrays() + recorded)
         return (logits, hidden) if with_hidden else logits
 
     @property
@@ -444,9 +467,25 @@ class Runtime:
             raise ValueError(f"can keep 1 to {S} tokens, not {n}")
         if n == S:
             return
-        cache.set_kept_arrays([s[n - 1] for s in steps])
+        cache.set_kept_arrays(self._after(cache, steps, n))
         cache.position = start + n
         cache.restores.append(cache.position)
+
+    def _after(self, cache: Cache, steps: list, n: int) -> list[mx.array]:
+        """The recurrent and ring fields after the first n tokens of the call that recorded `steps`."""
+        if not any(isinstance(s, tuple) for s in steps):
+            return [s[n - 1] for s in steps]
+        replay = self.__dict__.get("_compiled_replay")
+        if replay is None:
+            rules = cache._replays
+
+            def run(n, recorded):
+                return [None if r is None else rule(n, *r) for rule, r in zip(rules, recorded, strict=True)]
+
+            # Compiled, so that a partly accepted round does not build a kernel call per layer.
+            replay = self.__dict__["_compiled_replay"] = mx.compile(run)
+        replayed = replay(n, [s if isinstance(s, tuple) else None for s in steps])
+        return [s[n - 1] if r is None else r for s, r in zip(steps, replayed)]
 
     def snapshot(self, cache: Cache) -> Snapshot:
         """The cache's position and the recurrent and ring state at it."""
@@ -467,6 +506,7 @@ class Runtime:
     def clear_compiled(self) -> None:
         """Drop compiled steps, e.g. after swapping a part's code."""
         self.__dict__.pop("_compiled_steps", None)
+        self.__dict__.pop("_compiled_replay", None)
 
     def _decode_step(
         self, tokens: mx.array, cache: Cache, keep_steps: bool = False, with_hidden: bool = False, inputs: tuple = ()

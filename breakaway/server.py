@@ -31,6 +31,8 @@ from breakaway.switches import on
 
 MAX_BODY = 32 * 1024 * 1024  # the Messages API's own request size limit
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+HELD_CAP = 114688  # cache rows across all slots: 112K keeps two full slots under MLX's memory limit on a 48 GB Mac
+BIGGER_HELD_CAP = 163840  # a full 128K conversation beside a 32K one, 1.3 GB more than HELD_CAP
 
 
 # ---- the worker ---------------------------------------------------------------------------
@@ -77,6 +79,8 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
             return
         try:
             _run_job(engine, job, eos)
+            if on("tools-on-disk"):
+                engine.save_tools()
             if on("pool-shrink"):
                 engine.model.shrink_experts()
         except Exception as e:  # noqa: BLE001 - _run_job has already ended the job (its finally); keep the worker alive
@@ -150,6 +154,9 @@ def _run_job(engine, job, eos: set) -> None:
                     )
                     think["think_resume_hit"] = hit2
                 think["think_resume_s"] = round(time.perf_counter() - t0, 3)
+            if stream is not None:
+                stream.close()
+                engine.keep_reply(job.ids + out)
         except Exception as e:  # noqa: BLE001 - reported to the request
             job.events.put(("error", e))
         finally:
@@ -788,13 +795,12 @@ def main(argv=None, from_cli: bool = False):
         help="slots of these lengths instead (e.g. 98304,24576: a long one for the conversation, a short one "
         "for side requests and subagents); --max-len becomes the longest",
     )
-    # 112K rows keep two full slots under MLX's memory limit on a 48 GB Mac.
     p.add_argument(
         "--held-cap",
         type=int,
-        default=114688,
+        default=None,
         help="cache rows allocated across all slots; past it the least recently used slot is cut back "
-        "to a snapshot that fits (0: no cap)",
+        f"to a snapshot that fits (0: no cap; default {HELD_CAP})",
     )
     p.add_argument(
         "--tables",
@@ -817,6 +823,9 @@ def main(argv=None, from_cli: bool = False):
         p.error(f"--host {args.host} would expose the server without a key: set --api-key or BREAKAWAY_API_KEY")
     if args.slot_lens:
         args.max_len = max(args.slot_lens)  # requests are checked against the longest slot
+    if args.held_cap is None:
+        # A 128K window is the plan for 48 GB and up.
+        args.held_cap = BIGGER_HELD_CAP if on("bigger-cache") and args.max_len >= 131072 else HELD_CAP
     if not port_free(args.host, args.port):
         sys.exit(f"port {args.port} is already in use: is breakaway already running? Pass --port to use another")
     t0 = time.perf_counter()
