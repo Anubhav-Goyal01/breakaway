@@ -137,10 +137,13 @@ def test_lanes_that_do_not_fit_are_refused():
 
 
 @pytest.mark.parametrize("variant", ["tensor_ops", "simdgroup_matrix"])
-@pytest.mark.parametrize("L,N,topk", [(1, 300, 64), (17, 4096, 2048), (512, 9000, 2048), (64, 70000, 2048)])
+@pytest.mark.parametrize(
+    "L,N,topk", [(1, 300, 64), (17, 4096, 2048), (512, 9000, 2048), (64, 70000, 2048), (300, 9000, 2052)]
+)
 def test_indexed_attention_is_the_references(variant, L, N, topk):
     """Our port of the sparse attention kernel against mlx-lm's own, bit for bit, at
-    Qwen4's QSA sizes (16 heads over 2 kv heads, head_dim 256), with skipped (-1) slots."""
+    Qwen4's QSA sizes (16 heads over 2 kv heads, head_dim 256), with skipped (-1) slots and
+    with Qwen4's selection width of 2,052, whose last block is mostly padding."""
     ref_kernels = pytest.importorskip("mlx_lm.kernels.sparse_attention")
     from breakaway.kernels import indexed_attention as ours
 
@@ -1124,6 +1127,29 @@ def test_block_select_is_argpartition_selection(n, k, S, ties):
     last_visible = at[:, None]
     want = _select_reference(scores, n_complete, last_visible, n * r + 7, r, k)
     got = block_select.select(scores, n_complete, last_visible, n * r + 7, r, k)
+    for g, w in zip(got, want):
+        assert g.shape == w.shape and g.dtype == w.dtype
+        assert mx.array_equal(g, w).item()
+
+
+@pytest.mark.parametrize("n,S", [(1024, 256), (8192, 256), (8192, 59), (4096, 1)])
+@pytest.mark.parametrize("masked", [False, True])
+def test_block_select_heads_is_the_score_ops(n, S, masked):
+    """kernels.block_select.select_heads, which scores blocks from the 4 heads' q . key products
+    itself, equals the indexer's relu, head sum, divide and mask followed by select, bit for bit."""
+    from breakaway.kernels import block_select
+
+    mx.random.seed(n + S)
+    r, scale = 4, 128**0.5
+    heads = mx.random.normal((1, 4, S, n))
+    at = n * r - S + mx.arange(S) if masked else n * r + mx.arange(S)
+    n_complete = mx.broadcast_to(((at + 1) // r)[None], (1, S))
+    last_visible = at[:, None]
+    scores = mx.maximum(heads, 0).sum(axis=1) / scale
+    if masked:
+        scores = mx.where(mx.arange(n) < n_complete[..., None], scores, -mx.inf)
+    want = block_select.select(scores, n_complete, last_visible, n * r + 7, r, 512)
+    got = block_select.select_heads(heads, scale, masked, n_complete, last_visible, n * r + 7, r, 512)
     for g, w in zip(got, want):
         assert g.shape == w.shape and g.dtype == w.dtype
         assert mx.array_equal(g, w).item()

@@ -308,15 +308,29 @@ class Indexer(nn.Module):
         n_complete = mx.broadcast_to((offset + 1 + mx.arange(S)) // r, (B, S))
         all_visible = offset + 1 >= n_blocks * r
         cols = mx.arange(n_blocks)
+        k = min(self.budget // r, n_blocks)
+        # The select kernel can score the blocks itself, from the heads' products.
+        in_kernel = (
+            on("sparse-kernels")
+            and self.use_kernels
+            and self.n_heads == 4
+            and block_select.fits(n_blocks, k)
+            and (S == 1 or not one_row_at_a_time())
+        )
         # The scores are heads x rows x blocks in float32, so a long prompt scores a few rows at a time.
         picks = []
         for i in range(0, S, SCORE_ROWS):
             j = min(i + SCORE_ROWS, S)
-            scores = self._block_scores(q[:, :, i:j], block_keys)
-            if not all_visible:
-                scores = mx.where(cols < n_complete[:, i:j, None], scores, -mx.inf)
             last_visible = kv_len - S + mx.arange(i, j)[:, None]
-            picks.append(self._select(scores, cols, n_complete[:, i:j], last_visible, kv_len - 1))
+            if in_kernel:
+                heads = q[:, :, i:j] @ self._keys_t(block_keys)
+                scale, masked, complete = math.sqrt(self.dim), not all_visible, n_complete[:, i:j]
+                picks.append(block_select.select_heads(heads, scale, masked, complete, last_visible, kv_len - 1, r, k))
+            else:
+                scores = self._block_scores(q[:, :, i:j], block_keys)
+                if not all_visible:
+                    scores = mx.where(cols < n_complete[:, i:j, None], scores, -mx.inf)
+                picks.append(self._select(scores, cols, n_complete[:, i:j], last_visible, kv_len - 1))
             if S <= SCORE_ROWS:
                 continue
             # A few parts' scores at a time: left lazy, every part's would be alive at once.
@@ -348,10 +362,14 @@ class Indexer(nn.Module):
         valid = mx.repeat(picked, r, axis=-1) & (tok <= last_visible)
         return mx.minimum(tok, last_row), valid
 
+    @staticmethod
+    def _keys_t(block_keys: mx.array) -> mx.array:
+        return block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+
     def _block_scores(self, q: mx.array, block_keys: mx.array) -> mx.array:
         """Sum over heads of relu(q . key), scaled: (B, S, n). Per row when the call must match
         one-token calls, since the rounding depends on the row count."""
-        keys_t = block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+        keys_t = self._keys_t(block_keys)
         score = lambda qi: mx.maximum(qi @ keys_t, 0).sum(axis=1) / math.sqrt(self.dim)
         S = q.shape[2]
         if S == 1 or not one_row_at_a_time():
