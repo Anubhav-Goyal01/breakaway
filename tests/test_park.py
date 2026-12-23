@@ -317,7 +317,7 @@ def test_a_failed_read_back_reads_the_prompt_again(tiny, tmp_path, left):
     assert out == want[2]
 
 
-@pytest.mark.parametrize("fault", ["error", "short write", "disk nearly full"])
+@pytest.mark.parametrize("fault", ["error", "short write", "disk nearly full", "no folder"])
 def test_a_failed_write_costs_only_the_parked_conversation(tiny, tmp_path, monkeypatch, fault):
     """A's rows can't be written: B's request answers as without parking, and A's next turn reads its prompt again."""
     from breakaway import park
@@ -328,7 +328,11 @@ def test_a_failed_write_costs_only_the_parked_conversation(tiny, tmp_path, monke
     plain = _engine(tiny)
     _run(plain, a)
     want_b, want_a = _run(plain, b), _run(plain, a2)
-    engine = _engine(tiny, tmp_path)
+    folder = tmp_path / "park"
+    if fault == "no folder":
+        folder = tmp_path / "file" / "park"  # can't be made: its parent is a file
+        folder.parent.touch()
+    engine = _engine(tiny, folder)
     _run(engine, a)
     pwrite = os.pwrite
 
@@ -340,7 +344,7 @@ def test_a_failed_write_costs_only_the_parked_conversation(tiny, tmp_path, monke
     with monkeypatch.context() as patch:
         if fault == "disk nearly full":
             patch.setattr(park, "FREE", 1 << 62)
-        else:
+        elif fault != "no folder":
             patch.setattr(os, "pwrite", fails)
         assert _run(engine, b) == want_b
     assert "write_error" in engine.last["park"] and engine.park.parked == []

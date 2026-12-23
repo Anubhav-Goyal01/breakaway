@@ -102,7 +102,6 @@ class Park:
 
     def __init__(self, folder: Path, cap_bytes: int, floor: int):
         self.folder, self.cap, self.floor = Path(folder), cap_bytes, floor
-        self.folder.mkdir(parents=True, exist_ok=True)
         self.parked: list[Parked] = []
         # Per part, what its rows hold: (lo, hi, ids) spans in the part's own rows, row r holding the cache of
         # ids[: r + 1 + lag]; ids None for rows of generated tokens.
@@ -230,6 +229,7 @@ class Park:
         """Rows [lo, hi) of the fields with one row per `every` rows of the part."""
         t0 = time.perf_counter()
         n = 0
+        self.folder.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(self.folder).free < FREE:
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         if p.file is None:
