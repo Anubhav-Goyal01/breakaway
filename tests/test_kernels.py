@@ -936,51 +936,6 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
         assert mx.array_equal(a, b).item(), (a != b).sum()
 
 
-@pytest.mark.parametrize("bits", [4, 6, 8])
-@pytest.mark.parametrize("rows", [2, 3, 4])
-@pytest.mark.parametrize("inject,residual", [(True, True), (False, False)])
-def test_hc_read_of_a_round_is_the_separate_ops(bits, rows, inject, residual, monkeypatch):
-    """The read of 2 to 4 rows in two kernels (hc_read.read_rows) equals the ops a decode round runs without it."""
-    from types import SimpleNamespace
-
-    from breakaway import switches
-    from breakaway.kernels import hc_read, indexed_attention
-    from breakaway.models.qwen4.model import GatedResidual
-
-    if indexed_attention.gpu_generation() < 15:
-        pytest.skip("MLX runs these products as qmv_wide on M3 and later")
-    c = SimpleNamespace(hc_count=4, hidden_size=2048, hc_lowrank=256, rms_norm_eps=1e-6, group_size=64, bits=bits)
-    g = GatedResidual(c, inject=inject)
-    mx.random.seed(200 + bits + rows)
-    for layer in (g.input_mix_weight_down, g.input_mix_weight_up):
-        shape = layer.weight.shape[:-1] + (layer.weight.shape[-1] * 32 // layer.bits,)
-        w = (mx.random.normal(shape) * shape[-1] ** -0.5).astype(mx.bfloat16)
-        layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=64, bits=bits)
-    g.hc_norm.weight = (1 + 0.1 * mx.random.normal((8192,))).astype(mx.bfloat16)
-    h = (mx.random.normal((1, rows, 8192)) * 3).astype(mx.bfloat16)
-    x = mx.random.normal((1, rows, 2048)).astype(mx.bfloat16)
-    write = (2 * mx.sigmoid(mx.random.normal((1, rows, 4)))).astype(mx.bfloat16)
-
-    calls = []
-    real = hc_read.read_rows
-    monkeypatch.setattr(hc_read, "read_rows", lambda *a: calls.append(1) or real(*a))
-
-    def run(names):
-        monkeypatch.setattr(switches, "_ON", names)
-        out = [o for o in g.read(h, (x, write) if residual else None) if o is not None]
-        mx.eval(out)
-        return out
-
-    separate = run(switches._ON - {"hyper-read"})
-    assert not calls
-    fused = run(switches._ON | {"hyper-read"})
-    assert calls
-    assert len(fused) == len(separate)
-    for a, b in zip(fused, separate):
-        assert a.dtype == b.dtype and a.shape == b.shape
-        assert mx.array_equal(a, b).item(), (a != b).sum()
-
-
 @pytest.mark.parametrize(
     "S,keep", [(1, False), (2, False), (2, True), (3, False), (3, True), (8, False), (8, True)]
 )  # checking calls have 2+ tokens

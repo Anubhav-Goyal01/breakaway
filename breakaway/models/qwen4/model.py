@@ -997,16 +997,11 @@ class GatedResidual(nn.Module):
     def read(self, h: mx.array, residual: tuple | None = None):
         """As __call__, after adding a pending block output `residual` (x, inject) to the streams.
         Returns (h, mixed, inject); inject is None without `inject`."""
-        one = h.size == h.shape[-1] or one_row_at_a_time()
-        if self.use_kernels and (one or on("hyper-read")):
+        if self.use_kernels and (h.size == h.shape[-1] or one_row_at_a_time()):
             dn, up = self.input_mix_weight_down, self.input_mix_weight_up
             down = ((dn.weight, dn.scales, dn.biases), dn.group_size, dn.bits)
             upq = ((up.weight, up.scales, up.biases), up.group_size, up.bits)
-            if not one and hc_read.fits_rows(h, self.d, down, upq, self.lowrank):
-                return hc_read.read_rows(
-                    h, self.hc_norm.weight, self.hc_norm.eps, self.d, down, upq, self.lowrank, *(residual or ())
-                )
-            if one and hc_read.fits(h, self.d, down, upq, self.lowrank):
+            if hc_read.fits(h, self.d, down, upq, self.lowrank):
                 h, _, mixed, inject = hc_read.read(
                     h, self.hc_norm.weight, self.hc_norm.eps, self.d, down, upq, self.lowrank, *(residual or ())
                 )
