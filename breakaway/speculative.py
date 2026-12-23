@@ -110,6 +110,43 @@ def accept_or_resample_candidates(p_idx, p, q_idx, q, d, key=None):
     return accepted, draw_candidate(p_idx, residual, k2)
 
 
+def accept_block(p_idx, p, q_idx, q, d, key=None):
+    """Accept or reject a round's chained guesses together: exact for p, and never fewer accepted on average than one
+    by one (block verification, algorithm 2 of https://arxiv.org/abs/2403.10444).
+
+    d (..., W): guess i drawn from q[..., i, :] over the ids q_idx; p (..., W + 1, n) over p_idx has a row more, for
+    the token after them all. q_idx None: p and q are over every token in order.
+    Returns (accepted (..., W), true up to the last guess kept; the token that follows k kept guesses (..., W + 1))."""
+    k1, k2 = mx.random.split(key) if key is not None else (None, None)
+    W = d.shape[-1]
+    before = p[..., :W, :]
+    if q_idx is None:
+        pd = mx.take_along_axis(before, d[..., None], axis=-1)[..., 0]
+        qd = mx.take_along_axis(q, d[..., None], axis=-1)[..., 0]
+        q_at_p = q
+    else:
+        ids = p_idx[..., :W, :]
+        pd = mx.where(ids == d[..., None], before, 0).sum(axis=-1)
+        qd = mx.where(q_idx == d[..., None], q, 0).sum(axis=-1)
+        q_at_p = mx.where(ids[..., :, None] == q_idx[..., None, :], q[..., None, :], 0).sum(axis=-1)
+    # keep[i]: the probability that at least the first i guesses are kept, given those guesses.
+    ratio = pd / qd
+    keep = [mx.ones_like(ratio[..., 0])]
+    for i in range(W):
+        keep.append(mx.minimum(keep[-1] * ratio[..., i], 1))
+    keep = mx.stack(keep, axis=-1)
+    # Nothing was guessed after the last guess: with q = 0 there, its row gives keep[W] and a draw from p.
+    q_at_p = mx.concatenate([q_at_p, mx.zeros_like(p[..., W:, :])], axis=-2)
+    residual = mx.maximum(keep[..., None] * p - q_at_p, 0)
+    total = residual.sum(axis=-1, keepdims=True)
+    # Guess i ends the block with probability total / (total + 1 - keep); the last one that passes counts.
+    s, r = keep[..., 1:], total[..., 1:, 0]
+    passed = (mx.random.uniform(shape=r.shape, key=k1) * (r + 1 - s) < r) | (s >= 1)
+    accepted = mx.cummax(passed.astype(mx.int32), axis=-1, reverse=True) > 0
+    residual = mx.where(total > 0, residual / mx.maximum(total, 1e-30), p)  # p == q: nothing left to correct
+    return accepted, draw_candidate(p_idx, residual, k2)
+
+
 @dataclass
 class Stats:
     rounds: int = 0
@@ -240,6 +277,7 @@ def _drop(cache, n: int) -> None:
 @dataclass
 class _Round:
     wait: list  # what the host waits for
+    tokens: mx.array  # what the round checks, [t, d]
     d: mx.array  # the guesses (1, W): depth chained ones, or COPIED copied ones
     nexts: mx.array  # (1, W + 1): the token that follows when k guesses are accepted, at k
     hidden: mx.array  # the main model's hidden states for [t, guesses] (1, W + 1, H)
@@ -280,9 +318,19 @@ def _speculate(
             mx.eval(head.forward(cur.d[:, :j], head_cache, inputs=(cur.hidden[:, :j],)))
         stats.pending = cur.hidden[:, j : j + 1]
 
+    def kept(cur, k):
+        """Keep t and k guesses of cur's round; returns the token after them, and the head's next ids."""
+        model.keep(cache, k + 1)
+        last = cur.nexts[:, k : k + 1]
+        return last, last if k == 0 else mx.concatenate([cur.d[:, :k], last], axis=1)
+
     def back(mark):
+        """Undo a round built ahead. Once its guesses are sent, the mark has only the position of the head's cache."""
         _back(cache, mark[0])
-        _back(head_cache, mark[1])
+        if isinstance(mark[1], int):
+            _drop(head_cache, head_cache.position - mark[1])
+        else:
+            _back(head_cache, mark[1])
 
     # t goes out before the first round is built: a rollback mark held while that round ran would make its first
     # write copy every cache array.
@@ -315,11 +363,25 @@ def _speculate(
             stats.copy_accepted += k
             copies.observe(k)
         shortlist.saw(out)
+        # A round built ahead means that another one follows and that no cache grows for it. Copies are looked up
+        # after the tokens are out, so with them a round can't be sent before.
+        late = on("late-yield") and copies is None and nxt is not None
         if k < depth and nxt is not None:
             back(mark)
             # Drop the discarded round first: MLX writes a cache array in place only when
             # nothing else holds it, otherwise the next write copies the whole buffer.
             nxt = mark = None
+        if late:
+            # The guesses run while the tokens are handed out. The check stays unsent: its gather would hold the
+            # tokens back until the guesses are done, and a stream closed here could not undo it.
+            # The mark lets go of the head's arrays first, or the guesses' first write would copy them.
+            if nxt is None:
+                mark = _mark(cache), head_cache.position
+                last, ids = kept(cur, k)
+                nxt = round_(last, cur.hidden[:, : k + 1], ids, keys, on("early-head"))
+            else:
+                mark = mark[0], mark[1][1]
+            mx.async_eval(nxt.tokens)
         for j, tok in enumerate(out):
             if copies is not None:
                 copies.append(tok)
@@ -341,16 +403,14 @@ def _speculate(
         # No rollback from here: drop the mark's references so the next round writes in place.
         mark = None
         if nxt is None:
-            model.keep(cache, k + 1)
-            last = cur.nexts[:, k : k + 1]
-            ids = last if k == 0 else mx.concatenate([cur.d[:, :k], last], axis=1)
+            last, ids = kept(cur, k)
             if copied:
                 nxt = copy_round([out[-1], *copied], keys)
                 # The head guesses nothing this round, but its cache still needs the rows of these tokens.
                 head.forward(ids, head_cache, inputs=(cur.hidden[:, : k + 1],))
             else:
                 # The GPU is idle, so the head's guesses run while the check is built. A round built ahead can't send
-                # them: the mark holds the head's cache, and its write would copy it.
+                # them while its mark holds the head's cache: their write would copy it.
                 nxt = round_(last, cur.hidden[:, : k + 1], ids, keys, on("early-head"))
         cur, copying = nxt, bool(copied)
         cur.fill()
@@ -452,7 +512,7 @@ def speculative_greedy_stream(
             k = _accepted([a == b for a, b in zip(pv, dv)])
             return k, dv[:k] + [pv[k]]
 
-        return _Round([d, picks, packet], d, picks, hidden, read)
+        return _Round([d, picks, packet], tokens, d, picks, hidden, read)
 
     no_keys = lambda: None
     yield from _speculate(
@@ -521,25 +581,28 @@ def speculative_sample_stream(
             mx.async_eval(tokens)
         q_idx = mx.stack([a for a, _ in qs], axis=1)  # (1, depth, m)
         q = mx.stack([b for _, b in qs], axis=1)
-        return check(tokens, d, None if dense else q_idx, q, k_check)
+        return check(tokens, d, None if dense else q_idx, q, k_check, on("block-verify") and depth > 1)
 
     def copy_round(ids, keys):
-        """A copied token is a guess drawn with probability 1."""
+        """A copied token is a guess drawn with probability 1; as a block, such guesses are kept no more often."""
         d = mx.array([ids[1:]], dtype=mx.uint32)
         return check(mx.array([ids], dtype=mx.int32), d, d[..., None], mx.ones((*d.shape, 1)), keys[1:])
 
-    def check(tokens, d, q_idx, q, keys):
+    def check(tokens, d, q_idx, q, keys, block=False):
         """Check guesses d (1, W) in tokens, [t, d]; each was drawn from q over the ids q_idx (None: every token)."""
         k_check, k_bonus = keys
         W = d.shape[1]
         logits, hidden = model.forward(tokens, cache, keep_steps=True, with_hidden=True)
         p_idx, p = candidates(logits, sampling)  # (1, W + 1, n)
-        if q_idx is None:
-            accepted, replacement = accept_or_resample(p[:, :W], q, d, k_check)
+        if block:
+            accepted, nexts = accept_block(p_idx, p, q_idx, q, d, k_check)
         else:
-            accepted, replacement = accept_or_resample_candidates(p_idx[:, :W], p[:, :W], q_idx, q, d, k_check)
-        bonus = draw_candidate(p_idx[:, W], p[:, W], k_bonus)
-        nexts = mx.concatenate([replacement, bonus[:, None]], axis=1)  # (1, W + 1)
+            if q_idx is None:
+                accepted, replacement = accept_or_resample(p[:, :W], q, d, k_check)
+            else:
+                accepted, replacement = accept_or_resample_candidates(p_idx[:, :W], p[:, :W], q_idx, q, d, k_check)
+            bonus = draw_candidate(p_idx[:, W], p[:, W], k_bonus)
+            nexts = mx.concatenate([replacement, bonus[:, None]], axis=1)  # (1, W + 1)
         packet = mx.concatenate([accepted.astype(mx.int32), d.astype(mx.int32), nexts.astype(mx.int32)], axis=1)
 
         def read():
@@ -548,7 +611,7 @@ def speculative_sample_stream(
             k = _accepted(ok)
             return k, dv[:k] + [nv[k]]
 
-        return _Round([accepted, d, nexts, packet], d, nexts, hidden, read)
+        return _Round([accepted, d, nexts, packet], tokens, d, nexts, hidden, read)
 
     yield from _speculate(
         model, head, cache, head_cache, round_, copy_round, next_keys, t, pending, stats, n, depth, shortlist, copies

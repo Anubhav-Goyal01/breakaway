@@ -16,11 +16,11 @@ NAMES = {  # name: whether it is on by default
     "chunk-4096": False,  # read prompts 4,096 tokens at a time
     "bits-2-6": True,  # fused kernels for 2-bit and 6-bit weights
     "one-gather": True,  # one n-gram table gather a round instead of 48 reads
-    "late-yield": True,  # hand tokens out after the next round is dispatched
+    "late-yield": True,  # hand tokens out after the next round's guesses are dispatched
     "park": False,  # park idle conversations on disk
     "pool-copy": True,  # copy experts already in the pool into a prompt pass
     "parallel-pages": True,  # read cold n-gram table pages in parallel
-    "gpu-accept": True,  # dispatch the next round before the host reads the check's result
+    "replay-state": True,  # keep DeltaNet's inputs for a check's rows, not a copy of its state for each
     "warm-pool": True,  # fill the expert pool from the prompt's own routing
     "pool-guess": False,  # guess ahead when experts are read from the file
     "small-draft-head": True,  # a 4-bit draft lm_head of only the short list's rows on small plans
