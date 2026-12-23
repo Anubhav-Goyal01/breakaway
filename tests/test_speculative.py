@@ -13,6 +13,7 @@ from breakaway.copy_drafts import COPIED, CopyDrafts
 from breakaway.models.qwen4 import Options, build
 from breakaway.models.qwen4.config import Qwen4Config
 from breakaway.models.qwen4.mtp import DRAFT_VOCAB, Qwen4MTP, load_mtp
+from breakaway.nn import QLinear
 from breakaway.prefix_cache import PrefixCache, cache_bytes
 from breakaway.runtime import Runtime, scoring_shortlist, shortlisting
 from breakaway.speculative import (
@@ -360,6 +361,19 @@ def test_only_a_head_with_its_own_lm_head_bits_loads_the_shipped_shortlist(monke
     monkeypatch.setattr("breakaway.models.qwen4.mtp.read_mtp_tensors", lambda path: dict(tree_flatten(h.parameters())))
     ids = load_mtp(m, "", draft_lm_head_bits=bits).draft_ids
     assert (ids if ids is None else ids.size) == scored
+
+
+def test_a_draft_lm_head_of_only_the_shortlist_has_the_full_copys_rows(monkeypatch):
+    m, h = _tiny()
+    monkeypatch.setattr("breakaway.models.qwen4.mtp.read_mtp_tensors", lambda path: dict(tree_flatten(h.parameters())))
+    m.lm_head = QLinear(m.config.hidden_size, m.vocab_size, 64, 6)
+    m.lm_head.update(tree_map(_random_like, m.lm_head.parameters()))
+    mx.eval(m.lm_head.parameters())
+    full, short = load_mtp(m, ""), load_mtp(m, "", short_only=True)
+    assert full.full_lm_head.bits == short._short_lm_head.bits == 4 and short.full_lm_head is m.lm_head
+    for name in ("weight", "scales", "biases"):
+        assert mx.array_equal(short._short_lm_head[name], full._short_lm_head[name]).item()
+    assert mx.array_equal(short.draft_ids, full.draft_ids).item() and short.shortlisted == full.shortlisted
 
 
 def _random_tiny(**options):

@@ -460,7 +460,10 @@ def load_engine(args) -> PrefixCache:
         model = load(path, options=package.Options(kv_bits=args.kv_bits))
     head = None
     if mtp:
-        head = load_mtp(model, Path(mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None)
+        short_only = getattr(args, "draft_lm_head_rows", "all") == "short"
+        head = load_mtp(
+            model, Path(mtp), bits=4, draft_lm_head_bits=args.draft_lm_head_bits or None, short_only=short_only
+        )
     in_use = mx.get_active_memory()  # before the engine's first cache rows, which `cache` already counts
     engine = PrefixCache(
         model,
