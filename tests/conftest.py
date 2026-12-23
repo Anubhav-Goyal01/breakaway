@@ -107,6 +107,19 @@ def qwen4(ours_alone):
     return ours_alone
 
 
+def kept_arrays(cache) -> list:
+    """What snapshots keep, as far as later tokens read it: of the raw index keys, only the 3 before the position."""
+    import mlx.core as mx
+
+    out = []
+    for obj, name in cache._kept:
+        a = getattr(obj, name)
+        if name == "index_keys":
+            a = a[:, mx.arange(max(cache.position - 3, 0), cache.position) % a.shape[1]]
+        out.append(a)
+    return out
+
+
 def layer_stacks(layer) -> list:
     """(module, attr) of each stack a served decoder layer can hold. Listed apart from the
     model's own list, so a stack the model forgets to share still shows."""

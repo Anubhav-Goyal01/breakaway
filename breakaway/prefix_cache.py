@@ -613,12 +613,14 @@ def cache_bytes(model, slots: int, rows: int, snapshots: int, steps: int = 0) ->
     from breakaway.runtime import Cache
 
     # 64 and 128 rows: a field with a row per few positions holds a whole number of them.
-    one, two = (sum(a.nbytes for a in Cache(n, model.new_states(n)).arrays()) for n in (64, 128))
-    per_row = (two - one) // 64
+    small, large = (Cache(n, model.new_states(n)) for n in (64, 128))
+    one = small.nbytes
+    per_row = (large.nbytes - one) // 64
+    recorded = sum(getattr(obj, name).nbytes for obj, name in small._recorded)
     fixed = one - 64 * per_row
     # A slot keeps its live state, the empty one, the pinned one and the snapshots. The live state can be a view of
     # all the steps its last round recorded, and the round in flight records as many again.
-    return rows * per_row + fixed * (slots * (snapshots + 3) + (slots + 1) * steps)
+    return rows * per_row + fixed * slots * (snapshots + 3) + recorded * (slots + 1) * steps
 
 
 def most_rows(lens: list, held_cap: int | None) -> int:

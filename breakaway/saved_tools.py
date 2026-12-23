@@ -16,7 +16,7 @@ import mlx.core as mx
 import numpy as np
 
 FILE = Path.home() / ".breakaway" / "tools.cache"
-CAP = 1 << 30  # bytes the file may take: about 37,000 tokens of tools
+CAP = 1 << 30  # bytes the file may take: about 41,000 tokens of tools
 FREE = 5 << 30  # disk space saving always leaves free
 FLOOR = 2048  # save or load only what spares at least this many tokens of prefill
 FIRST_LINE = 1 << 22  # bytes read at most to find what a file holds

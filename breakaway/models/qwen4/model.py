@@ -42,7 +42,7 @@ from breakaway.runtime import (
 from breakaway.switches import on
 
 from . import ngram
-from .cache import BLOCK, DEFAULT_PART_MAX_LEN, AttentionState, DeltaNetState, LayerState, PLEState
+from .cache import BLOCK, DEFAULT_PART_MAX_LEN, INDEX_ROWS, AttentionState, DeltaNetState, LayerState, PLEState
 from .config import Qwen4Config
 
 
@@ -280,24 +280,31 @@ class Indexer(nn.Module):
 
     rope = _rope
 
-    def _add_keys(self, raw_k: mx.array, st: AttentionState, L: int) -> mx.array:
+    def _add_keys(self, raw_k: mx.array, st: AttentionState, L: int) -> None:
         S, r = raw_k.shape[1], self.r
-        st.index_keys = _write(st.index_keys, raw_k, L, axis=1)
-        keys = st.index_keys[:, : L + S]
         start = L - (r - 1)
-        rows = keys[:, max(start, 0) :]
+        if on("indexer-ring"):
+            n = st.index_keys.shape[1]
+            rows = raw_k = raw_k.astype(st.index_keys.dtype)
+            if L > 0:
+                before = mx.take(st.index_keys, mx.arange(max(start, 0), L) % n, axis=1)
+                rows = mx.concatenate([before, raw_k], axis=1)
+            new = min(S, n)
+            st.index_keys = _write_ring(st.index_keys, raw_k[:, S - new :], mx.arange(L + S - new, L + S))
+        else:
+            st.index_keys = _write(st.index_keys, raw_k, L, axis=1)
+            rows = st.index_keys[:, max(start, 0) : L + S]
         if start < 0:
             rows = mx.pad(rows, [(0, 0), (-start, 0), (0, 0)])
         rows = mx.contiguous(rows)
         B, m, d = rows.shape
         windows = mx.as_strided(rows, (B, S, r, d), (m * d, d, d, 1))
-        pooled = windows.astype(mx.float32).mean(axis=2).astype(keys.dtype)
+        pooled = windows.astype(mx.float32).mean(axis=2).astype(rows.dtype)
         # A block's key gets the rotary position of the block's first token.
         new_blocks = self.rope(self.k_layernorm(pooled), offset=start)
         first = (r - 1 - L) % r  # the first new position that completes a block
         if first < S:
             st.block_keys = _write(st.block_keys, new_blocks[:, first::r], (L + first) // r, axis=1)
-        return keys
 
     def __call__(self, x: mx.array, st: AttentionState, offset: int, qk: mx.array | None = None):
         """Returns (positions, valid), each (B, S, (k + 1) * r), or None when every past token fits the budget."""
@@ -306,8 +313,8 @@ class Indexer(nn.Module):
         qk = self.index_qk_proj(x) if qk is None else qk
         split = self.n_heads * self.dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
-        keys = self._add_keys(qk[..., split:].reshape(B, S, self.dim), st, offset)
-        kv_len = keys.shape[1]
+        self._add_keys(qk[..., split:].reshape(B, S, self.dim), st, offset)
+        kv_len = offset + S
         if kv_len <= self.budget:
             return None
 
@@ -395,11 +402,15 @@ class Indexer(nn.Module):
         split = self.n_heads * self.dim
         q = qk[..., :split].reshape(B, S, self.n_heads, self.dim)
         raw_k = qk[..., split:].reshape(B, S, self.dim)
-        st.index_keys = mx.slice_update(st.index_keys, raw_k, pos, axes=(1,))
-
         at = pos + index_range(S)
         rows = at[:, None] + index_range(1 - r, 1)
-        window = mx.take(st.index_keys, mx.maximum(rows, 0).flatten(), axis=1).reshape(B, S, r, -1)
+        held = mx.maximum(rows, 0)
+        if on("indexer-ring"):
+            st.index_keys = _write_ring(st.index_keys, raw_k, at)
+            held = held % st.index_keys.shape[1]
+        else:
+            st.index_keys = mx.slice_update(st.index_keys, raw_k, pos, axes=(1,))
+        window = mx.take(st.index_keys, held.flatten(), axis=1).reshape(B, S, r, -1)
         window = mx.where((rows >= 0)[None, :, :, None], window, mx.zeros_like(window))
         pooled = window.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
         if self.use_kernels and B == 1:
@@ -454,6 +465,11 @@ def _write(buf: mx.array, x: mx.array, start: int, axis: int) -> mx.array:
     return mx.slice_update(buf, x, mx.array([start], dtype=mx.int32), axes=(axis,))
 
 
+def _write_ring(buf: mx.array, x: mx.array, positions: mx.array) -> mx.array:
+    """buf (B, n, D) with x's rows written at their positions, modulo n."""
+    return mx.put_along_axis(buf, (positions % buf.shape[1])[None, :, None], x, axis=1)
+
+
 class Attention(nn.Module):
     """QSA: grouped-query attention over the positions the indexer picks."""
 
@@ -487,7 +503,8 @@ class Attention(nn.Module):
         else:
             st.keys = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
             st.values = mx.zeros((batch, self.n_kv, T, self.head_dim), dtype=dtype)
-        st.index_keys = mx.zeros((batch, T, self.indexer.dim), dtype=dtype)
+        index_rows = INDEX_ROWS if on("indexer-ring") else T
+        st.index_keys = mx.zeros((batch, index_rows, self.indexer.dim), dtype=dtype)
         st.block_keys = mx.zeros((batch, -(-T // self.indexer.r), self.indexer.dim), dtype=dtype)
 
     def stack_groups(self):
