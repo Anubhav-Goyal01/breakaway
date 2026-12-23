@@ -25,7 +25,7 @@ NAMES = {  # name: whether it is on by default
     "pool-guess": False,  # guess ahead when experts are read from the file
     "small-draft-head": False,  # a 4-bit draft lm_head of only the short list's rows on small plans
     "pool-shrink": False,  # give back expert slots between requests when memory is short
-    "sparse-kernels": True,  # score blocks inside the selection kernel and skip padding picks
+    "sparse-kernels": False,  # score blocks inside the selection kernel and skip padding picks
     "three-guesses": False,  # allow three guesses a round
     "block-verify": True,  # accept or reject a round's guesses as a block
     "bigger-cache": False,  # keep more conversation in memory on 48 GB
