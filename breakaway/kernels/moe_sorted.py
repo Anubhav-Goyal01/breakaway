@@ -12,7 +12,9 @@ from pathlib import Path
 import mlx.core as mx
 
 from breakaway.kernels import indexed_attention, qmv
+from breakaway.switches import on
 
+_BITS = (2, 3, 4, 6, 8) if on("bits-2-6") else (4, 8)
 _MAX_EXPERTS = 2048  # the run bounds of every expert live in the scan's threadgroup memory
 _BM, _BN, _GX = 64, 64, 32
 
@@ -215,14 +217,27 @@ struct TileLoader {
 
   METAL_FUNC void store(threadgroup T* Ws) const thread {
     threadgroup T* dst = Ws + row * kBKP + col;
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < kWords; i++) {
-      vec<T, kPer> v;
+    if constexpr (kBits == 4 || kBits == 8) {
       STEEL_PRAGMA_UNROLL
-      for (short j = 0; j < kPer; j++) {
-        v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+      for (short i = 0; i < kWords; i++) {
+        vec<T, kPer> v;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < kPer; j++) {
+          v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+        }
+        *(threadgroup vec<T, kPer>*)(dst + i * kPer) = v;
       }
-      *(threadgroup vec<T, kPer>*)(dst + i * kPer) = v;
+    } else {
+      // 3-bit and 6-bit values cross word boundaries.
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kVPT; i += 8) {
+        vec<T, 8> v;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 8; j++) {
+          v[j] = Q::dq(p[(i + j) / kGV], bx_unpack<kBits>(raw, i + j));
+        }
+        *(threadgroup vec<T, 8>*)(dst + i) = v;
+      }
     }
   }
 };
@@ -439,7 +454,7 @@ def _kernels():
         name="bx_moe_gate_up",
         input_names=["x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params", "rmap"],
         output_names=["y"],
-        header=nax + qmv.SILU_MUL + _MM_HEADER,
+        header=nax + qmv.SILU_MUL + qmv.UNPACK + _MM_HEADER,
         source=_MM_SOURCE,
     )
     return scan, mm
@@ -457,7 +472,7 @@ def fits(x: mx.array, ids: mx.array, gate, up) -> bool:
         and E <= _MAX_EXPERTS
         and x.size < 2**32
         and gate.bits == up.bits
-        and gate.bits in (4, 8)
+        and gate.bits in _BITS
         and gate.group_size == up.group_size
         and gate.group_size in (32, 64, 128)
         and gate.weight.shape == up.weight.shape

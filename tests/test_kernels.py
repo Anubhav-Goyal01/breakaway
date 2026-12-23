@@ -752,7 +752,7 @@ def _moe_block(bits):
     return m
 
 
-@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8), (5, 5, 5)])
+@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8), (5, 5, 5), (2, 2, 6), (3, 3, 6)])
 @pytest.mark.parametrize("rows", [1, 2, 3, 7])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_fused_moe_is_the_separate_ops(bits, rows, compiled, monkeypatch):
@@ -820,7 +820,7 @@ def test_grouped_moe_is_the_separate_ops(bits, rows, skewed, monkeypatch):
     assert mx.array_equal(grouped, copied).item(), (grouped != copied).sum()
 
 
-@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8)])
+@pytest.mark.parametrize("bits", [(4, 4, 4), (4, 5, 8), (8, 8, 8), (2, 2, 6), (3, 3, 6)])
 @pytest.mark.parametrize("rows", [128, 129, 512, 1000, 2047, 2048])
 @pytest.mark.parametrize("skewed", [False, True])
 def test_in_place_gate_up_is_the_separate_ops(bits, rows, skewed, monkeypatch):
@@ -865,7 +865,7 @@ def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
     assert not calls
 
 
-@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("bits", [4, 6, 8])
 @pytest.mark.parametrize("inject", [True, False])
 @pytest.mark.parametrize("residual", [True, False])
 @pytest.mark.parametrize("rows", [1, 3])
@@ -873,7 +873,7 @@ def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
 @pytest.mark.parametrize("lowrank", [256, 64])
 def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compiled, lowrank, monkeypatch):
     """A hyper-connection read in two kernels (kernels.hc_read) equals GatedResidual.read's ops
-    bit for bit, at Qwen4's shapes, for both up-product paths MLX takes and both bit widths."""
+    bit for bit, at Qwen4's shapes, for both up-product paths MLX takes and the bit widths the files use."""
     from types import SimpleNamespace
 
     from breakaway.kernels import hc_read
@@ -910,8 +910,8 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
     real = hc_read.read
     monkeypatch.setattr(hc_read, "read", lambda *a, **k: calls.append(1) or real(*a, **k))
     fused = run()
-    if lowrank % ((32 // bits) * 2 * 32) and lowrank not in (64, 128):
-        # 4-bit rows of 256: MLX's plain qmv (not qmv_fast, whose block is 512), which hc_read does not do
+    if lowrank % {4: 512, 6: 256, 8: 256}[bits] and (bits == 6 or lowrank not in (64, 128)):
+        # 4-bit rows of 256 and 6-bit rows of 64: MLX's plain qmv, which hc_read does not do
         assert not calls  # the up product is outside qmv_fast and qmv_quad: the separate ops run
         return
     assert calls
