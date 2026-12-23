@@ -123,11 +123,13 @@ def deltanet_prep(
     eps: float,
     q_scale: float,
     k_scale: float,
+    wide: bool = False,
 ):
     """Conv, SiLU, split and q/k norms of src (B, S, >= conv_dim), inputs in its first conv_dim
     columns; past (B, kernel - 1, conv_dim); weight (conv_dim, kernel, 1). Returns (conv_in
     (B, kernel - 1 + S, conv_dim), the next window (B, kernel - 1, conv_dim), q and k
-    (B, S, key_dim / head_dim, head_dim) as scale * rms_norm, v (B, S, n_v, head_dim))."""
+    (B, S, key_dim / head_dim, head_dim) as scale * rms_norm, v (B, S, n_v, head_dim)). wide: q and k
+    stored as float32, the same values, which saves the delta rule converting them for every state row."""
     B, S, stride = src.shape
     conv_dim, K = weight.shape[0], weight.shape[1]
     T = src.dtype
@@ -161,7 +163,7 @@ def deltanet_prep(
             (B, S, key_dim // head_dim, head_dim),
             (B, S, value_dim // head_dim, head_dim),
         ],
-        output_dtypes=[T] * 5,
+        output_dtypes=[T, T, *[mx.float32 if wide else T] * 2, T],
     )
     return conv_in, state, q, k, v
 

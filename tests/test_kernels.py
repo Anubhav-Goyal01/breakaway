@@ -517,6 +517,27 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
             assert mx.array_equal(a, b).item()
 
 
+def test_delta_rule_with_wide_q_and_k_is_the_same():
+    """q and k stored as float32 by deltanet_prep hold the bfloat16 values, and the delta rule gives the same bits."""
+    from breakaway.kernels.delta_rule import delta_rule_kernel
+    from breakaway.kernels.deltanet_prep import deltanet_prep
+
+    mx.random.seed(2)
+    S, C = 40, 64 * 128
+    src = (3 * mx.random.normal((1, S, C))).astype(mx.bfloat16)
+    past = (3 * mx.random.normal((1, 3, C))).astype(mx.bfloat16)
+    weight = (0.5 * mx.random.normal((C, 4, 1))).astype(mx.bfloat16)
+    decay = mx.random.uniform(0.9, 1.0, (1, S, 32))
+    beta = mx.random.uniform(0, 1, (1, S, 32)).astype(mx.bfloat16)
+    runs = []
+    for wide in (False, True):
+        _, _, q, k, v = deltanet_prep(src, past, weight, 2048, 128, 1e-6 / 128, 1 / 128, 128**-0.5, wide)
+        assert q.dtype == k.dtype == (mx.float32 if wide else mx.bfloat16)
+        runs.append((q.astype(mx.bfloat16), k.astype(mx.bfloat16), *delta_rule_kernel(q, k, v, decay, beta, None)))
+    for a, b in zip(*runs):
+        assert a.dtype == b.dtype and mx.array_equal(a, b).item()
+
+
 @pytest.mark.parametrize("n_sel", [512, 2048, 2052])
 @pytest.mark.parametrize("S", [2, 3, 5, 8])
 @pytest.mark.parametrize("compiled", [False, True])

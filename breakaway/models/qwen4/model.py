@@ -113,14 +113,14 @@ class GatedDeltaNet(nn.Module):
         """qkv, z, b and a read the same input, so they share one stacked buffer."""
         return [(self, "_in", [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a])]
 
-    def prep(self, src: mx.array, mixed: mx.array, past: mx.array):
-        """Causal conv over `past` then `mixed`: (conv input, next call's window, q, k, v)."""
+    def prep(self, src: mx.array, mixed: mx.array, past: mx.array, wide: bool = False):
+        """Causal conv over `past` then `mixed`: (conv input, next call's window, q, k, v). wide: as deltanet_prep's."""
         B, S, _ = mixed.shape
         # L2-normalize q and k; fold the 1/sqrt(dk) read-out scale into q.
         inv = self.dk**-0.5
         eps = 1e-6 * inv**2
         if self.use_kernels and self.dk == self.dv and prep_fits(self.conv_dim, self.key_dim, self.dk, self.kernel):
-            return deltanet_prep(src, past, self.conv1d.weight, self.key_dim, self.dk, eps, inv**2, inv)
+            return deltanet_prep(src, past, self.conv1d.weight, self.key_dim, self.dk, eps, inv**2, inv, wide)
 
         conv_in = mx.concatenate([past, mixed], axis=1)
         window = mx.contiguous(conv_in[:, -(self.kernel - 1) :])
@@ -189,7 +189,7 @@ class GatedDeltaNet(nn.Module):
                 record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
                 record_steps(state, "state", steps[0])
             return self.out_proj(out)
-        conv_in, state.conv, q, k, v = self.prep(src, mixed, past)
+        conv_in, state.conv, q, k, v = self.prep(src, mixed, past, wide=on("hyper-kernel"))
         if keep:
             record_steps(state, "conv", window_steps(conv_in, self.kernel - 1))
 
@@ -235,7 +235,7 @@ def delta_rule(q, k, v, decay, beta, state, steps: bool = False):
         kt = k[:, t, :, None, :]
         delta = (v[:, t] - (state * kt).sum(axis=-1)) * beta[:, t, :, None]
         state = state + kt * delta[..., None]
-        ys.append((state * q[:, t, :, None, :]).sum(axis=-1).astype(q.dtype))
+        ys.append((state * q[:, t, :, None, :]).sum(axis=-1).astype(v.dtype))
         if (t + 1) % 256 == 0 and t + 1 < T:
             # One graph would keep every step's state alive; evaluating in pieces changes no value.
             # Never reached inside a compiled step.
