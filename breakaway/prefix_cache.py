@@ -1,11 +1,14 @@
 """The model's cache slots and the snapshots of earlier prompts kept in them, so a follow-up request
 feeds only what is new. Used only from the worker thread, which owns the model."""
 
+import itertools
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from breakaway.switches import on
+from breakaway import __version__
+from breakaway.switches import NAMES, on
 
 
 @dataclass
@@ -54,6 +57,7 @@ class PrefixCache:
         depth=DEPTH,
         copy_drafts=False,
         park=None,
+        tools=None,
     ):
         import mlx.core as mx
 
@@ -81,6 +85,7 @@ class PrefixCache:
         if park is not None and len(self.slots) != 1:
             raise ValueError("parking needs exactly one cache slot")
         self.park = park
+        self.tools = tools  # a breakaway.saved_tools.SavedTools, to keep the end of the tools on disk
 
     def _new_slot(self, n: int) -> _Slot:
         cache = self.model.make_cache(n)
@@ -297,6 +302,65 @@ class PrefixCache:
             lo, self._saved_to = max(at, self._saved_to), at + 256
             self._overwrite(lo, self._saved_to, None)
 
+    def _rows_before(self, n: int):
+        """Each positional field, and the index of its rows for the first n tokens; the draft head is a row behind."""
+        for lag, cache in enumerate(self._caches().values()):
+            for obj, name, axis, every in cache._positional:
+                yield obj, name, (slice(None),) * axis + (slice(0, (n - lag) // every),)
+
+    def _load_tools(self, ids: list, hit: int) -> _Entry | None:
+        """The tools' snapshot from disk, put into the slot, if ids start with it and it goes well past hit. None: the
+        slot is as it was. The empty snapshot: that failed, and the slot starts over."""
+        from breakaway.saved_tools import FLOOR
+
+        saved, n = self.tools.ids, len(self.tools.ids)
+        if n - hit < FLOOR or n >= len(ids) or tuple(ids[:n]) != saved:
+            return None
+        self._restore(self.empty)
+        self.slot.entries = []
+        try:
+            for part, cache in zip((self.model, self.head), self._caches().values()):
+                if cache.capacity < n:
+                    part.grow(cache, n)
+            arrays = self.tools.load(getattr(o, k)[at] for o, k, at in self._rows_before(n))
+            if self.park is not None:
+                self._overwrite(0, n, saved)
+                self._wrote(0, n, None)  # until start() names their owner
+            for obj, name, at in self._rows_before(n):
+                a = getattr(obj, name)
+                a[at] = next(arrays)
+                self.mx.eval(a)
+            for lag, cache in enumerate(self._caches().values()):
+                cache.set_kept_arrays([next(arrays) for _ in cache.kept_arrays()])
+                cache.position = n - lag
+            pending = next(arrays, None)
+        except Exception as e:  # noqa: BLE001 - whatever went wrong, the prompt can still be read from its start
+            print(f"breakaway: the saved tools were not used: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            self.tools.forget()
+            self._restore(self.empty)
+            return self.empty
+        e = _Entry(saved, self.model.snapshot(self.cache), self._head_snapshot(), pending, pinned=True)
+        self.entries.append(e)
+        return e
+
+    def save_tools(self) -> None:
+        """Between requests: save the first tools this server reads, unless the file has them. Only the first, so that
+        agents with other tools don't take turns rewriting it."""
+        from breakaway.saved_tools import FLOOR
+
+        if self.tools is None or self.tools.settled:
+            return
+        e = next((e for e in self.entries if e.pinned), None)
+        if e is None or len(e.ids) < FLOOR or not self._valid(e):
+            return
+        self.tools.settled = True
+        if e.ids != self.tools.ids:
+            kept = (*e.main.arrays, *((*e.head.arrays, e.pending) if self.head else ()))
+            self.tools.save(
+                e.ids,
+                lambda: itertools.chain((getattr(o, k)[at] for o, k, at in self._rows_before(len(e.ids))), kept),
+            )
+
     def _head_snapshot(self):
         return self.head.snapshot(self.head_cache) if self.head else None
 
@@ -350,6 +414,8 @@ class PrefixCache:
                 break
         if start is self.empty:
             self._restore(self.empty)
+        if self.tools is not None:
+            start = self._load_tools(ids, len(start.ids)) or start
         hit, pending = len(start.ids), start.pending
         reply = reply if start is reply else None
         start = e = ends = None  # only `reply` still holds the reply's state, until the first call moves on from it
@@ -359,7 +425,7 @@ class PrefixCache:
         # prompt stay valid.
         path = tuple(ids[:hit])
         self.slot.entries = [e for e in self.entries if len(e.ids) <= hit and path[: len(e.ids)] == e.ids]
-        self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": held - hit, **div}
+        self.last = {"slot": self.slots.index(self.slot), "hit": hit, "dropped": max(held - hit, 0), **div}
         if self.park is not None:
             self.last["park"] = self.park.last
             owner = tuple(ids)
@@ -571,6 +637,14 @@ def load_engine(args) -> PrefixCache:
         snapshots += KEEP  # each parked conversation holds one
     # The head checks its guesses in calls of several tokens; experts read from the file run one token a call.
     mtp = None if args.expert_slots else args.mtp
+    tools = None
+    if on("tools-on-disk"):
+        from breakaway.saved_tools import FILE, SavedTools
+
+        files = [path / "config.json", *sorted(path.glob("*.safetensors")), *([Path(mtp)] if mtp else [])]
+        made_of = [[f.name, (s := f.stat()).st_size, s.st_mtime_ns] for f in files]
+        switches = [name for name in NAMES if on(name)]
+        tools = SavedTools(FILE, [__version__, mx.__version__, args.kv_bits, args.expert_slots, switches, made_of])
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
     # The two steps of a depth-2 round are left to the margin; a copy's are large enough to count.
     steps = COPIED if mtp and args.copy_drafts else 0
@@ -604,6 +678,7 @@ def load_engine(args) -> PrefixCache:
         held_cap=args.held_cap or None,
         copy_drafts=args.copy_drafts,
         park=park,
+        tools=tools,
     )
     engine.keep_windows = args.log_divergence
     if working_set and not fits(working_set, in_use, cache):
