@@ -750,7 +750,7 @@ def main(argv=None, from_cli: bool = False):
         default=DEPTH,
         help=f"guesses the head chains a round (default: {DEPTH})",
     )
-    p.add_argument("--copy-drafts", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--copy-drafts", action=argparse.BooleanOptionalAction, default=True, help=argparse.SUPPRESS)
     p.add_argument(
         "--log-divergence",
         action="store_true",
