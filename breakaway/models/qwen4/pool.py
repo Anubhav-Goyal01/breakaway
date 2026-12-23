@@ -30,8 +30,10 @@ PASS_ROWS = 16384
 # The prompt's last tokens whose experts fill the slots: more than it takes to name an expert for each.
 WARM_ROWS = 256
 JOIN_READS = on("join-reads")
-# Most bytes of one joined read: a longer run is split, so that all the readers have work until a layer's last reads.
-JOINED_BYTES = 1 << 20
+# Most bytes of one joined read. A longer run is split, so that all the readers have work, and because macOS keeps part
+# of an unaligned read of 1 MiB or more in its file cache even with F_NOCACHE: memory the pool is there to save.
+# This limit was only checked on one Mac, on macOS 27.2.
+JOINED_BYTES = 768 << 10
 _READERS = ThreadPoolExecutor(8, thread_name_prefix="expert-reads")
 _AHEAD = ThreadPoolExecutor(1, thread_name_prefix="expert-layer-ahead")
 
