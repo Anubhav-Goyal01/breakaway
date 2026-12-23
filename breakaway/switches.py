@@ -5,14 +5,8 @@ BREAKAWAY_OFF and BREAKAWAY_ON take names from NAMES, separated by commas. Both 
 import os
 
 NAMES = {  # name: whether it is on by default
-    "grow": True,  # never hold a cache's old buffers while it grows
-    "reply-state": True,  # keep the state after a reply for the next request
-    "bits-2-6": True,  # fused kernels for 2-bit and 6-bit weights
     "park": False,  # park idle conversations on disk
-    "pool-copy": True,  # copy experts already in the pool into a prompt pass
-    "warm-pool": True,  # fill the expert pool from the prompt's own routing
     "tools-on-disk": False,  # save the end-of-tools snapshot on disk
-    "indexer-ring": True,  # keep only the last raw rows of the sparse-attention indexer's keys, not every position
 }
 
 

@@ -25,7 +25,6 @@ from breakaway.speculative import (
     draw_candidate,
     probabilities,
 )
-from breakaway.switches import on
 
 from .conftest import kept_arrays
 from .test_ngram import _TINY_DEFAULTS, VOCAB_SIZE
@@ -386,13 +385,11 @@ def _feed(model, cache, ids, start, after=lambda: None):
 
 def _keep_every_index_key(cache):
     """Room for every position's raw index key, which a ring as long as the cache holds at its own row."""
-    if on("indexer-ring"):
-        for st in _attention_states(cache):
-            B, _, D = st.index_keys.shape
-            st.index_keys = mx.zeros((B, cache.max_len, D), dtype=st.index_keys.dtype)
+    for st in _attention_states(cache):
+        B, _, D = st.index_keys.shape
+        st.index_keys = mx.zeros((B, cache.max_len, D), dtype=st.index_keys.dtype)
 
 
-@pytest.mark.skipif(not on("indexer-ring"), reason="every position's raw index key is kept")
 def test_the_last_raw_index_keys_make_the_same_blocks_as_all_of_them():
     """Short calls with rewinds, a snapshot inside a block restored after another continuation went round the ring, and a
     prompt piece longer than the ring: logits and block keys are the same bit for bit."""

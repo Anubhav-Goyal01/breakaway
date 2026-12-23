@@ -12,9 +12,8 @@ from pathlib import Path
 import mlx.core as mx
 
 from breakaway.kernels import indexed_attention, qmv
-from breakaway.switches import on
 
-_BITS = (2, 3, 4, 6, 8) if on("bits-2-6") else (4, 8)
+_BITS = (2, 3, 4, 6, 8)
 _MAX_EXPERTS = 2048  # the run bounds of every expert live in the scan's threadgroup memory
 _BM, _BN, _GX = 64, 64, 32
 

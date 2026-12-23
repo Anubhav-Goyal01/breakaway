@@ -3,9 +3,7 @@ ops around it: bx_rows is qmv_fast_impl's arithmetic, bx_quad_row qmv_quad_impl'
 share partial sums, so which rows a simdgroup or quad takes changes no bits.
 """
 
-from breakaway.switches import on
-
-BITS = (2, 3, 4, 5, 6, 8) if on("bits-2-6") else (4, 5, 8)
+BITS = (2, 3, 4, 5, 6, 8)
 
 
 def block(bits: int) -> int:

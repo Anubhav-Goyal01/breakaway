@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from breakaway import __version__
-from breakaway.switches import NAMES, on
+from breakaway.switches import on
 
 
 @dataclass
@@ -505,8 +505,6 @@ class PrefixCache:
     def keep_reply(self, ids: list) -> None:
         """Once a stream is closed: keep the state it left for a prompt that goes on from ids, its prompt and the tokens
         it gave. A prompt with any other token there starts from an earlier snapshot."""
-        if not on("reply-state"):
-            return
         held = self.cache.position  # the last token given may not have been fed
         pending = self.stats.pending if self.head else None
         if held > len(ids) or self.head and (pending is None or self.head_cache.position != held - 1):
@@ -655,8 +653,7 @@ def load_engine(args) -> PrefixCache:
 
         files = [path / "config.json", *sorted(path.glob("*.safetensors")), *([Path(mtp)] if mtp else [])]
         made_of = [[f.name, (s := f.stat()).st_size, s.st_mtime_ns] for f in files]
-        switches = [name for name in NAMES if on(name)]
-        tools = SavedTools(FILE, [__version__, mx.__version__, args.kv_bits, args.expert_slots, switches, made_of])
+        tools = SavedTools(FILE, [__version__, mx.__version__, args.kv_bits, args.expert_slots, made_of])
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
     # The two steps of a depth-2 round are left to the margin; a copy's are large enough to count.
     steps = COPIED if mtp and copies else 0

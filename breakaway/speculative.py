@@ -13,7 +13,6 @@ from breakaway.copy_drafts import COPIED, CopyDrafts
 from breakaway.engine import PREFILL_CHUNK, prefill
 from breakaway.prefix_cache import DEPTH
 from breakaway.runtime import shortlisting
-from breakaway.switches import on
 
 BLOCK = 128
 MISS_LIMIT = 0.03  # below the estimated break-even, 4.5 to 6%: a token the head cannot guess costs about a guess
@@ -348,7 +347,7 @@ def _speculate(
         room = copies is not None and cache.capacity - cache.position > COPIED
         # A mark holds every buffer, so a cache that grew while one is held would be in memory twice.
         # A round adds depth + 1 rows to the model's cache and up to 2 * depth to the head's.
-        fits = not on("grow") or _has_room(cache, depth + 1) and _has_room(head_cache, 2 * depth)
+        fits = _has_room(cache, depth + 1) and _has_room(head_cache, 2 * depth)
         # Experts read from the file make a round run while it is built: ahead, its writes would copy every buffer
         # the mark holds, and a discarded round would have read the disk for nothing.
         fits = fits and not getattr(model, "layer_major", False)
@@ -433,7 +432,7 @@ def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shor
     pick(scores, ids, i) draws guess i; ids are the tokens the scores are for (None: every token in order)."""
     # Growing between guesses would keep the old buffers: a guess not evaluated yet still reads them.
     rows = pending_ids.shape[1] + depth - 1
-    if on("grow") and not _has_room(head_cache, rows):
+    if not _has_room(head_cache, rows):
         head.grow(head_cache, head_cache.position + rows)
     ds, ids = [], shortlist.ids if shortlist.on else None
     with shortlisting(ids is not None):

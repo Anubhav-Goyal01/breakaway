@@ -16,7 +16,6 @@ import mlx.core as mx
 import numpy as np
 
 from breakaway.runtime import state_arrays
-from breakaway.switches import on
 from breakaway.tables import DTYPES, safetensors_index
 
 from .model import _HOST_ROWS, Experts
@@ -136,7 +135,7 @@ class LayerPool:
         """Every expert of the layer in its own memory, expert e in row e: those in this pool's slots are copied, the
         rest read from the file. MLX untouched. No slot may be refilled meanwhile."""
         full = LayerPool(self.li, self.index, self.E, self.fds)
-        full.ensure(np.arange(self.E), self if on("pool-copy") else None)
+        full.ensure(np.arange(self.E), self)
         return full
 
     def warm(self, full: "LayerPool") -> None:
@@ -278,7 +277,7 @@ def prefill(model, tokens: mx.array, cache, chunk: int, cancel=None, on_hidden=N
     chunks = [tokens[:, a:b] for a, b in zip([0, *ends], ends)]
     n = max(PASS_ROWS // chunk, 1)
     for i in range(0, len(chunks), n):
-        warm = i + n >= len(chunks) and on("warm-pool")
+        warm = i + n >= len(chunks)
         last = _pass(model, chunks[i : i + n], cache, warm=warm, cancel=cancel, on_hidden=on_hidden)
         if last is None:
             return None
