@@ -9,6 +9,7 @@ NAMES = {  # name: whether it is on by default
     "park": True,  # park idle conversations on disk (one slot only)
     "tools-on-disk": True,  # save the end-of-tools snapshot on disk
     "whole-chunk-scores": False,  # score a prompt chunk's blocks in one go where memory allows (48 GB and up)
+    "mlx-delta": False,  # run a prompt chunk's linear attention on MLX's own kernel (M5 and later)
 }
 
 

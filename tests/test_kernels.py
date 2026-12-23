@@ -10,7 +10,7 @@ import mlx.core as mx
 import pytest
 
 from .reference import DATA
-from .tolerance import errors
+from .tolerance import assert_close, errors
 
 PHASES = ["prefill", "decode0", "decode1", "decode2"]
 
@@ -125,6 +125,58 @@ def test_packed_kernel_at_every_lanes_setting(lanes):
     for what, a, b in [("y", y1, y0), ("state", s1, s0)]:
         mx_rel, mean_rel = errors(a, b)
         assert mx_rel <= lim["max_rel"] and mean_rel <= lim["mean_rel"], (lanes, what, mx_rel, mean_rel)
+
+
+def _tensor_ops_or_skip():
+    from breakaway.kernels.indexed_attention import is_available
+
+    if mx.default_device() != mx.gpu or not is_available("tensor_ops"):
+        pytest.skip("tensor_ops not available on this device")
+
+
+@pytest.mark.parametrize("T", [128, 300, 2048])
+def test_mlx_delta_kernel_is_close_to_ours(T):
+    """MLX's kernel takes 16 tokens at a time, so it rounds differently: output and final state within tolerance.py's
+    limits of ours, from a zero state and from the state a first call left."""
+    from breakaway.kernels.delta_rule import delta_rule_kernel
+
+    _tensor_ops_or_skip()
+    mx.random.seed(T)
+    unit = lambda x: x / mx.linalg.norm(x, axis=-1, keepdims=True)
+    ours = theirs = None
+    for call in range(2):
+        q = (unit(mx.random.normal((1, T, 16, 128))) * 128**-0.5).astype(mx.bfloat16)
+        k = unit(mx.random.normal((1, T, 16, 128))).astype(mx.bfloat16)
+        v = mx.random.normal((1, T, 32, 128)).astype(mx.bfloat16)
+        decay = mx.random.uniform(0.9, 1.0, (1, T, 32))
+        beta = mx.random.uniform(0, 1, (1, T, 32)).astype(mx.bfloat16)
+        y0, ours = delta_rule_kernel(q, k, v, decay, beta, ours)
+        y1, theirs = mx.fast.gated_delta_update(q, k, v, decay, beta, theirs)
+        assert (y1.dtype, theirs.dtype) == (mx.bfloat16, mx.float32)
+        assert_close(y1, y0, f"y, call {call}")
+        assert_close(theirs, ours, f"state, call {call}")
+
+
+@pytest.mark.parametrize("T, switched, mlx", [(128, True, True), (127, True, False), (128, False, False)])
+def test_only_prompt_chunks_use_mlx_delta(monkeypatch, T, switched, mlx):
+    from breakaway.models.qwen4 import model as qwen4_model
+    from breakaway.models.qwen4.cache import DeltaNetState
+    from breakaway.models.qwen4.config import Qwen4Config
+
+    from .test_ngram import _TINY_DEFAULTS
+
+    _tensor_ops_or_skip()
+    heads = dict(linear_num_key_heads=16, linear_num_value_heads=32, linear_key_head_dim=128, linear_value_head_dim=128)
+    layer = qwen4_model.GatedDeltaNet(Qwen4Config(**{**_TINY_DEFAULTS, **heads}))
+    used, theirs, ours = [], mx.fast.gated_delta_update, qwen4_model.delta_rule_kernel
+    monkeypatch.setattr(qwen4_model, "on", lambda name: switched and name == "mlx-delta")
+    monkeypatch.setattr(mx.fast, "gated_delta_update", lambda *a: used.append(True) or theirs(*a))
+    monkeypatch.setattr(qwen4_model, "delta_rule_kernel", lambda *a: used.append(False) or ours(*a))
+    state = DeltaNetState()
+    y = layer(mx.zeros((1, T, 64), dtype=mx.bfloat16), state)
+    mx.eval(y, state.state)
+    assert used == [mlx]
+    assert y.shape == (1, T, 64) and state.state.shape == (1, 32, 128, 128)
 
 
 def test_lanes_that_do_not_fit_are_refused():

@@ -21,7 +21,7 @@ from breakaway.kernels.deltanet_prep import deltanet_prep, norm_gate
 from breakaway.kernels.deltanet_prep import fits as prep_fits
 from breakaway.kernels.deltanet_step import deltanet_step
 from breakaway.kernels.deltanet_step import fits as step_fits
-from breakaway.kernels.indexed_attention import indexed_attention
+from breakaway.kernels.indexed_attention import indexed_attention, is_available
 from breakaway.kernels.moe_tail import fits as tail_fits
 from breakaway.kernels.moe_tail import moe_tail
 from breakaway.kernels.norm_rope import norm_rope
@@ -85,6 +85,12 @@ def _score_rows(n_heads: int, n_blocks: int) -> int:
     if not on("whole-chunk-scores") or mx.device_info().get("memory_size", 0) < 48 << 30:
         return SCORE_ROWS
     return max(SCORE_ROWS, SCORE_BYTES // (4 * n_heads * n_blocks))
+
+
+# With mlx-delta, calls of at least this many tokens use MLX's gated_delta_update, at the key heads, value heads, key
+# size and value size below: MLX has no Metal kernel for most others and runs them one token at a time.
+MLX_DELTA_ROWS = 128
+MLX_DELTA_SHAPE = (16, 32, 128, 128)
 
 
 def _stacked_product(module, name: str, x: mx.array, like):
@@ -215,6 +221,14 @@ class GatedDeltaNet(nn.Module):
             record_steps(state, "state", steps)
         else:
             rule = delta_rule_kernel if self.use_kernels else delta_rule
+            if (
+                on("mlx-delta")
+                and self.use_kernels
+                and S >= MLX_DELTA_ROWS
+                and (self.n_k, self.n_v, self.dk, self.dv) == MLX_DELTA_SHAPE
+                and is_available("tensor_ops")
+            ):
+                rule = mx.fast.gated_delta_update  # 16 tokens at a time; close to delta_rule_kernel, not bit for bit
             out, state.state = rule(q, k, v, decay, beta, state.state)
         return self.out_proj(self.norm_gate(out, z, z_src, z_offset))
 
