@@ -206,6 +206,11 @@ def _back(cache, mark) -> None:
     cache.set_arrays(arrays)
 
 
+def _has_room(cache, rows: int) -> bool:
+    """Whether a call that adds this many rows leaves the cache's buffers their size."""
+    return min(cache.position + rows, cache.max_len) <= cache.capacity
+
+
 def feed(model, head, tokens: mx.array, cache, head_cache, pending=None, chunk: int = PREFILL_CHUNK):
     """Run tokens (1, S) through the model and the head; returns the last logits and the head's pending row."""
     S = tokens.shape[1]
@@ -291,7 +296,10 @@ def _speculate(
         keys = next_keys()
         # Copies stay within the rows allocated, so they never grow the cache.
         room = copies is not None and cache.capacity - cache.position > COPIED
-        if not copying and (n is None or emitted + depth + 1 < n):
+        # A mark holds every buffer, so a cache that grew while one is held would be in memory twice.
+        # A round adds depth + 1 rows to the model's cache and up to 2 * depth to the head's.
+        fits = _has_room(cache, depth + 1) and _has_room(head_cache, 2 * depth)
+        if not copying and fits and (n is None or emitted + depth + 1 < n):
             mark = _mark(cache), _mark(head_cache)
             nxt = round_(cur.nexts[:, depth:], cur.hidden, mx.concatenate([cur.d, cur.nexts[:, depth:]], axis=1), keys)
         mx.eval(cur.wait)

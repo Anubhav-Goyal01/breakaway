@@ -1,5 +1,6 @@
 """Speculative decoding's sampling math, on small vocabularies: no checkpoint needed."""
 
+import weakref
 from functools import partial
 
 import mlx.core as mx
@@ -13,7 +14,7 @@ from breakaway.models.qwen4 import Options, build
 from breakaway.models.qwen4.config import Qwen4Config
 from breakaway.models.qwen4.mtp import DRAFT_VOCAB, Qwen4MTP, load_mtp
 from breakaway.prefix_cache import PrefixCache, cache_bytes
-from breakaway.runtime import scoring_shortlist, shortlisting
+from breakaway.runtime import Runtime, scoring_shortlist, shortlisting
 from breakaway.speculative import (
     Sampling,
     _top_p,
@@ -874,3 +875,42 @@ def test_copies_from_another_text_change_the_guesses_only(filled):
         copied.append((engine.stats.copy_offered, engine.stats.copy_accepted))
     (none, _), (offered, right), (_, wrong) = copied
     assert none == 0 and offered >= right > wrong > 0
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("all_accepted", [False, True])
+def test_a_reply_that_grows_the_caches_never_holds_the_old_buffers(monkeypatch, all_accepted, depth):
+    """Once a cache has grown, nothing in Python refers to a buffer it had before, and the reply is the one a cache
+    that starts large enough gives. Zero weights accept every guess; random ones reject most."""
+    if all_accepted:
+        model, head = _tiny()
+        model.grow_by = 32
+    else:
+        model = _random_tiny()
+        head = Qwen4MTP(model)
+        mx.random.seed(2)
+        head.update(tree_map(_random_like, head.parameters()))
+    head.grow_by = 32
+    prompt, n = mx.array([[5 + i % 50 for i in range(40)]]), 40
+    large, head_large = model.make_cache(128), head.make_cache(128)
+    model.grow(large, 96)
+    head.grow(head_large, 96)
+    want, _ = sp.speculative_greedy(model, head, prompt, n, large, head_large, depth=depth)
+
+    grow, grown, held = Runtime.grow, [], []
+
+    def watched(self, cache, length):
+        old = [weakref.ref(getattr(obj, name)) for obj, name, _, _ in cache._positional]
+        before = cache.capacity
+        grow(self, cache, length)
+        grown.append((self is head, before, cache.capacity))
+        held.append(sum(a() is not None for a in old))
+
+    monkeypatch.setattr(Runtime, "grow", watched)
+    cache, head_cache = model.make_cache(128), head.make_cache(128)
+    tokens, stats = sp.speculative_greedy(model, head, prompt, n, cache, head_cache, depth=depth)
+    assert tokens == want
+    assert (cache.position, head_cache.position) == (40 + n - 1, 40 + n - 2)
+    assert (stats.accepted == depth * stats.rounds) == all_accepted
+    assert {(False, 64, 96), (True, 64, 96)} <= set(grown)  # both caches grew during the reply
+    assert held == [0] * len(grown)
