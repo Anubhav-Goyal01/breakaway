@@ -76,6 +76,12 @@ _STACKED_ROWS = 3
 SCORE_ROWS = 256
 
 
+@partial(mx.compile, shapeless=True)
+def _gated(out: mx.array, gate: mx.array) -> mx.array:
+    """The attention's output gate, sigmoid and product fused into one pass."""
+    return out * mx.sigmoid(gate)
+
+
 def _stacked_product(module, name: str, x: mx.array, like):
     """x times module's stacked buffer `name` (quantized like `like`), or None to use the separate products."""
     stacked = module.__dict__.get(name)
@@ -553,6 +559,8 @@ class Attention(nn.Module):
         else:
             out = self._attend_selections(q, st, k, v, *selection)
         out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+        if self.use_kernels and on("hyper-kernel"):
+            return self.o_proj(_gated(out, gate))
         return self.o_proj(out * mx.sigmoid(gate))
 
     def _attend_selections(self, q, st, k, v, tok, valid):
