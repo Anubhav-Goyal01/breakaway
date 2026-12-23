@@ -499,10 +499,11 @@ def test_the_draft_head_keeps_8_bit_rows_and_drafting_changes_no_greedy_token():
 
 
 class _OneCopy:
-    """Copies for a model that counts up: one, once `at` tokens are out, wrong at position k (COPIED: nowhere)."""
+    """Copies for a model that counts up: one, once `at` tokens are out, off by `wrong` at position k (COPIED:
+    nowhere)."""
 
-    def __init__(self, at, k, vocab=11):
-        self.at, self.k, self.vocab = at, k, vocab
+    def __init__(self, at, k, vocab=11, wrong=1):
+        self.at, self.k, self.vocab, self.wrong = at, k, vocab, wrong
         self.tokens, self.proposed, self.accepted = [], False, []
 
     def append(self, token):
@@ -512,13 +513,27 @@ class _OneCopy:
         if self.proposed or len(self.tokens) < self.at:
             return []
         self.proposed = True
-        ids = [(self.tokens[-1] + 1 + i) % self.vocab for i in range(COPIED)]
+        ids = self.right()
         if self.k < COPIED:
-            ids[self.k] = (ids[self.k] + 1) % self.vocab
+            ids[self.k] = (ids[self.k] + self.wrong) % self.vocab
         return ids
+
+    def right(self):
+        return [(self.tokens[-1] + 1 + i) % self.vocab for i in range(COPIED)]
 
     def observe(self, accepted):
         self.accepted.append(accepted)
+
+
+class _OneCopyOf(_OneCopy):
+    """_OneCopy for a model that goes on with `text`."""
+
+    def __init__(self, text, *args):
+        super().__init__(*args)
+        self.text = text
+
+    def right(self):
+        return self.text[len(self.tokens) :][:COPIED]
 
 
 @pytest.mark.parametrize("close", [False, True])
@@ -552,6 +567,22 @@ def test_a_copy_needs_room_in_the_rows_allocated(capacity, rounds):
     prompt = mx.array([[1, 2, 3]])
     tokens = list(sp.speculative_greedy_stream(m, h, prompt, cache, h.make_cache(), stats=stats, n=6, copies=copies))
     assert tokens == [4, 5, 6, 7, 8, 9] and stats.copy_rounds == rounds
+
+
+@pytest.mark.parametrize("prompt", [40, 80], ids=["prompt_path", "compiled"])
+def test_a_copy_over_8_bit_rows_changes_no_greedy_token(prompt):
+    """With a copy wrong at each position in turn, or right, at kv_bits=8: the model's own greedy tokens."""
+    model = _random_tiny(kv_bits=8)
+    head = Qwen4MTP(model)
+    mx.random.seed(2)
+    head.update(tree_map(_random_like, head.parameters()))
+    ids = mx.array([[5 + i % 50 for i in range(prompt)]])
+    want = sp.greedy(model, ids, 12, model.make_cache(128))
+    for k in range(COPIED + 1):
+        cache, head_cache, copies = model.make_cache(128), head.make_cache(128), _OneCopyOf(want, 2, k, VOCAB_SIZE)
+        tokens = list(sp.speculative_greedy_stream(model, head, ids, cache, head_cache, n=12, copies=copies))
+        assert tokens == want, k
+        assert copies.accepted == [k]
 
 
 def test_tokens_of_copy_rounds_count_for_the_shortlist_too(monkeypatch):
@@ -621,11 +652,11 @@ class _Scripted:
         return logits if hidden is None else (logits, hidden)
 
 
-@pytest.fixture(scope="module")
-def filled():
+@pytest.fixture(scope="module", params=[0, 8], ids=["bf16_rows", "8_bit_rows"])
+def filled(request):
     """A tiny model with a linear-attention layer, n-gram embeddings and random weights, and its head."""
     small = {"vocab_size": 512, "eos_token_id": 3, "ngram_vocab_size_base": 1000, "num_experts_per_tok": 2}
-    m = build(Qwen4Config(**{**_TINY_DEFAULTS, **small}), Options(use_kernels=False))
+    m = build(Qwen4Config(**{**_TINY_DEFAULTS, **small}), Options(use_kernels=False, kv_bits=request.param))
     h, rng = Qwen4MTP(m), np.random.default_rng(7)
 
     def fill(name, a):
@@ -642,16 +673,28 @@ def filled():
     return m, h
 
 
-def _held(cache, head_cache, pending):
+def _numpy(a):
+    return np.array(a.astype(mx.float32) if mx.issubdtype(a.dtype, mx.floating) else a)
+
+
+def _rows(cache, n, unpack=lambda rows: rows):
+    """The cache's rows for its first n tokens (of blocks, the complete ones), the keys and values through unpack."""
+    rows = [
+        (name, mx.take(getattr(obj, name), mx.arange(n // every), axis=axis))
+        for obj, name, axis, every in cache._positional
+    ]
+    return [_numpy(unpack(a) if name in ("keys", "values") else a) for name, a in rows]
+
+
+def _held(cache, head_cache, pending, *unpack):
     """All that later tokens read: recurrent state, the rows up to each position (of blocks, the complete ones) and
     the head's pending row."""
-    rows = [
-        mx.take(getattr(obj, name), mx.arange(c.position // every), axis=axis)
-        for c in (cache, head_cache)
-        for obj, name, axis, every in c._positional
-    ]
-    arrays = [*cache.kept_arrays(), *head_cache.kept_arrays(), *rows, pending]
-    return [np.array(a.astype(mx.float32) if mx.issubdtype(a.dtype, mx.floating) else a) for a in arrays]
+    rows = [a for c in (cache, head_cache) for a in _rows(c, c.position, *unpack)]
+    return [*map(_numpy, [*cache.kept_arrays(), *head_cache.kept_arrays()]), *rows, _numpy(pending)]
+
+
+def _unpacker(filled):
+    return filled[0].model.layers[1].self_attn._unpack
 
 
 @pytest.mark.parametrize("head_step", [1, 2], ids=["right_head", "wrong_head"])
@@ -674,9 +717,66 @@ def test_state_after_a_copy_is_that_of_the_tokens_kept(filled, prompt, head_step
         want_cache, want_head = m.make_cache(256), h.make_cache(256)
         _, pending = sp.feed(m, h, mx.array([ids + tokens[:-1]]), want_cache, want_head)
         assert (cache.position, head_cache.position) == (want_cache.position, want_head.position)
-        for got, want in zip(_held(cache, head_cache, stats.pending), _held(want_cache, want_head, pending)):
+        unpack = _unpacker(filled)
+        held = _held(cache, head_cache, stats.pending, unpack), _held(want_cache, want_head, pending, unpack)
+        for got, want in zip(*held, strict=True):
             off = 0.05 * np.linalg.norm(want) if want.dtype.kind == "f" else 0  # token ids are exact
             assert np.linalg.norm(got - want) <= off, (k, more, got.shape)
+
+
+@pytest.mark.parametrize("prompt", [30, 80], ids=["prompt_path", "compiled"])
+def test_a_wrong_copy_leaves_nothing_behind(filled, prompt):
+    """Two copies with different wrong tokens at k: whatever later tokens read is the same bit for bit, right after the
+    copy and rounds later, and the prompt's rows are as they were."""
+    m, h = _Scripted(filled[0]), _Scripted(filled[1])
+    ids = [5 + i * 7 % 90 for i in range(prompt)]
+
+    def run(n, copies=None):
+        cache, head_cache, stats = m.make_cache(256), h.make_cache(256), sp.Stats()
+        stream = sp.speculative_greedy_stream(m, h, mx.array([ids]), cache, head_cache, stats=stats, copies=copies)
+        tokens = [next(stream) for _ in range(n)]
+        stream.close()
+        return tokens, cache, head_cache, stats.pending
+
+    before = run(1)
+    for k in range(COPIED):
+        for n in (4 + k + 1, 4 + k + 6):
+            copies = _OneCopy(2, k, 512), _OneCopy(2, k, 512, wrong=200)
+            one, other = (run(n, c) for c in copies)
+            assert one[0] == other[0] and [c.accepted for c in copies] == [[k], [k]]
+            for a, b in zip(_held(*one[1:]), _held(*other[1:]), strict=True):
+                assert np.array_equal(a, b), (k, n, a.shape)
+            for old, new in zip(before[1:3], one[1:3]):
+                for a, b in zip(_rows(old, prompt - 1), _rows(new, prompt - 1), strict=True):
+                    assert np.array_equal(a, b), (k, n, a.shape)
+
+
+@pytest.mark.parametrize("prompt", [30, 80], ids=["prompt_path", "compiled"])
+def test_each_row_of_a_copy_is_its_own_tokens(filled, prompt):
+    """Of all rows of a fresh run over the same tokens, the nearest to each row since the prompt is the one at its
+    position, in the model's cache and the head's."""
+    m, h = _Scripted(filled[0]), _Scripted(filled[1])
+    ids = [*(5 + i * 7 % 90 for i in range(prompt - 1)), 300]  # no token repeats
+    for k in range(COPIED + 1):
+        cache, head_cache, copies = m.make_cache(256), h.make_cache(256), _OneCopy(2, k, 512)
+        stream = sp.speculative_greedy_stream(m, h, mx.array([ids]), cache, head_cache, copies=copies)
+        tokens = [next(stream) for _ in range(4 + k + 1)]
+        stream.close()
+        assert copies.accepted == [k]
+        want_cache, want_head = m.make_cache(256), h.make_cache(256)
+        sp.feed(m, h, mx.array([ids + tokens[:-1]]), want_cache, want_head)
+        for c, want_c in ((cache, want_cache), (head_cache, want_head)):
+            for name in ("keys", "values"):
+                (st,), (want_st,) = _attention_states(c), _attention_states(want_c)
+                kept = getattr(st, name)
+                assert (kept.dtype, kept.shape[-1]) == ((mx.uint32, 17) if m.options.kv_bits else (mx.bfloat16, 64))
+                got, want = (
+                    _numpy(_unpacker(filled)(getattr(s, name)))[0].swapaxes(0, 1).reshape(256, -1)[: c.position]
+                    for s in (st, want_st)
+                )
+                for i in range(prompt - 1, c.position):
+                    nearest = np.linalg.norm(want - got[i], axis=1).argmin()
+                    assert nearest == i, (k, name, i, nearest)
 
 
 def test_the_estimate_counts_the_steps_a_copy_records(filled):
