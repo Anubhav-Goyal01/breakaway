@@ -495,7 +495,7 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
 
 
 @pytest.mark.parametrize("n_sel", [512, 2048, 2052])
-@pytest.mark.parametrize("S", [2, 3, 5])
+@pytest.mark.parametrize("S", [2, 3, 5, 8])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("kernels", [False, True])
 @pytest.mark.parametrize("kv_bits", [0, 8])
@@ -618,7 +618,7 @@ def test_deltanet_norm_gate_is_the_separate_ops(S, compiled, stacked):
 
 
 @pytest.mark.parametrize("nb", [600, 2048, 8192, 9000, 13001, 16384, 24576])
-@pytest.mark.parametrize("S", [2, 3, 5])
+@pytest.mark.parametrize("S", [2, 3, 5, 8])
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("kernels", [False, True])
 def test_indexer_select_rows_are_one_call_per_row(nb, S, compiled, kernels):
