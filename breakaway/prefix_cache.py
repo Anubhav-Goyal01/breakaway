@@ -285,7 +285,7 @@ class PrefixCache:
         if getattr(self.model, "layer_major", False):
             # Each prefill call reads every expert from the file: one call up to each snapshot kept.
             todo = [b for b in todo if b in new]
-        a = hit
+        a, stopped = hit, False
         for b in todo:
             if cancel is not None and cancel.is_set():  # the client went away: keep what was made, and where it stopped
                 if a > hit and a not in new:
@@ -297,8 +297,10 @@ class PrefixCache:
                 return None, hit
             if self.head:
                 _, pending = sp.feed(self.model, self.head, x[:, a:b], self.cache, self.head_cache, pending, self.chunk)
-            else:
-                prefill(self.model, x[:, a:b], self.cache, self.chunk)
+            elif prefill(self.model, x[:, a:b], self.cache, self.chunk, cancel=cancel) is None:
+                a = self.cache.position
+                todo.append(b)  # so the check above runs again, and ends the request there
+                continue
             if b in new:
                 self.entries.append(
                     _Entry(
@@ -312,8 +314,10 @@ class PrefixCache:
                     self.model, self.head, x[:, a : P - 1], self.cache, self.head_cache, pending, self.chunk
                 )
             else:
-                prefill(self.model, x[:, a : P - 1], self.cache, self.chunk)
+                stopped = prefill(self.model, x[:, a : P - 1], self.cache, self.chunk, cancel=cancel) is None
         self.slot.entries = [e for i, e in enumerate(self.entries) if i in take or i >= old]
+        if stopped:
+            return None, hit
         self.copies = CopyDrafts(copy_from or ids) if self.copy_drafts else None
         return self._stream(x[:, P - 1 :], n, sampling, seed, pending), hit
 

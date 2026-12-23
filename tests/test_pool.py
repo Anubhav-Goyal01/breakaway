@@ -3,6 +3,7 @@ in memory. The checkpoint is a small one of random quantized weights, so the tes
 
 import json
 import shutil
+import threading
 import time
 
 import mlx.core as mx
@@ -230,6 +231,32 @@ def test_served_requests_match_the_resident_models(checkpoint, monkeypatch, samp
         stream.close()
         assert hit == 0 and hit2 == 199 and len(out[-1][4]) == 8 and out[-1][5] == [64, 100, 301]
     assert out[1] == out[0]
+
+
+def test_a_pass_cancelled_between_layers_leaves_a_cache_the_next_request_can_use(checkpoint, monkeypatch):
+    from breakaway.prefix_cache import PrefixCache
+
+    monkeypatch.setattr(pool, "PASS_ROWS", CHUNK)
+    ids, whole, calls, cancel = tokens(300, seed=9), pool.LayerPool.whole, [], threading.Event()
+    replies = []
+    for model in (resident(checkpoint), pooled(checkpoint)):
+        engine = PrefixCache(model, None, 512, snapshots=2, chunk=CHUNK, slots=1)
+        if model.layer_major:
+
+            def cancelling(self):
+                calls.append(self.li)
+                if len(calls) == 5:  # the second pass, whose first layer has then begun
+                    cancel.set()
+                return whole(self)
+
+            monkeypatch.setattr(pool.LayerPool, "whole", cancelling)
+            assert engine.start(ids, 12, None, 0, cancel=cancel) == (None, 0)
+            assert engine.cache.position == CHUNK and [len(e.ids) for e in engine.entries] == [CHUNK]
+            monkeypatch.setattr(pool.LayerPool, "whole", whole)
+        stream, hit = engine.start(ids, 12, None, 0)
+        assert hit == (CHUNK if model.layer_major else 0)
+        replies.append(list(stream))
+    assert replies[1] == replies[0]
 
 
 def test_a_corrupted_expert_row_is_caught(checkpoint, tmp_path):

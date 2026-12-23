@@ -1135,10 +1135,10 @@ class Qwen4(Runtime, nn.Module):
         """Whether a prompt runs through prefill(), a layer at a time, as pooled experts need."""
         return bool(self.options.expert_slots)
 
-    def prefill(self, tokens, cache, chunk: int):
+    def prefill(self, tokens, cache, chunk: int, cancel=None):
         from .pool import prefill
 
-        return prefill(self, tokens, cache, chunk)
+        return prefill(self, tokens, cache, chunk, cancel)
 
     def pool_experts(self, path, weights: dict) -> dict:
         """Keep options.expert_slots routed experts a layer in memory; returns weights with the pools' slots."""

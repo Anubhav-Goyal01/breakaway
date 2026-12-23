@@ -249,9 +249,11 @@ def attach(model, path: Path, weights: dict) -> dict:
     return {**weights, **slots}
 
 
-def prefill(model, tokens: mx.array, cache, chunk: int) -> mx.array:
+def prefill(model, tokens: mx.array, cache, chunk: int, cancel=None) -> mx.array | None:
     """Run tokens (1, S) at the cache's position and advance it; returns the last position's logits (1, 1, vocab).
-    From PASS_FROM tokens the chunks end at positions that are multiples of chunk, where PrefixCache ends them."""
+    From PASS_FROM tokens the chunks end at positions that are multiples of chunk, where PrefixCache ends them.
+    cancel: an event; set, the pass under way stops at its next layer, the cache goes back to where that pass started,
+    and the result is None."""
     tokens = tokens.astype(mx.int32)
     S = tokens.shape[1]
     if S < PASS_FROM:
@@ -265,11 +267,13 @@ def prefill(model, tokens: mx.array, cache, chunk: int) -> mx.array:
     chunks = [tokens[:, a:b] for a, b in zip([0, *ends], ends)]
     n = max(PASS_ROWS // chunk, 1)
     for i in range(0, len(chunks), n):
-        last = _pass(model, chunks[i : i + n], cache, warm=i + n >= len(chunks) and on("warm-pool"))
+        last = _pass(model, chunks[i : i + n], cache, warm=i + n >= len(chunks) and on("warm-pool"), cancel=cancel)
+        if last is None:
+            return None
     return last
 
 
-def _pass(model, chunks: list, cache, warm: bool) -> mx.array:
+def _pass(model, chunks: list, cache, warm: bool, cancel=None) -> mx.array | None:
     """One pass over the layers: each brings in all its experts (the next layer's come in meanwhile) and runs
     every chunk, so the pass costs at most one read of the experts in the file instead of one per chunk.
     warm: leave the experts of the last tokens in the slots."""
@@ -279,12 +283,17 @@ def _pass(model, chunks: list, cache, warm: bool) -> mx.array:
         raise ValueError(f"cache full: {start} + {S} tokens > max_len {cache.max_len}")
     if start + S > cache.capacity:
         model.grow(cache, start + S)
+    # Only for a pass that may stop: it keeps the layers' old states alive beside the new ones.
+    before = model.snapshot(cache) if cancel is not None else None
     body, pools = model.model, model._pools
     (ple,) = model._host_layers
     carry = [(mx.tile(body.embed_tokens(t), (1, 1, body.hc)), None) for t in chunks]
     ahead = _AHEAD.submit(pools[0].whole)
     try:
         for li, layer in enumerate(body.layers):
+            if cancel is not None and cancel.is_set():
+                model.restore(cache, before)  # only the layers so far have seen these tokens
+                return None
             full = ahead.result()
             if li + 1 < len(body.layers):
                 ahead = _AHEAD.submit(pools[li + 1].whole)
