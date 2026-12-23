@@ -990,6 +990,88 @@ def test_a8_leaves_the_draft_layer_alone(monkeypatch):
     assert not Qwen4MTP(model).layers[0].mlp.switch_mlp.a8
 
 
+def _dense(n, K=320, group_size=64, bits=8, dtype=mx.bfloat16):
+    """A projection of K inputs to n outputs with random weights."""
+    from breakaway.nn import QLinear
+
+    layer = QLinear(K, n, group_size, bits)
+    w = (mx.random.normal((n, K)) * K**-0.5).astype(dtype)
+    layer.weight, layer.scales, layer.biases = mx.quantize(w, group_size=group_size, bits=bits)
+    return layer
+
+
+@pytest.mark.parametrize("T", [128, 129, 200, 2048])
+def test_dense_a8_is_close_to_float32(T):
+    """Matrices of 32, 96 and 512 outputs on one x, with whole and partial tiles of 64 rows: the rms error against
+    float32 products is under 1% of the reference's rms. INT8 inputs alone give about 0.6% on normal values."""
+    from breakaway.kernels import dense_a8
+
+    _tensor_ops_or_skip()
+    mx.random.seed(T)
+    layers = [_dense(n) for n in (32, 96, 512)]
+    x = mx.random.normal((1, T, 320)).astype(mx.bfloat16)
+    x[0, 1] = 0  # a row with no scale of its own
+    assert dense_a8.fits(x, layers)
+    for layer, y in zip(layers, dense_a8.products(x, layers), strict=True):
+        scales, biases = layer.scales.astype(mx.float32), layer.biases.astype(mx.float32)
+        want = x.astype(mx.float32) @ mx.dequantize(layer.weight, scales, biases, group_size=64, bits=8).T
+        assert y.shape == want.shape and y.dtype == x.dtype
+        error = mx.sqrt(mx.square(y.astype(mx.float32) - want).mean() / mx.square(want).mean())
+        assert error.item() < 0.01, (layer.weight.shape, error)
+
+
+def test_dense_a8_leaves_other_calls_alone():
+    """Short calls, batches, and types and formats it has no kernel for are not dense_a8's."""
+    from breakaway.kernels import dense_a8
+
+    _tensor_ops_or_skip()
+    x, layer = mx.zeros((1, 128, 320), dtype=mx.bfloat16), _dense(32)
+    assert dense_a8.fits(x, [layer])
+    assert not dense_a8.fits(x[:, :127], [layer])
+    assert not dense_a8.fits(mx.zeros((2, 128, 320), dtype=mx.bfloat16), [layer])
+    assert not dense_a8.fits(x.astype(mx.float16), [_dense(32, dtype=mx.float16)])
+    for other in (_dense(32, bits=4), _dense(32, group_size=32), _dense(48)):
+        assert not dense_a8.fits(x, [layer, other])
+
+
+@pytest.mark.parametrize("T, switched, taken", [(128, True, [4, 3]), (127, True, []), (128, False, [])])
+def test_dense_a8_runs_only_when_switched_on(T, switched, taken, monkeypatch):
+    """With the switch on, a prompt chunk's four DeltaNet input projections and the attention's q, k and v take
+    dense_a8, and the indexer's projection does not; shorter calls and the default, off, do not use it."""
+    from breakaway.kernels import dense_a8
+    from breakaway.models.qwen4 import model as qwen4_model
+    from breakaway.models.qwen4.cache import DeltaNetState
+    from breakaway.models.qwen4.config import Qwen4Config
+    from breakaway.switches import NAMES
+
+    from .test_ngram import _TINY_DEFAULTS
+
+    _tensor_ops_or_skip()
+    assert NAMES["dense-a8"] is False
+    heads = dict(linear_num_key_heads=16, linear_num_value_heads=32, linear_key_head_dim=128, linear_value_head_dim=128)
+    c = Qwen4Config(**{**_TINY_DEFAULTS, **heads, "bits": 8})
+    calls, products = [], dense_a8.products
+    monkeypatch.setattr(dense_a8, "products", lambda x, layers: calls.append(len(layers)) or products(x, layers))
+    x = mx.zeros((1, T, 64), dtype=mx.bfloat16)
+    for kind in (qwen4_model.GatedDeltaNet, qwen4_model.Attention):
+        monkeypatch.setattr(kind, "a8", switched)
+    y = qwen4_model.GatedDeltaNet(c)(x, DeltaNetState())
+    q, k, v, qk = qwen4_model.Attention(c)._projections(x)
+    mx.eval(y, q, k, v)
+    assert calls == taken
+    assert y.shape == x.shape and (q.shape[-1], k.shape[-1], v.shape[-1], qk) == (256, 64, 64, None)
+
+
+def test_dense_a8_leaves_the_draft_layer_alone(monkeypatch):
+    from breakaway.models.qwen4.model import Attention
+    from breakaway.models.qwen4.mtp import Qwen4MTP
+
+    from .test_speculative import _random_tiny
+
+    monkeypatch.setattr(Attention, "a8", True)
+    assert not Qwen4MTP(_random_tiny()).layers[0].self_attn.a8
+
+
 def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
     """Calls of several rows not built a row at a time keep the batched ops."""
     from breakaway.kernels import moe_fused

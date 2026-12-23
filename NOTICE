@@ -68,6 +68,7 @@ oMLX (https://github.com/jundot/omlx), 0.8.8
   breakaway/kernels/moe_a8.py: from omlx/patches/m5_gather_qmm_a8.py (the INT8 by INT8 tensor-unit
     product of a prompt's expert rows), trimmed to affine weights, and the activation codes, scales
     and sums that omlx/custom_kernels/quant_matmul/fast.py describes.
+  breakaway/kernels/dense_a8.py: moe_a8.py's product, for a single 8-bit matrix.
 
 transformers (https://github.com/huggingface/transformers)
   Copyright The HuggingFace Team. Apache License 2.0; its text is in LICENSES/Apache-2.0.txt.

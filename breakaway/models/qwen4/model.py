@@ -15,7 +15,17 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from breakaway.kernels import block_select, hc_read, moe_a8, moe_fused, moe_sorted, router, sparse_attend, streams
+from breakaway.kernels import (
+    block_select,
+    dense_a8,
+    hc_read,
+    moe_a8,
+    moe_fused,
+    moe_sorted,
+    router,
+    sparse_attend,
+    streams,
+)
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels.deltanet_prep import deltanet_prep, norm_gate
 from breakaway.kernels.deltanet_prep import fits as prep_fits
@@ -101,8 +111,17 @@ def _stacked_product(module, name: str, x: mx.array, like):
     return mx.quantized_matmul(x, *stacked, transpose=True, group_size=like.group_size, bits=like.bits)
 
 
+def _separate_products(module, x: mx.array, layers: list) -> list[mx.array]:
+    """x times each layer's weights; on INT8 codes of x where module.a8 is set and dense_a8 fits."""
+    if module.a8 and not one_row_at_a_time() and dense_a8.fits(x, layers):
+        return dense_a8.products(x, layers)
+    return [layer(x) for layer in layers]
+
+
 class GatedDeltaNet(nn.Module):
     """Linear attention: a fixed-size state per head, updated once per token."""
+
+    a8 = on("dense-a8")
 
     def __init__(self, c: Qwen4Config, use_kernels: bool = True):
         super().__init__()
@@ -160,10 +179,8 @@ class GatedDeltaNet(nn.Module):
             mixed, z, b, a = mx.split(src, at, axis=-1)
             z_src, z_offset = src, self.conv_dim
         else:
-            mixed = self.in_proj_qkv(x)
-            z = self.in_proj_z(x)
-            b = self.in_proj_b(x)
-            a = self.in_proj_a(x)
+            layers = [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a]
+            mixed, z, b, a = _separate_products(self, x, layers)
             src = mixed
             z_src, z_offset = z, 0
 
@@ -455,6 +472,8 @@ def _write_ring(buf: mx.array, x: mx.array, positions: mx.array) -> mx.array:
 class Attention(nn.Module):
     """QSA: grouped-query attention over the positions the indexer picks."""
 
+    a8 = on("dense-a8")
+
     def __init__(self, c: Qwen4Config, use_kernels: bool = True, kv_bits: int = 0):
         super().__init__()
         if kv_bits not in (0, 8):
@@ -499,7 +518,7 @@ class Attention(nn.Module):
             q, k, v, qk = mx.split(out, [nq, nq + nk, nq + 2 * nk], axis=-1)
             # Checking guesses, the indexer computes its product per row, which this one would not match.
             return q, k, v, (None if keeping_steps() and x.size > x.shape[-1] else qk)
-        return self.q_proj(x), self.k_proj(x), self.v_proj(x), None
+        return *_separate_products(self, x, [self.q_proj, self.k_proj, self.v_proj]), None
 
     def _qkv(self, x, offset, proj=None):
         B, S, _ = x.shape
