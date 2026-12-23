@@ -380,6 +380,10 @@ def _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shor
     """depth guesses, each from the head's hidden state and the guess before; their rows are dropped.
 
     pick(scores, ids, i) draws guess i; ids are the tokens the scores are for (None: every token in order)."""
+    # Growing between guesses would keep the old buffers: a guess not evaluated yet still reads them.
+    rows = pending_ids.shape[1] + depth - 1
+    if not _has_room(head_cache, rows):
+        head.grow(head_cache, head_cache.position + rows)
     ds, ids = [], shortlist.ids if shortlist.on else None
     with shortlisting(ids is not None):
         for i in range(depth):

@@ -881,7 +881,9 @@ def test_copies_from_another_text_change_the_guesses_only(filled):
 @pytest.mark.parametrize("all_accepted", [False, True])
 def test_a_reply_that_grows_the_caches_never_holds_the_old_buffers(monkeypatch, all_accepted, depth):
     """Once a cache has grown, nothing in Python refers to a buffer it had before, and the reply is the one a cache
-    that starts large enough gives. Zero weights accept every guess; random ones reject most."""
+    that starts large enough gives. Zero weights accept every guess; random ones reject most. Python can't see the
+    buffers an unevaluated guess reads, so the head's growth is checked by when it happens: before a round's first
+    guess, while its cache is still behind the model's."""
     if all_accepted:
         model, head = _tiny()
         model.grow_by = 32
@@ -897,13 +899,15 @@ def test_a_reply_that_grows_the_caches_never_holds_the_old_buffers(monkeypatch, 
     head.grow(head_large, 96)
     want, _ = sp.speculative_greedy(model, head, prompt, n, large, head_large, depth=depth)
 
-    grow, grown, held = Runtime.grow, [], []
+    grow, grown, held, behind = Runtime.grow, [], [], []
 
-    def watched(self, cache, length):
-        old = [weakref.ref(getattr(obj, name)) for obj, name, _, _ in cache._positional]
-        before = cache.capacity
-        grow(self, cache, length)
-        grown.append((self is head, before, cache.capacity))
+    def watched(self, growing, length):
+        old = [weakref.ref(getattr(obj, name)) for obj, name, _, _ in growing._positional]
+        before = growing.capacity
+        if self is head:
+            behind.append(growing.position < cache.position)
+        grow(self, growing, length)
+        grown.append((self is head, before, growing.capacity))
         held.append(sum(a() is not None for a in old))
 
     monkeypatch.setattr(Runtime, "grow", watched)
@@ -914,3 +918,4 @@ def test_a_reply_that_grows_the_caches_never_holds_the_old_buffers(monkeypatch, 
     assert (stats.accepted == depth * stats.rounds) == all_accepted
     assert {(False, 64, 96), (True, 64, 96)} <= set(grown)  # both caches grew during the reply
     assert held == [0] * len(grown)
+    assert all(behind)
