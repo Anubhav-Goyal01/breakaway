@@ -114,6 +114,10 @@ def model_name(folder: Path) -> str:
     return f"the {bits}-bit model" if bits else "the model"
 
 
+def weights_gb(folder: Path) -> float:
+    return sum(file.stat().st_size for file in folder.glob("*.safetensors")) / 1e9
+
+
 def config_bits(model_dir: Path) -> int | None:
     """The bits its config.json gives every layer of the model in model_dir (16 when it isn't quantized); None when
     that isn't known: no readable config, per-layer bits, or a quantization given by method alone."""
@@ -395,7 +399,7 @@ def servers() -> list[int]:
 
 
 def setup(args) -> None:
-    from breakaway.prepare import PREPARED, SOURCES, STARTED, complete, prepare
+    from breakaway.prepare import PREPARED, SOURCES, STARTED, NoSpace, complete, disk_full, prepare
 
     root, memory = args.model_dir, machine()[2]
     planned = plan(memory)[0]
@@ -409,6 +413,7 @@ def setup(args) -> None:
     if planned != 4 and not (folder / PREPARED).is_file():
         folder = root  # smaller Macs keep one model
     on_disk = prepared_bits(folder)  # None from a folder of the user's own: theirs to keep
+    kept = folder != before and (before / "config.json").exists()
     set_up = (folder / PREPARED).is_file() and on_disk in (None, bits) and complete(folder)
     if set_up and not args.force:
         print(f"already set up in {home_relative(folder)} (pass --force to prepare it again)")
@@ -421,7 +426,7 @@ def setup(args) -> None:
             )
         if on_disk not in (None, bits):
             print(f"the {bits}-bit model will replace {model_name(folder)} in {home_relative(folder)}")
-        if folder != before and (before / "config.json").exists():
+        if kept:
             print(
                 f"{model_name(before)} in {home_relative(before)} stays in use until this finishes. "
                 f"If it stops, run `breakaway setup --bits {bits}` to go on"
@@ -432,14 +437,33 @@ def setup(args) -> None:
             prepare(folder, SOURCES[bits][0], delete_source=not args.keep_download)
         except KeyboardInterrupt:  # a re-run resumes the download, and an unfinished model is prepared again
             sys.exit(130)
+        except NoSpace as e:
+            if not kept:
+                raise
+            stay = prepared_bits(before)
+            how = f" To stay on it, run `breakaway setup --bits {stay}`: it downloads nothing."
+            if stay not in choices or not complete(before):
+                how = ""
+            sys.exit(
+                f"{e.code}.\n{model_name(before)} in {home_relative(before)} is unchanged and still in use.{how}\n"
+                f"To go on, free the space and run `breakaway setup --bits {bits}`. Deleting the .safetensors files "
+                f"directly in {home_relative(before)} frees {weights_gb(before):.1f} GB, but leaves no model to run "
+                "until setup finishes"
+            )
     if chosen != bits and (args.bits or chosen or folder != root):
-        choose_bits(root, bits)
+        try:
+            choose_bits(root, bits)
+        except OSError as e:
+            if folder != before or not disk_full(e):
+                raise
+            print(f"the disk is too full to save the choice: free some space and run `breakaway setup --bits {bits}`")
     print(f"in use: {model_name(folder)} in {home_relative(folder)}")
     for other in (root, root / "qwen4-3bit", root / "qwen4-4bit"):
-        size = sum(file.stat().st_size for file in other.glob("*.safetensors"))
-        if other != folder and size and ((other / PREPARED).is_file() or (other / STARTED).is_file()):
+        size, done = weights_gb(other), (other / PREPARED).is_file()
+        if other != folder and size and (done or (other / STARTED).is_file()):
             print(
-                f"not in use: {model_name(other)} in {home_relative(other)} ({size / 1e9:.1f} GB). "
+                f"not in use: {model_name(other) if done else 'an unfinished model'} in {home_relative(other)} "
+                f"({size:.1f} GB). "
                 "To free that space, delete the .safetensors files directly in that folder"
             )
     if folder != before and servers():

@@ -1696,3 +1696,109 @@ def test_doctor_names_the_model_in_use_and_the_running_servers(monkeypatch, setu
     out = capsys.readouterr().out
     assert f"{setups.three} (ready)" in out and "plan         3-bit model, 128K tokens" in out
     assert "server       breakaway 0.1.8 on port 8080, 4-bit model" in out
+
+
+@pytest.fixture
+def moved_3_bit(monkeypatch, tmp_path):
+    """A 32 GB Mac's 3-bit on a 48 GB one, with the real prepare; full() empties the disk's free space."""
+    from types import SimpleNamespace
+
+    import huggingface_hub
+    from huggingface_hub import constants
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from breakaway import prepare
+
+    root, free = tmp_path / "qwen4", [1e12]
+    _cached_copy(root)
+    (root / "model-00001-of-00002.safetensors").write_text("3-bit weights")
+    (root / prepare.PREPARED).write_text(" ".join(prepare.SOURCES[3]) + "\n")
+
+    def snapshot_download(repo, revision=None, local_files_only=False, allow_patterns=None):
+        if local_files_only:
+            raise LocalEntryNotFoundError("not in the cache")
+        kit.downloads.append(repo)
+        kit.download()
+        return str(tmp_path / "snapshot")
+
+    kit = SimpleNamespace(root=root, downloads=[], download=lambda: None, full=lambda: free.__setitem__(0, 0))
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(prepare.shutil, "disk_usage", lambda path: SimpleNamespace(free=free[0]))
+    monkeypatch.setattr(cli, "machine", lambda: ("Darwin", "arm64", 48.0))
+    monkeypatch.setattr(cli, "servers", lambda: [])
+    return kit
+
+
+def _stays_on_the_3_bit(kit, capsys):
+    """Plain setup stops for lack of space and leaves the 3-bit in use; --bits 3 then keeps it."""
+    before = _files(kit.root)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--model-dir", str(kit.root), "setup"])
+    said = e.value.code
+    assert "needs about 70 GB free on this disk, 0 GB available" in said or "needs about 35 GB free" in said
+    assert "is unchanged and still in use" in said and "`breakaway setup --bits 3`: it downloads nothing" in said
+    assert "free the space and run `breakaway setup --bits 4`" in said
+    assert _files(kit.root) == before and cli.chosen_bits(kit.root) is None
+    assert cli.model_in_use(kit.root) == kit.root
+    assert cli.server_argv(kit.root, False, [], 48.0)[0] == str(kit.root)
+    downloads = list(kit.downloads)
+    capsys.readouterr()
+    for options in (["--bits", "3"], []):
+        cli.main(["--model-dir", str(kit.root), "setup", *options])
+        assert f"in use: the 3-bit model in {kit.root}" in capsys.readouterr().out
+        assert kit.downloads == downloads and cli.model_in_use(kit.root) == kit.root
+    assert before.items() <= _files(kit.root).items()
+    return said
+
+
+def test_no_room_for_the_4_bit_leaves_a_moved_3_bit_in_use(moved_3_bit, capsys):
+    moved_3_bit.full()
+    assert "filled up" not in _stays_on_the_3_bit(moved_3_bit, capsys)
+    assert moved_3_bit.downloads == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(28, "No space left on device"),
+        RuntimeError("Data processing error: No space left on device (os error 28)"),
+        RuntimeError("[write] Unable to write 5000 bytes to file."),
+    ],
+)
+@pytest.mark.parametrize("during", ["download", "writing"])
+def test_a_disk_that_fills_up_partway_leaves_a_moved_3_bit_in_use(monkeypatch, moved_3_bit, capsys, during, error):
+    from breakaway import prepare
+
+    def fills_up(src=None, dst=None):
+        if dst:
+            (dst / "model-00001-of-00007.safetensors").write_text("part")
+        moved_3_bit.full()
+        raise error
+
+    if during == "download":
+        moved_3_bit.download = fills_up
+    monkeypatch.setattr(prepare, "prepare_from", fills_up)
+    assert "the disk filled up: setup needs" in _stays_on_the_3_bit(moved_3_bit, capsys)
+    assert len(moved_3_bit.downloads) == 1
+
+
+def test_the_3_bit_stays_in_use_when_the_disk_is_too_full_to_save_the_choice(monkeypatch, moved_3_bit, capsys):
+    def full(root, bits):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli, "choose_bits", full)
+    cli.main(["--model-dir", str(moved_3_bit.root), "setup", "--bits", "3"])
+    out = capsys.readouterr().out
+    assert "too full to save the choice" in out and f"in use: the 3-bit model in {moved_3_bit.root}" in out
+
+
+def test_other_errors_while_writing_are_not_taken_for_a_full_disk(monkeypatch, moved_3_bit):
+    from breakaway import prepare
+
+    def broken(src, dst):
+        raise RuntimeError("shapes don't match")
+
+    monkeypatch.setattr(prepare, "prepare_from", broken)
+    with pytest.raises(RuntimeError, match="shapes don't match"):
+        cli.main(["--model-dir", str(moved_3_bit.root), "setup"])

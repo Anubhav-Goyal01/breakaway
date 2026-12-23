@@ -7,6 +7,7 @@ Thuul's files are already in that layout and carry no MTP head: they get Unsloth
 """
 
 import argparse
+import errno
 import fcntl
 import json
 import os
@@ -57,6 +58,17 @@ SHARD = re.compile(r"(.*\.ngram_embedding\.)shards\.(\d+)\.(weight|scales|biases
 PLE_LAYER = re.compile(r"model\.layers\.(\d+)\.ple\.")
 
 
+class NoSpace(SystemExit):
+    """Setup stopped because a disk is too full; the code says what it needs."""
+
+
+def disk_full(e: Exception) -> bool:
+    """Whether a write failed for lack of space. MLX and the hub's downloader say so only in a RuntimeError's text."""
+    return getattr(e, "errno", None) == errno.ENOSPC or any(
+        text in str(e) for text in ("No space left", "[write] Unable to write")
+    )
+
+
 def source_dir(source: str, local_only: bool = False, patterns=NEEDED) -> Path | None:
     """The checkpoint folder; with local_only, the cached one if it has every file prepare reads, else None."""
     if Path(source).is_dir():
@@ -77,6 +89,8 @@ def source_dir(source: str, local_only: bool = False, patterns=NEEDED) -> Path |
     try:
         return Path(snapshot_download(source, revision=revision, allow_patterns=patterns))
     except (HfHubHTTPError, OSError) as e:  # OSError: offline, or the connection dropped
+        if disk_full(e):
+            raise
         sys.exit(f"download failed: {e}. Run `breakaway setup` again to resume.")
 
 
@@ -262,6 +276,39 @@ def replaced_files(dst: Path) -> list[Path]:
     return [file for pattern in NEEDED for file in dst.glob(pattern)]
 
 
+def missing_space(source: str, dst: Path, cached: bool) -> str | None:
+    """What setup needs that the disks don't have, and what cut-off downloads take up; None when there is room."""
+    from breakaway.cli import home_relative
+
+    size = DOWNLOAD_BYTES.get(source, DOWNLOAD_BYTES[REPO])
+    fetch = 0 if cached else max(size - finished_bytes(source), 0)
+    # The replaced files go once the download is there, so their space counts for the copy only.
+    copy = max(size - sum(old.lstat().st_size for old in replaced_files(dst)), 0)
+    short = short_of_space(source, dst, fetch, copy)
+    if not short:
+        return None
+    message = "; ".join(short)
+    if not cached and (partial := partial_bytes(source)) >= 1e9:
+        blobs = home_relative(hub_folder(source) / "blobs")
+        message += (
+            f". Downloads that were cut off left {partial / 1e9:.0f} GB that can't be resumed: with no download "
+            f"running, you can delete the .incomplete files in {blobs}"
+        )
+    return message
+
+
+@contextmanager
+def explaining_a_full_disk(source: str, dst: Path):
+    """Stop with what setup still needs when a disk fills up while it downloads or writes."""
+    try:
+        yield
+    except (OSError, RuntimeError) as e:
+        if not disk_full(e):
+            raise
+        needs = missing_space(source, dst, source_dir(source, local_only=True) is not None)
+        raise NoSpace(f"the disk filled up: setup {needs or 'needs more free space'}") from e
+
+
 def refuse_others_files(dst: Path) -> bool:
     """Stop if dst holds model files with no mark that breakaway wrote them: preparing would replace them. True if
     they are what an older version's unfinished setup left."""
@@ -322,37 +369,27 @@ def prepare(dst: Path, source: str = REPO, delete_source: bool = False, head: Pa
     dst.mkdir(parents=True, exist_ok=True)
     src = source_dir(source, local_only=True)
     downloaded = src is None
-    size = DOWNLOAD_BYTES.get(source, DOWNLOAD_BYTES[REPO])
-    fetch = max(size - finished_bytes(source), 0) if downloaded else 0
-    # The replaced files go once the download is there, so their space counts for the copy only.
-    copy = max(size - sum(old.lstat().st_size for old in replaced_files(dst)), 0)
-    if short := short_of_space(source, dst, fetch, copy):
-        message = "; ".join(short)
-        if downloaded and (partial := partial_bytes(source)) >= 1e9:
-            blobs = home_relative(hub_folder(source) / "blobs")
-            message += (
-                f". Downloads that were cut off left {partial / 1e9:.0f} GB that can't be resumed: with no download "
-                f"running, you can delete the .incomplete files in {blobs}"
-            )
-        sys.exit(message)
-    src = src or source_dir(source)
-    as_is = (source in REVISIONS and source != REPO) or (Path(source).is_dir() and converted(src))
-    if as_is:
-        head = head or source_dir(REPO, patterns=HEAD)
-    # Again: the download can take hours, and another program may have put a model in dst since.
-    if refuse_others_files(dst):
-        print(f"replacing what an unfinished setup left in {home_relative(dst)}", flush=True)
-    refuse_to_read_from(dst, [src, head] if as_is else [src])
-    (dst / STARTED).write_text(STARTED_TEXT)
-    for old in replaced_files(dst):
-        old.unlink()
-    (dst / PREPARED).unlink(missing_ok=True)
-    if as_is:
-        prepare_converted(src, dst, head)
-    else:
-        prepare_from(src, dst)
-    (dst / PREPARED).write_text(f"{source} {REVISIONS.get(source, '')}".strip() + "\n")
-    (dst / STARTED).unlink()
+    if needs := missing_space(source, dst, cached=not downloaded):
+        raise NoSpace(needs)
+    with explaining_a_full_disk(source, dst):
+        src = src or source_dir(source)
+        as_is = (source in REVISIONS and source != REPO) or (Path(source).is_dir() and converted(src))
+        if as_is:
+            head = head or source_dir(REPO, patterns=HEAD)
+        # Again: the download can take hours, and another program may have put a model in dst since.
+        if refuse_others_files(dst):
+            print(f"replacing what an unfinished setup left in {home_relative(dst)}", flush=True)
+        refuse_to_read_from(dst, [src, head] if as_is else [src])
+        (dst / STARTED).write_text(STARTED_TEXT)
+        for old in replaced_files(dst):
+            old.unlink()
+        (dst / PREPARED).unlink(missing_ok=True)
+        if as_is:
+            prepare_converted(src, dst, head)
+        else:
+            prepare_from(src, dst)
+        (dst / PREPARED).write_text(f"{source} {REVISIONS.get(source, '')}".strip() + "\n")
+        (dst / STARTED).unlink()
     if delete_source and downloaded:
         from huggingface_hub import scan_cache_dir
 
