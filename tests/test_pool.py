@@ -3,6 +3,7 @@ in memory. The checkpoint is a small one of random quantized weights, so the tes
 
 import json
 import shutil
+import time
 
 import mlx.core as mx
 import numpy as np
@@ -263,6 +264,23 @@ def test_a_truncated_file_stops_the_read(checkpoint, tmp_path):
     with pytest.raises(OSError, match="short read"):
         p.ensure(np.array([3, 4]))
     assert p.slot_of[3] == -1 and len(p.free) == SLOTS
+
+
+def test_a_failed_read_waits_for_the_others(checkpoint, monkeypatch):
+    p, read, ended = pooled(checkpoint)._pools[0], pool._read, []
+    fails = p.source["gate_proj", "weight"][1] + 3 * p.source["gate_proj", "weight"][2]
+
+    def slow(job):
+        if job[1] == fails:
+            raise OSError("no such expert")
+        time.sleep(0.02)
+        read(job)
+        ended.append(job)
+
+    monkeypatch.setattr(pool, "_read", slow)
+    with pytest.raises(OSError, match="no such expert"):
+        p.ensure(np.array([3, 4]))
+    assert len(ended) == 2 * len(p.source) - 1 and len(p.free) == SLOTS
 
 
 def test_the_pool_refuses_what_it_cannot_serve(checkpoint):

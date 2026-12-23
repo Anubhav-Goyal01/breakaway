@@ -111,12 +111,14 @@ class LayerPool:
                 continue
             for key, (fd, offset, stride) in self.source.items():
                 jobs.append((fd, offset + e * stride, self.rows[key][s]))
+        reads = [_READERS.submit(_read, job) for job in jobs]
+        # One row at a time, on this thread while the readers wait on the disk: no temporary to hold.
+        for row, held in copies:
+            row[...] = held
+        wait(reads)  # every one, even after a failure: a slot given back must not still be being written
         try:
-            reads = _READERS.map(_read, jobs)
-            # One row at a time, on this thread while the readers wait on the disk: no temporary to hold.
-            for row, held in copies:
-                row[...] = held
-            list(reads)
+            for r in reads:
+                r.result()
         except OSError:
             self._forget(missing)
             raise
