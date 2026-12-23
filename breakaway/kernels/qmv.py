@@ -21,6 +21,21 @@ inline T bx_silu_mul(T g, T u) {
 """
 
 
+# Value i of consecutive BITS-bit values, low bits first, in 32-bit words; one can start in a word and end in the next.
+UNPACK = """
+template <int BITS>
+inline uint32_t bx_unpack(const thread uint32_t* raw, short i) {
+  const short at = i * BITS;
+  const short sh = at & 31;
+  uint32_t v = raw[at >> 5] >> sh;
+  if (sh + BITS > 32) {
+    v |= raw[(at >> 5) + 1] << (32 - sh);
+  }
+  return v & ((1u << BITS) - 1u);
+}
+"""
+
+
 # load_vector and qdot from mlx/backend/metal/kernels/quantized.h (MLX v0.32.5, MIT,
 # Copyright Apple Inc.), for the bit widths used here (4, 5, 8), unchanged but for
 # the input vector's pointer type (device or threadgroup memory).

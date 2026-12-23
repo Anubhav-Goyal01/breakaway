@@ -15,7 +15,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from breakaway.kernels import block_select, hc_read, moe_fused, moe_sorted, router, sparse_attend, streams
+from breakaway.kernels import block_select, hc_read, hc_up_mix, moe_fused, moe_sorted, router, sparse_attend, streams
 from breakaway.kernels.delta_rule import delta_rule_kernel, delta_rule_steps_kernel
 from breakaway.kernels.deltanet_prep import deltanet_prep, norm_gate
 from breakaway.kernels.deltanet_prep import fits as prep_fits
@@ -948,6 +948,8 @@ class GatedResidual(nn.Module):
         down = self.input_mix_weight_down(normed)
         w = nn.silu(down[..., : self.lowrank] / self.hc)
         inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc) if self.inject else None
+        if fused and on("hyper-kernel") and hc_up_mix.fits(w, normed, self.input_mix_weight_up, self.d):
+            return h, hc_up_mix.up_mix(w, normed, self.input_mix_weight_up, self.d), inject
         gate = self.input_mix_weight_up(w)
         if fused:
             mixed = streams.mix_streams(gate, normed, self.d)

@@ -247,6 +247,29 @@ def test_streams_mix_is_the_separate_ops(rows, compiled):
     assert mx.array_equal(a, b).item(), mx.abs(a.astype(mx.float32) - b.astype(mx.float32)).max()
 
 
+@pytest.mark.parametrize("bits", [6, 8])
+@pytest.mark.parametrize("rows", [65, 200, 2048])
+def test_up_mix_is_the_separate_ops(bits, rows):
+    """The up-projection and the stream mix in one kernel equal quantized_matmul and streams.mix_streams."""
+    from breakaway.kernels import hc_up_mix, indexed_attention
+    from breakaway.kernels.streams import mix_streams
+    from breakaway.nn import QLinear
+
+    if not indexed_attention.is_available("tensor_ops"):
+        pytest.skip("hc_up_mix runs on the tensor units (M5 and later, macOS 26.2+)")
+    mx.random.seed(300 + rows)
+    d = 2048
+    up = QLinear(256, 4 * d, 64, bits)
+    w = (0.2 * mx.random.normal((4 * d, 256))).astype(mx.bfloat16)
+    up.weight, up.scales, up.biases = mx.quantize(w, group_size=64, bits=bits)
+    x = mx.random.normal((1, rows, 256)).astype(mx.bfloat16)
+    normed = mx.random.normal((1, rows, 4 * d)).astype(mx.bfloat16)
+    assert hc_up_mix.fits(x, normed, up, d)
+    a, b = mix_streams(up(x), normed, d), hc_up_mix.up_mix(x, normed, up, d)
+    assert a.dtype == b.dtype and a.shape == b.shape
+    assert mx.array_equal(a, b).item(), (a != b).sum()
+
+
 @pytest.mark.parametrize("rows", [1, 2, 7])
 @pytest.mark.parametrize("ties", [False, True])
 @pytest.mark.parametrize("compiled", [False, True])
