@@ -1221,11 +1221,7 @@ class Qwen4(Runtime, nn.Module):
             np.empty((len(e.ngram_embedding), B, S, e._maps[f][0].shape[1]), dtype=np.uint8)
             for f in ("weight", "scales", "biases")
         ]
-        history = cache.states[li].ple.history
-        if on("early-ngram"):
-            # After keep() it is a slice not computed yet, which fill() would wait for on its own.
-            mx.async_eval(history)
-        jobs.append((tokens, history, e, bufs))
+        jobs.append((tokens, cache.states[li].ple.history, e, bufs))
         # A copy would leave fill() writing buffers the GPU never reads.
         return tuple(mx.from_dlpack(b, copy=False) for b in bufs)
 

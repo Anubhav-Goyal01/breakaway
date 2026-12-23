@@ -7,7 +7,6 @@ import os
 NAMES = {  # name: whether it is on by default
     "copies": False,  # guess tokens copied from the context
     "early-head": True,  # send the draft head's guesses before building their check after a rejected guess
-    "early-ngram": True,  # compute the kept n-gram history before the gather needs it
     "grow": True,  # never hold a cache's old buffers while it grows
     "reply-state": True,  # keep the state after a reply for the next request
     "bits-2-6": True,  # fused kernels for 2-bit and 6-bit weights
