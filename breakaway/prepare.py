@@ -306,7 +306,9 @@ def explaining_a_full_disk(source: str, dst: Path):
         if not disk_full(e):
             raise
         needs = missing_space(source, dst, source_dir(source, local_only=True) is not None)
-        raise NoSpace(f"the disk filled up: setup {needs or 'needs more free space'}") from e
+        if not needs:  # MLX's text covers every failed write, not only a full disk
+            raise
+        raise NoSpace(f"the disk filled up: setup {needs}") from e
 
 
 def refuse_others_files(dst: Path) -> bool:

@@ -1,3 +1,4 @@
+import re
 import sys
 
 import pytest
@@ -1793,12 +1794,13 @@ def test_the_3_bit_stays_in_use_when_the_disk_is_too_full_to_save_the_choice(mon
     assert "too full to save the choice" in out and f"in use: the 3-bit model in {moved_3_bit.root}" in out
 
 
-def test_other_errors_while_writing_are_not_taken_for_a_full_disk(monkeypatch, moved_3_bit):
+@pytest.mark.parametrize("error", ["shapes don't match", "[write] Unable to write 5000 bytes to file."])
+def test_an_error_while_writing_with_room_on_the_disk_is_shown_as_it_is(monkeypatch, moved_3_bit, error):
     from breakaway import prepare
 
     def broken(src, dst):
-        raise RuntimeError("shapes don't match")
+        raise RuntimeError(error)
 
     monkeypatch.setattr(prepare, "prepare_from", broken)
-    with pytest.raises(RuntimeError, match="shapes don't match"):
+    with pytest.raises(RuntimeError, match=re.escape(error)):
         cli.main(["--model-dir", str(moved_3_bit.root), "setup"])
