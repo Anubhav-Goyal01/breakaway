@@ -453,9 +453,25 @@ def test_an_8_bit_cache_keeps_packed_rows_and_about_the_same_logits():
         logits[bits] = mx.concatenate([first, *_feed(model, cache, ids, 7)], axis=1).astype(mx.float32)
         (st,) = _attention_states(cache)
         assert (st.keys.dtype, st.keys.shape[-1]) == ((mx.uint32, 17) if bits else (mx.bfloat16, 64))
-    p, q = (mx.softmax(logits[b], axis=-1) for b in (0, 8))
-    assert (p * (mx.log(p) - mx.log(q))).sum(-1).max().item() < 1e-5
-    assert mx.array_equal(logits[0].argmax(-1), logits[8].argmax(-1)).item()
+    flips = np.flatnonzero(np.array(logits[0].argmax(-1) != logits[8].argmax(-1)))
+    # In float64: a sum of about 248,000 float32 terms has a rounding error of its own.
+    full, packed = (np.array(logits[b][0]).astype(np.float64) for b in (0, 8))
+
+    def log_softmax(x):
+        x = x - x.max(-1, keepdims=True)
+        return x - np.log(np.exp(x).sum(-1, keepdims=True))
+
+    log_p, log_q = log_softmax(full), log_softmax(packed)
+    kl = (np.exp(log_p) * (log_p - log_q)).sum(-1)
+    change = np.abs(full - packed).max(-1)
+
+    def at(i):
+        second, best = np.partition(full[i], -2)[-2:]
+        return f"position {i}: KL {kl[i]:.3e}, largest logit change {change[i]:.3e}, 0-bit margin {best - second:.3e}"
+
+    seen = "\n".join([f"largest KL at {at(kl.argmax())}", f"{len(flips)} different top tokens", *map(at, flips)])
+    assert kl.max() < 1e-5, seen
+    assert not len(flips), seen
 
 
 def test_the_draft_head_keeps_8_bit_rows_and_drafting_changes_no_greedy_token():
