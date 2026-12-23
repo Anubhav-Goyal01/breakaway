@@ -68,7 +68,7 @@ def _one_model(kind: str) -> None:
     if other := _LOADED - {kind}:
         pytest.fail(
             f"{kind} and {other.pop()} in one process: run test_kernels, test_twin, test_host_gather and"
-            " test_load apart from the other model tests"
+            " test_load together, test_quality alone, and the other model tests in a third run"
         )
     _LOADED.add(kind)
 
