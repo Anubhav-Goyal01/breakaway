@@ -7,7 +7,16 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from breakaway.runtime import Runtime, keeping_steps, positional, record_steps, recurrent, ring, window_steps
+from breakaway.runtime import (
+    Runtime,
+    keeping_steps,
+    positional,
+    record_steps,
+    recurrent,
+    replaying_state,
+    ring,
+    window_steps,
+)
 
 
 @dataclass
@@ -312,6 +321,48 @@ def test_keep_first_tokens_of_a_call(compiled, n):
     a = model.forward(TOKENS[:, 9:10], cache)
     b = model.forward(TOKENS[:, 9:10], ref)
     assert mx.allclose(a, b, atol=1e-5).item()
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_keep_replays_a_field_from_its_inputs(compiled, monkeypatch):
+    """A field with a replay, beside one that records its values: keep(n) of one checked call leaves
+    both where n tokens do, also after going back to the call and keeping another count."""
+
+    @dataclass
+    class State(ToyState):
+        total: mx.array | None = recurrent(lambda n, before, x: before + x[:, :n].sum(axis=1))
+        count: mx.array | None = recurrent()  # (1, 1): tokens seen
+
+    class Replayed(Toy):
+        def new_states(self, capacity):
+            (st,) = super().new_states(capacity)
+            return [State(rows=st.rows, total=st.total, count=mx.zeros((1, 1)))]
+
+        def __call__(self, tokens, states, pos, variant=None):
+            st, S = states[0], tokens.shape[1]
+            out = super().__call__(tokens, states, pos, variant)
+            if keeping_steps():
+                assert replaying_state()
+                record_steps(st, "total", (self.embed(tokens),))
+                record_steps(st, "count", st.count + mx.arange(1, S)[:, None, None])
+            st.count = st.count + S
+            return out
+
+    monkeypatch.setattr("breakaway.runtime.on", lambda name: True)
+    model = Replayed(options=ToyOptions(compile_decode=compiled))
+    cache = model.make_cache(32)
+    model.forward(TOKENS[:, :4], cache)
+    model.forward(TOKENS[:, 4:7], cache, keep_steps=True)
+    arrays, position, pending = cache.arrays(), cache.position, cache.pending
+    for n in (2, 1, 3):
+        cache.set_arrays(arrays)
+        cache.position, cache.pending = position, pending
+        model.keep(cache, n)
+        ref = model.make_cache(32)
+        model.forward(TOKENS[:, : 4 + n], ref)
+        assert cache.position == ref.position
+        assert mx.allclose(cache.states[0].total, ref.states[0].total, atol=1e-5).item()
+        assert cache.states[0].count.item() == 4 + n
 
 
 def test_keep_needs_a_kept_call_and_a_valid_count():

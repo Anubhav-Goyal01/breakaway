@@ -934,10 +934,12 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
 @pytest.mark.parametrize("bits", [4, 8])
 def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, monkeypatch):
     """GatedDeltaNet between its projections in one kernel equals the separate kernels bit for
-    bit: output, state, window and steps, stacked or not, with or without past state."""
+    bit: output, state, window and steps, stacked or not, with or without past state. Replaying the
+    first tokens from the recorded inputs gives the steps too."""
     import types
 
     from breakaway import runtime
+    from breakaway.kernels.delta_rule import delta_rule_replay
     from breakaway.models.qwen4 import model as qm
     from breakaway.models.qwen4.cache import DeltaNetState
 
@@ -972,7 +974,7 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
     ]
     mx.eval(layer.parameters(), x, pasts)
 
-    def run(conv, st):
+    def run(conv, st, replaying=False):
         def f(x, conv, st):
             state = DeltaNetState(conv=conv, state=st)
             out = layer(x, state)
@@ -980,12 +982,13 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
             return [out, state.conv, state.state] + [rec[k] for k in sorted(rec)]
 
         f2 = mx.compile(f) if compiled else f
-        token = runtime._KEEPING.set(keep)
+        token, replay_token = runtime._KEEPING.set(keep), runtime._REPLAYING.set(replaying)
         try:
             with runtime.rows_apart(rowwise and S > 1):
                 outs = f2(x, conv, st) if conv is not None else f(x, None, None)
         finally:
             runtime._KEEPING.reset(token)
+            runtime._REPLAYING.reset(replay_token)
         mx.eval(outs)
         return outs
 
@@ -1003,6 +1006,11 @@ def test_deltanet_step_is_the_separate_ops(S, keep, rowwise, compiled, bits, mon
         for a, b in zip(one, sep):
             assert a.dtype == b.dtype and a.shape == b.shape
             assert mx.array_equal(a, b).item(), (a != b).sum()
+        if keep:
+            *same, inputs = run(conv, st, replaying=True)
+            assert all(mx.array_equal(a, b).item() for a, b in zip(same, sep[:-1], strict=True))
+            for n in range(1, S):
+                assert mx.array_equal(delta_rule_replay(n, st, *inputs), sep[-1][n - 1]).item()
 
 
 @pytest.mark.parametrize("bits", [4, 8])

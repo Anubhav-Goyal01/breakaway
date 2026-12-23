@@ -291,6 +291,13 @@ def delta_rule_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32, lanes
     return y, new_state
 
 
+def delta_rule_replay(n: int, state, k, v, decay, beta):
+    """The state after the first n of the tokens that k, v, decay and beta (B, T, ...) hold, from the state before
+    them. The queries only make the output, which nothing reads: k stands in for them."""
+    k, v, decay, beta = (a[:, :n] for a in (k, v, decay, beta))
+    return delta_rule_kernel(k, k, v, decay, beta, state)[1]
+
+
 def delta_rule_steps_kernel(q, k, v, decay, beta, state, state_dtype=mx.float32):
     """delta_rule_kernel for calls (T >= 2) that may keep only their first tokens, on one-token
     calls' layout. Also returns steps (T - 1, B, Hv, Dv, Dk): the state after each token but the
