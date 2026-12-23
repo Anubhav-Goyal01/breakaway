@@ -22,7 +22,6 @@ NAMES = {  # name: whether it is on by default
     "warm-pool": True,  # fill the expert pool from the prompt's own routing
     "pool-guess": False,  # guess ahead when experts are read from the file
     "small-draft-head": False,  # a 4-bit draft lm_head of only the short list's rows on small plans
-    "pool-shrink": False,  # give back expert slots between requests when memory is short
     "sparse-kernels": False,  # score blocks inside the selection kernel and skip padding picks
     "three-guesses": False,  # allow three guesses a round
     "block-verify": True,  # accept or reject a round's guesses as a block

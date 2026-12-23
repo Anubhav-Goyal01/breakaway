@@ -81,8 +81,6 @@ def worker(make_engine, jobs: queue.Queue, ready: dict, eos: set) -> None:
             _run_job(engine, job, eos)
             if on("tools-on-disk"):
                 engine.save_tools()
-            if on("pool-shrink"):
-                engine.model.shrink_experts()
         except Exception as e:  # noqa: BLE001 - _run_job has already ended the job (its finally); keep the worker alive
             print(f"breakaway: worker error after a job ended: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
