@@ -98,7 +98,8 @@ def test_setup_serve_and_claude_refuse_machines_that_cannot_run_the_model(
     if refused:
         with pytest.raises(SystemExit) as e:
             cli.main(["setup"])
-        assert refused in str(e.value.code) and cli.ISSUES in str(e.value.code)
+        assert refused in str(e.value.code) and "bug.yml" not in str(e.value.code)
+        assert "https://github.com/Anubhav-Goyal01/breakaway/discussions" in str(e.value.code)
     else:
         with pytest.raises(pytest.fail.Exception):
             cli.main(["setup"])  # past the check: setup is reached
@@ -854,7 +855,7 @@ def test_doctor_gives_a_report_link_and_a_filing_command_without_the_account_nam
 
 
 def test_doctor_runs_on_a_machine_that_is_refused(monkeypatch, tmp_path, capsys):
-    """A refused machine is pointed at the report: doctor must not need macOS's tools there."""
+    """doctor must not need macOS's tools on a refused machine."""
 
     def no_sysctl(*a, **k):
         raise FileNotFoundError("sysctl")
