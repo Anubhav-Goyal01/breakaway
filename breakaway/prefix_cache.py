@@ -655,7 +655,7 @@ def load_engine(args) -> PrefixCache:
         made_of = [[f.name, (s := f.stat()).st_size, s.st_mtime_ns] for f in files]
         tools = SavedTools(FILE, [__version__, mx.__version__, args.kv_bits, args.expert_slots, made_of])
     parts = [probe, Qwen4MTP(probe)] if mtp else [probe]
-    # The two steps of a depth-2 round are left to the margin; a copy's are large enough to count.
+    # The steps of a round of chained guesses are left to the margin; a copy's are large enough to count.
     steps = COPIED if mtp and copies else 0
     cache = sum(cache_bytes(part, len(lens), rows, snapshots, steps) for part in parts)
     del probe, parts
