@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import mlx.core as mx
 
+from breakaway.kernels.delta_rule import delta_rule_replay
 from breakaway.runtime import positional, recurrent
 
 DEFAULT_PART_MAX_LEN = 8192  # minimum buffer length when a layer allocates on first use
@@ -13,7 +14,7 @@ BLOCK = 4  # the indexer's compress ratio r, positions per block (Qwen4Config.in
 @dataclass
 class DeltaNetState:
     conv: mx.array | None = recurrent()
-    state: mx.array | None = recurrent()  # (B, value_heads, value_dim, key_dim), float32
+    state: mx.array | None = recurrent(delta_rule_replay)  # (B, value_heads, value_dim, key_dim), float32
 
 
 @dataclass
