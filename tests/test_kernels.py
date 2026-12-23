@@ -868,7 +868,7 @@ def test_fused_hc_read_is_the_separate_ops(bits, inject, residual, rows, compile
 
 
 @pytest.mark.parametrize(
-    "S,keep", [(1, False), (2, False), (2, True), (3, False), (3, True)]
+    "S,keep", [(1, False), (2, False), (2, True), (3, False), (3, True), (8, False), (8, True)]
 )  # checking calls have 2+ tokens
 @pytest.mark.parametrize("rowwise", [False, True])
 @pytest.mark.parametrize("compiled", [False, True])
