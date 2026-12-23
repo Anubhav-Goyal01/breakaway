@@ -517,6 +517,18 @@ def test_deltanet_prep_is_the_separate_ops(S, compiled, stacked):
             assert mx.array_equal(a, b).item()
 
 
+def test_dilated_conv_is_mlx_conv1d():
+    from breakaway.kernels.dilated_conv import dilated_conv
+
+    mx.random.seed(3)
+    C = 8192
+    x = (3 * mx.random.normal((1, 2048 + 9, C))).astype(mx.bfloat16)
+    w = (0.5 * mx.random.normal((C, 4, 1))).astype(mx.bfloat16)
+    a, b = mx.conv1d(x, w, dilation=3, groups=C), dilated_conv(x, w, 3)
+    assert a.dtype == b.dtype and a.shape == b.shape
+    assert mx.array_equal(a, b).item(), (a != b).sum()
+
+
 def test_delta_rule_with_wide_q_and_k_is_the_same():
     """q and k stored as float32 by deltanet_prep hold the bfloat16 values, and the delta rule gives the same bits."""
     from breakaway.kernels.delta_rule import delta_rule_kernel

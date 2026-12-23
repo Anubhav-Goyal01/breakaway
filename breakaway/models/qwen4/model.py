@@ -21,6 +21,7 @@ from breakaway.kernels.deltanet_prep import deltanet_prep, norm_gate
 from breakaway.kernels.deltanet_prep import fits as prep_fits
 from breakaway.kernels.deltanet_step import deltanet_step
 from breakaway.kernels.deltanet_step import fits as step_fits
+from breakaway.kernels.dilated_conv import dilated_conv
 from breakaway.kernels.indexed_attention import indexed_attention
 from breakaway.kernels.moe_tail import fits as tail_fits
 from breakaway.kernels.moe_tail import moe_tail
@@ -903,8 +904,11 @@ class PLE(nn.Module):
         st.conv = mx.contiguous(full[:, -self.conv_state_len :])
         if keeping_steps():
             record_steps(st, "conv", window_steps(full, self.conv_state_len))
-        conv = nn.silu(mx.conv1d(full, self.conv1d.weight, dilation=self.dilation, groups=x.shape[-1]))
-        return gated + conv
+        if on("hyper-kernel") and x.shape[1] >= 64:  # a prompt
+            conv = dilated_conv(full, self.conv1d.weight, self.dilation)
+        else:
+            conv = mx.conv1d(full, self.conv1d.weight, dilation=self.dilation, groups=x.shape[-1])
+        return gated + nn.silu(conv)
 
 
 class GatedResidual(nn.Module):
