@@ -401,9 +401,7 @@ def _speculate(
                 # The head guesses nothing this round, but its cache still needs the rows of these tokens.
                 head.forward(ids, head_cache, inputs=(cur.hidden[:, : k + 1],))
             else:
-                # The GPU is idle, so the head's guesses run while the check is built. A round built ahead can't send
-                # them: the mark holds the head's cache, and its write would copy it.
-                nxt = round_(last, cur.hidden[:, : k + 1], ids, keys, on("early-head"))
+                nxt = round_(last, cur.hidden[:, : k + 1], ids, keys)
         cur, copying = nxt, bool(copied)
         cur.fill()
         mx.async_eval(cur.wait)
@@ -482,13 +480,10 @@ def speculative_greedy_stream(
         best = mx.argmax(scores, axis=-1)[:, None]
         return best if ids is None else ids[best]
 
-    def round_(t, pending_h, pending_ids, keys, send=False):
-        """Guess depth chained tokens, then check [t, guesses] in one call: built, not evaluated (send: the guesses are)."""
+    def round_(t, pending_h, pending_ids, keys):
+        """Guess depth chained tokens, then check [t, guesses] in one call: built, not evaluated."""
         d = _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shortlist)
-        tokens = mx.concatenate([t, d], axis=1)
-        if send:
-            mx.async_eval(tokens)
-        return check(tokens, d)
+        return check(mx.concatenate([t, d], axis=1), d)
 
     def copy_round(ids, keys):
         return check(mx.array([ids], dtype=mx.int32), mx.array([ids[1:]], dtype=mx.uint32))
@@ -570,9 +565,8 @@ def speculative_sample_stream(
         key, k_draft, k_check, k_bonus = mx.random.split(key, 4)
         return mx.random.split(k_draft, depth), k_check, k_bonus
 
-    def round_(t, pending_h, pending_ids, keys, send=False):
-        """Draw depth chained guesses, check [t, guesses] in one call, accept or resample each: built, not run
-        (send: the guesses are)."""
+    def round_(t, pending_h, pending_ids, keys):
+        """Draw depth chained guesses, check [t, guesses] in one call, accept or resample each: built, not run."""
         k_draft, *k_check = keys
         qs = []
 
@@ -584,12 +578,9 @@ def speculative_sample_stream(
             return draw_candidate(q_idx, q, k_draft[i])[:, None]
 
         d = _chained_guesses(head, head_cache, pending_ids, pending_h, depth, pick, shortlist)
-        tokens = mx.concatenate([t, d], axis=1)
-        if send:
-            mx.async_eval(tokens)
         q_idx = mx.stack([a for a, _ in qs], axis=1)  # (1, depth, m)
         q = mx.stack([b for _, b in qs], axis=1)
-        return check(tokens, d, None if dense else q_idx, q, k_check)
+        return check(mx.concatenate([t, d], axis=1), d, None if dense else q_idx, q, k_check)
 
     def copy_round(ids, keys):
         """A copied token is a guess drawn with probability 1."""

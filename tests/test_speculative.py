@@ -25,6 +25,7 @@ from breakaway.speculative import (
     draw_candidate,
     probabilities,
 )
+from breakaway.switches import on
 
 from .conftest import kept_arrays
 from .test_ngram import _TINY_DEFAULTS, VOCAB_SIZE
