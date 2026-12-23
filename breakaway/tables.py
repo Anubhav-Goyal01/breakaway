@@ -87,15 +87,12 @@ def drop_cached(entry: dict) -> None:
 _READ_TASKS = 32
 _READERS = ThreadPoolExecutor(_READ_TASKS, thread_name_prefix="table-pages")
 _READ_CAP = 1 << 20
-# A decode step's own threads, so its few reads don't queue behind a prompt's.
-_FEW_TASKS = 16
-_FEW_READERS = ThreadPoolExecutor(_FEW_TASKS, thread_name_prefix="table-rows")
 
 
 class PageReader:
     """Reads, many at once, the pages a row gather will touch that it hasn't read, so the copy doesn't fault them in."""
 
-    MIN_ROWS = 9  # with the pages in memory, a round of reads costs a decode step more than it saves
+    MIN_ROWS = 9  # a decode step's few rows fault in about as fast as a round of reads
     SLOW_COPY = 20e-6  # seconds per gathered position: many times a warm copy, far under a faulting one
 
     def __init__(self, maps: list[tuple[np.memmap, int]]):
@@ -108,8 +105,6 @@ class PageReader:
             first = mm.offset // page
             last = (mm.offset + mm.size - 1) // page
             self._maps.append((mm.filename, mm.offset, mm.shape[1], column, first, np.zeros(last - first + 1, bool)))
-        self.reads_few = False  # read the rows of gathers under MIN_ROWS too: for Macs that can't keep the pages
-        self._fds: dict = {}  # files those reads keep open
         self._ahead: queue.SimpleQueue = queue.SimpleQueue()
         self._generation = 0
         self._thread = None
@@ -161,8 +156,6 @@ class PageReader:
     def read(self, rows: np.ndarray) -> None:
         """Bring in every page holding the rows `rows` (..., tables) names that no earlier call read."""
         if rows[..., 0].size < self.MIN_ROWS:
-            if self.reads_few:
-                self._read_few(rows)
             return
         page, runs = mmap.PAGESIZE, []
         for path, offset, width, column, first, seen in self._maps:
@@ -190,21 +183,6 @@ class PageReader:
             finally:
                 for fd in fds.values():
                     os.close(fd)
-
-    def _read_few(self, rows: np.ndarray) -> None:
-        """Read each row itself, both its pages if it straddles two. Pages read before may be gone: `seen` isn't asked."""
-        reads = []
-        for path, offset, width, column, *_ in self._maps:
-            if path not in self._fds:
-                self._fds[path] = os.open(path, os.O_RDONLY)
-            for row in rows[..., column].reshape(-1).tolist():
-                reads.append((self._fds[path], width, offset + row * width))
-
-        def read_share(i):
-            for fd, n, offset in reads[i::_FEW_TASKS]:
-                _pread_quietly(fd, n, offset)
-
-        list(_FEW_READERS.map(read_share, range(min(_FEW_TASKS, len(reads)))))
 
 
 def _pread_quietly(fd: int, n: int, offset: int) -> None:

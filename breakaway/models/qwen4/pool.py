@@ -245,10 +245,6 @@ def attach(model, path: Path, weights: dict) -> dict:
         pool.serve(experts, PooledExperts)
         pools.append(pool)
     object.__setattr__(model, "_pools", pools)
-    if on("parallel-pages"):
-        # Where the experts don't fit, the tables' pages don't stay in memory either.
-        for li in model._host_layers:
-            model.model.layers[li].ple.ple_embedding._pages.reads_few = True
     slots = {
         f"model.layers.{pool.li}.mlp.switch_mlp.{part}.{f}": pool.arrays[part, f]
         for pool in pools

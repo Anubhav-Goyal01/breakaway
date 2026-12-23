@@ -157,23 +157,6 @@ def test_page_reader_reads_each_needed_page_once(tmp_path, monkeypatch):
         PageReader([(np.memmap(path, dtype=np.uint8, mode="r", shape=(2, page + 1)), 0)])
 
 
-def test_a_decode_steps_rows_are_read_whole_every_time_when_asked(tmp_path, monkeypatch):
-    """Every byte of each row, so a row that straddles two pages brings in both; again on the next call, since
-    the pages may have been evicted."""
-    path = tmp_path / "t.bin"
-    path.write_bytes(bytes(3 + 64 * 4096 + 4 * 4096))
-    wide = np.memmap(path, dtype=np.uint8, mode="r", offset=3, shape=(4096, 64))
-    narrow = np.memmap(path, dtype=np.uint8, mode="r", offset=3 + 64 * 4096, shape=(4096, 4))
-    reads = []
-    monkeypatch.setattr(tables, "_pread_quietly", lambda fd, n, off: reads.append((off, n)))
-    reader = PageReader([(wide, 0), (narrow, 1)])
-    reader.reads_few = True
-    for _ in range(2):
-        reads.clear()
-        reader.read(np.array([[[255, 7]]]))
-        assert sorted(reads) == [(3 + 255 * 64, 64), (3 + 64 * 4096 + 7 * 4, 4)]
-
-
 def test_page_reads_ahead_drop_stale_blocks(tmp_path, monkeypatch):
     """Blocks queued for reading ahead are read in order on one thread; a newer request, or the
     request's cancel event, drops the ones not yet read."""
