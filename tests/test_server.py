@@ -445,6 +445,7 @@ def server(qwen4, head, qwen4_path):
         verbose=False,
         think_budget=0,
         after_tool_think_budget=0,
+        no_summary_thinking=False,
         default_effort=None,
         api_key=None,
         copy_drafts=False,
@@ -1822,6 +1823,7 @@ def _fake_server(qwen4_path, engine, log=None):
         verbose=False,
         think_budget=0,
         after_tool_think_budget=0,
+        no_summary_thinking=False,
         default_effort=None,
         api_key=None,
         copy_drafts=False,
@@ -1985,6 +1987,7 @@ def test_a_request_is_served_with_the_budget_of_its_kind(monkeypatch, tmp_path):
         verbose=False,
         think_budget=2048,
         after_tool_think_budget=512,
+        no_summary_thinking=False,
         default_effort=None,
         api_key=None,
         copy_drafts=False,
@@ -2126,6 +2129,87 @@ def test_the_after_tool_budget_is_off_unless_asked_for(monkeypatch):
             server.main(["models/none", "--port", "0", *given])
     assert [a.after_tool_think_budget for a in parsed] == [0, 0] and parsed[1].think_budget == 0
     assert server.ServerConfig().after_tool_think_budget == 0
+
+
+SUMMARY_ASK = "CRITICAL: Respond with TEXT ONLY.\n\nPut what was done so far in a <summary> block."
+
+
+def test_only_a_request_that_ends_with_the_summary_instructions_asks_for_a_summary():
+    from breakaway.server import asks_for_summary
+
+    result = {"type": "tool_result", "tool_use_id": "t", "content": SUMMARY_ASK}
+    text = lambda s: {"type": "text", "text": s}
+    user = lambda content: {"role": "user", "content": content}
+    reply = {"role": "assistant", "content": "ok"}
+    for content in (SUMMARY_ASK, [text(SUMMARY_ASK)], [result, text(SUMMARY_ASK)]):
+        assert asks_for_summary([user("hi"), reply, user(content)])
+    for content in (
+        "summarize the conversation",
+        "Why does it say " + SUMMARY_ASK,
+        "CRITICAL: Respond with TEXT ONLY.",
+        [result],
+        [text(SUMMARY_ASK), text("now add a test")],
+        [text(SUMMARY_ASK), result],
+        [],
+    ):
+        assert not asks_for_summary([reply, user(content)])
+    assert not asks_for_summary([user(SUMMARY_ASK), reply, user("go on")])
+    assert not asks_for_summary([user("hi"), {"role": "system", "content": SUMMARY_ASK}])
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_a_summary_request_starts_after_closed_thinking_when_asked_to(chat, on):
+    """The prompt and the text to copy from only gain "</think>" at their ends; every other request is unchanged."""
+    from types import SimpleNamespace
+
+    from breakaway.server import Server, ServerConfig
+
+    jobs = []
+
+    def put(job):
+        jobs.append(job)
+        job.events.put(("error", RuntimeError("no model here")))
+
+    config = ServerConfig(copy_drafts=True, think_budget=64, no_summary_thinking=on)
+    srv = Server(("127.0.0.1", 0), config, chat, SimpleNamespace(put=put))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    call = {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}
+    result = {"type": "tool_result", "tool_use_id": "t", "content": "1\tx = 1\n2\ty = 2"}
+    requests = [
+        (ask, thinking)
+        for thinking in ({"type": "adaptive"}, {"type": "disabled"})
+        for ask in (SUMMARY_ASK, "now add a test")
+    ]
+    try:
+        for ask, thinking in requests:
+            messages = [{"role": "user", "content": "look at a.py"}, call]
+            messages.append({"role": "user", "content": [result, {"type": "text", "text": ask}]})
+            body = {"max_tokens": 8, "messages": messages, "thinking": thinking, "output_config": {"effort": "low"}}
+            with pytest.raises(urllib.error.HTTPError):
+                _post(f"http://127.0.0.1:{srv.server_address[1]}/v1/messages", body)
+            plain, options = to_chat(body)
+            want = chat.encode(plain, **options)
+            closed = on and ask == SUMMARY_ASK and thinking["type"] == "adaptive"
+            job, end = jobs[-1], [chat.special["</think>"]] if closed else []
+            assert job.ids == want + end
+            assert job.copy_from[-10:] == job.ids[-10:] and job.copy_from != job.ids
+            assert job.ids[job.turn_end - 1] == chat.special["<|im_start|>"]
+            assert job.think_budget == (64 if thinking["type"] == "adaptive" and not closed else None)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_thinking_in_summaries_is_left_on_unless_asked_for(monkeypatch):
+    from breakaway import server
+
+    parsed = []
+    monkeypatch.setattr(server, "serve", lambda args: parsed.append(args) or sys.exit())
+    for given in ([], ["--no-summary-thinking"]):
+        with pytest.raises(SystemExit):
+            server.main(["models/none", "--port", "0", *given])
+    assert [a.no_summary_thinking for a in parsed] == [False, True]
+    assert not server.ServerConfig().no_summary_thinking
 
 
 @pytest.mark.parametrize("flag", ["--think-budget", "--after-tool-think-budget"])

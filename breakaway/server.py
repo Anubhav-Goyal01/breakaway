@@ -387,20 +387,24 @@ class Handler(BaseHTTPRequestHandler):
         after_tool = answers_tool_calls(body["messages"])
         runs = {}
         ids = self._encode(chat, options, runs)
+        thinking, close = ids[-1] == chat_format.special.get("<think>"), []
+        if thinking and self.server.config.no_summary_thinking and asks_for_summary(body["messages"]):
+            # The template's own switch would also change the prompt's first line, and nothing cached would match.
+            thinking, close = False, [chat_format.special["</think>"]]
+            ids += close
         self.stats.update(
             model=body.get("model"),
             prompt=len(ids),
             max_tokens=max_tokens,
             stream=bool(body.get("stream")),
             tools=len(options.get("tools") or []),
-            thinking=options.get("enable_thinking"),
+            thinking=False if close else options.get("enable_thinking"),
         )
         room = self.server.config.max_len - len(ids) - 2  # a speculative round may feed two tokens past the last
         if room < 1:
             # The Anthropic API's wording: Claude Code recognizes it and compacts.
             raise RequestError(f"prompt is too long: {len(ids) + 2} tokens > {self.server.config.max_len} maximum")
         n = min(max_tokens, room)
-        thinking = ids[-1] == chat_format.special.get("<think>")
         budget = self._think_budget(budget, after_tool)
         sampling = Sampling(temperature, top_k, top_p) if temperature > 0 else None
         job = Job(ids, n, sampling, secrets.randbits(31))
@@ -419,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         if self.server.config.copy_drafts:
             plain = without_line_numbers(chat)
-            job.copy_from = self._encode(plain, options, runs) if plain != chat else None
+            job.copy_from = self._encode(plain, options, runs) + close if plain != chat else None
         self.stats.update(think_budget=job.think_budget, after_tool=after_tool)
         self.server.jobs.put(job)
         asm = Assembler(
@@ -594,6 +598,20 @@ def answers_tool_calls(messages: list[dict]) -> bool:
     return bool(sent) and all(alone)
 
 
+def asks_for_summary(messages: list[dict]) -> bool:
+    """Whether this is Claude Code compacting: the last text sent opens with its instructions for a summary."""
+    last = messages[-1]
+    content = last["content"]
+    if isinstance(content, list):
+        content = content[-1].get("text") if content else None
+    return (
+        last["role"] == "user"
+        and isinstance(content, str)
+        and content.startswith("CRITICAL: Respond with TEXT ONLY")
+        and "<summary>" in content
+    )
+
+
 def stuck_on_unreadable(messages: list[dict]) -> bool:
     """Whether the last two replies each made a call that couldn't be read and each got its tool result: the turn then
     ends as text, so a model stuck on one call doesn't use up the client's steps. A user message with no tool result
@@ -622,6 +640,7 @@ class ServerConfig:
     verbose: bool = False
     think_budget: int = 0  # 0: no budget
     after_tool_think_budget: int = 0  # 0: think_budget
+    no_summary_thinking: bool = False
     default_effort: str | None = None
     api_key: str | None = None
     copy_drafts: bool = False
@@ -654,6 +673,7 @@ def serve(args, make_engine=None) -> Server:
         verbose=args.verbose,
         think_budget=args.think_budget,
         after_tool_think_budget=args.after_tool_think_budget,
+        no_summary_thinking=args.no_summary_thinking,
         default_effort=args.default_effort,
         api_key=args.api_key,
         copy_drafts=args.copy_drafts and args.mtp is not None and not args.expert_slots,
@@ -777,6 +797,11 @@ def main(argv=None, from_cli: bool = False):
         default=0,
         help="the thinking budget for requests with only tool results since the last reply "
         "(0: --think-budget for those too)",
+    )
+    p.add_argument(
+        "--no-summary-thinking",
+        action="store_true",
+        help="answer Claude Code's requests for a summary of the conversation (compaction) without thinking first",
     )
     p.add_argument(
         "--route-after",
