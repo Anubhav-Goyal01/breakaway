@@ -43,7 +43,7 @@ close your other apps first.
 The memory column comes from the 48 GB Mac, and not the same way for every row. For 48 GB it is what
 macOS counts for the server on a 32K-token prompt. For 24 and 32 GB it is the GPU memory in use at
 its peak on a prompt that fills the context. For 16 GB it is that peak on a 63,529-token prompt in an earlier
-version, plus what this version added in a second test. For 36 GB it is an estimate from an earlier
+version, plus what 0.1.8 added in a second test. For 36 GB it is an estimate from an earlier
 session.
 
 The setups below 48 GB were tested on a 48 GB Mac. For 24 and 32 GB, the memory was measured against
@@ -274,7 +274,7 @@ rm ~/.breakaway/tools.cache
 <summary>All the numbers, and how they were measured</summary>
 
 Measured on 16 December 2026 with breakaway 0.1.0, on an M5 Pro with 48 GB, macOS 27.2. These numbers
-haven't been measured again for 0.1.8. Each engine ran through its own server with thinking off, on a
+haven't been measured again for 0.1.9. Each engine ran through its own server with thinking off, on a
 prompt that asks for a summary of a long text, about 2,650 and 32,560 tokens long, writing up to 500
 tokens. Agent work with thinking on wasn't timed this way. The engines took turns, with a 20-second rest
 before each request, after a warm-up round that isn't counted.
