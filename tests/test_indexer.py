@@ -13,8 +13,8 @@ HEADS, DIM, PAST, S = 4, 64, 6144, 2048
 BLOCKS = (PAST + S) // 4
 
 
-def _indexer_call(use_kernels=False):
-    c = Qwen4Config(**{**_TINY_DEFAULTS, "indexer_n_heads": HEADS, "indexer_head_dim": DIM})
+def _indexer_call(use_kernels=False, bits=4):
+    c = Qwen4Config(**{**_TINY_DEFAULTS, "indexer_n_heads": HEADS, "indexer_head_dim": DIM, "bits": bits})
     ix = qwen4_model.Indexer(c, use_kernels=use_kernels)
     mx.random.seed(0)
     st = AttentionState(
@@ -30,9 +30,10 @@ ON_GPU = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="the block cho
 
 
 @pytest.mark.parametrize("use_kernels", [False, pytest.param(True, marks=ON_GPU)])
-def test_a_long_prompt_scores_its_blocks_a_few_rows_at_a_time(use_kernels):
+def test_a_long_prompt_scores_its_blocks_a_few_rows_at_a_time(monkeypatch, use_kernels):
     """A 2,048-token piece 8,192 tokens in: all its scores at once are heads x rows x blocks in
-    float32, 64 MB here and gigabytes in a long context. The rows are scored in parts."""
+    float32, 64 MB here and gigabytes in a long context. Without whole-chunk-scores the rows are scored in parts."""
+    monkeypatch.setattr(qwen4_model, "on", lambda name: False)
     call = _indexer_call(use_kernels)
     full = 4 * HEADS * S * (PAST + S) // 4
     mx.reset_peak_memory()
@@ -46,6 +47,7 @@ def test_a_long_prompt_scores_its_blocks_a_few_rows_at_a_time(use_kernels):
     "use_kernels, rows", [(False, None), pytest.param(True, 257, marks=ON_GPU), pytest.param(True, 2047, marks=ON_GPU)]
 )
 def test_scoring_in_parts_picks_the_same_blocks(monkeypatch, use_kernels, rows):
+    monkeypatch.setattr(qwen4_model, "on", lambda name: False)
     call = _indexer_call(use_kernels)
     monkeypatch.setattr(qwen4_model, "SCORE_ROWS", rows or qwen4_model.SCORE_ROWS)
     parts = call()
@@ -56,17 +58,22 @@ def test_scoring_in_parts_picks_the_same_blocks(monkeypatch, use_kernels, rows):
 
 @pytest.mark.parametrize("use_kernels", [False, pytest.param(True, marks=ON_GPU)])
 @pytest.mark.parametrize(
-    "memory_gb, cap, parts",
+    "bits, memory_gb, cap, parts",
     [
-        (48, 4 * HEADS * S * BLOCKS, [S]),
-        (48, 4 * HEADS * S * BLOCKS - 1, [256] * 8),
-        (36, 4 * HEADS * S * BLOCKS, [256] * 8),
+        (4, 48, 4 * HEADS * S * BLOCKS, [S]),
+        (4, 48, 4 * HEADS * S * BLOCKS - 1, [256] * 8),
+        (4, 36, 4 * HEADS * S * BLOCKS, [256] * 8),
+        (3, 48, 4 * HEADS * S * BLOCKS, [256] * 8),
+        (2, 48, 4 * HEADS * S * BLOCKS, [256] * 8),
     ],
 )
-def test_whole_chunk_scores_keep_to_the_memory_cap(monkeypatch, use_kernels, memory_gb, cap, parts):
-    """The whole chunk if its scores fit the cap, 256 rows at a time if not; one part is left lazy, same picks."""
-    call = _indexer_call(use_kernels)
-    want = call()
+def test_whole_chunk_scores_keep_to_the_memory_cap(monkeypatch, use_kernels, bits, memory_gb, cap, parts):
+    """The whole chunk if its scores fit the cap and the model is the 4-bit one, 256 rows at a time if not; one part
+    is left lazy, same picks."""
+    call = _indexer_call(use_kernels, bits)
+    with monkeypatch.context() as m:
+        m.setattr(qwen4_model, "on", lambda name: False)
+        want = call()
     scored, waits = [], []
     info, scores, evaluate = mx.device_info(), qwen4_model.Indexer._block_scores, mx.eval
 

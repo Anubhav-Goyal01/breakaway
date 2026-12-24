@@ -83,6 +83,10 @@ FULL_CHUNK = 2048
 SCORE_BYTES = 512 << 20
 
 
+# whole-chunk-scores, mlx-delta and dense-a8 were measured on the model with these default bits; others don't use them.
+MEASURED_BITS = 4
+
+
 def _score_rows(n_heads: int, n_rows: int, n_blocks: int) -> int:
     """How many of a call's n_rows the indexer scores at once."""
     if not on("whole-chunk-scores") or mx.device_info().get("memory_size", 0) < 48 << 30:
@@ -106,7 +110,8 @@ def _stacked_product(module, name: str, x: mx.array, like):
 
 def _separate_products(module, x: mx.array, layers: list) -> list[mx.array]:
     """x times each layer's weights; on INT8 codes of x where module.a8 is set and dense_a8 fits."""
-    if module.a8 and not one_row_at_a_time() and dense_a8.fits(x, layers):
+    measured = module.a8 and module.use_kernels and module.bits == MEASURED_BITS
+    if measured and not one_row_at_a_time() and dense_a8.fits(x, layers):
         return dense_a8.products(x, layers)
     return [layer(x) for layer in layers]
 
@@ -138,6 +143,7 @@ class GatedDeltaNet(nn.Module):
         self.key_dim, self.conv_dim = key_dim, conv_dim
         self.kernel = c.linear_conv_kernel_dim
         self.gate_act = mx.sigmoid if c.output_gate_type == "sigmoid" else nn.silu
+        self.bits = c.bits
 
     def stack_groups(self):
         """qkv, z, b and a read the same input, so they share one stacked buffer."""
@@ -233,6 +239,7 @@ class GatedDeltaNet(nn.Module):
             rule = delta_rule_kernel if self.use_kernels else delta_rule
             if (
                 on("mlx-delta")
+                and self.bits == MEASURED_BITS
                 and self.use_kernels
                 and S >= MLX_DELTA_ROWS
                 and (self.n_k, self.n_v, self.dk, self.dv) == MLX_DELTA_SHAPE
@@ -302,6 +309,7 @@ class Indexer(nn.Module):
         if self.r != BLOCK:
             raise ValueError(f"indexer_compress_ratio {self.r}: the cache keeps one block key per {BLOCK} positions")
         self.rope_dims, self.theta = int(c.head_dim * c.partial_rotary_factor), c.rope_theta
+        self.bits = c.bits
 
     rope = _rope
 
@@ -348,7 +356,7 @@ class Indexer(nn.Module):
         cols = mx.arange(n_blocks)
         # The scores are heads x rows x blocks in float32, so a long prompt scores them in parts.
         picks = []
-        rows = _score_rows(self.n_heads, S, n_blocks)
+        rows = _score_rows(self.n_heads, S, n_blocks) if self.bits == MEASURED_BITS else SCORE_ROWS
         for i in range(0, S, rows):
             j = min(i + rows, S)
             scores = self._block_scores(q[:, :, i:j], block_keys)
@@ -471,7 +479,7 @@ class Attention(nn.Module):
         super().__init__()
         if kv_bits not in (0, 8):
             raise ValueError(f"kv_bits {kv_bits}: 0 (bfloat16) or 8")
-        self.use_kernels, self.kv_bits = use_kernels, kv_bits
+        self.use_kernels, self.kv_bits, self.bits = use_kernels, kv_bits, c.bits
         q = (c.group_size, c.bits)
         # q_proj also carries the output gate, hence the factor 2.
         self.q_proj = QLinear(c.hidden_size, 2 * c.num_attention_heads * c.head_dim, *q)

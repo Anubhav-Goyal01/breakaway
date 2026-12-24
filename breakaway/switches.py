@@ -7,9 +7,9 @@ import os
 NAMES = {  # name: whether it is on by default
     "park": True,  # park idle conversations on disk (one slot only)
     "tools-on-disk": True,  # save the end-of-tools snapshot on disk
-    "whole-chunk-scores": False,  # score a prompt chunk's blocks in one go where memory allows (48 GB and up)
-    "mlx-delta": False,  # run a prompt chunk's linear attention on MLX's own kernel (M5 and later)
-    "dense-a8": False,  # read prompts with both attentions' inputs in INT8 (M5); changes the output slightly
+    "whole-chunk-scores": True,  # score a prompt chunk's blocks in one go (4-bit model, 48 GB and up)
+    "mlx-delta": False,  # run a prompt chunk's linear attention on MLX's own kernel (4-bit model, M5 and later)
+    "dense-a8": False,  # read prompts with both attentions' inputs in INT8 (4-bit model, M5 and later)
     "join-reads": False,  # read experts that are neighbours in the model file together
 }
 

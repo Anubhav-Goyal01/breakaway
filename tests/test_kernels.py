@@ -41,9 +41,11 @@ def test_delta_rule_kernel_matches_plain_ops():
 
 
 @pytest.mark.parametrize("layer", [0, 1, 20])
-def test_deltanet_kernel_vs_reference_kernel(pair, capture, layer):
+def test_deltanet_kernel_vs_reference_kernel(pair, capture, layer, monkeypatch):
     from breakaway.models.qwen4.cache import DeltaNetState
+    from breakaway.models.qwen4.model import GatedDeltaNet
 
+    monkeypatch.setattr(GatedDeltaNet, "a8", False)  # INT8 inputs round more than these limits allow
     ref, ours, _ = pair
     lim = limit("deltanet")
     ref_layer = ref.model.layers[layer].linear_attn
@@ -157,8 +159,11 @@ def test_mlx_delta_kernel_is_close_to_ours(T):
         assert_close(theirs, ours, f"state, call {call}")
 
 
-@pytest.mark.parametrize("T, switched, mlx", [(128, True, True), (127, True, False), (128, False, False)])
-def test_only_prompt_chunks_use_mlx_delta(monkeypatch, T, switched, mlx):
+@pytest.mark.parametrize(
+    "bits, T, switched, mlx",
+    [(4, 128, True, True), (4, 127, True, False), (4, 128, False, False), (3, 128, True, False), (2, 128, True, False)],
+)
+def test_only_the_4bit_models_prompt_chunks_use_mlx_delta(monkeypatch, bits, T, switched, mlx):
     from breakaway.models.qwen4 import model as qwen4_model
     from breakaway.models.qwen4.cache import DeltaNetState
     from breakaway.models.qwen4.config import Qwen4Config
@@ -167,7 +172,7 @@ def test_only_prompt_chunks_use_mlx_delta(monkeypatch, T, switched, mlx):
 
     _tensor_ops_or_skip()
     heads = dict(linear_num_key_heads=16, linear_num_value_heads=32, linear_key_head_dim=128, linear_value_head_dim=128)
-    layer = qwen4_model.GatedDeltaNet(Qwen4Config(**{**_TINY_DEFAULTS, **heads}))
+    layer = qwen4_model.GatedDeltaNet(Qwen4Config(**{**_TINY_DEFAULTS, **heads, "bits": bits}))
     used, theirs, ours = [], mx.fast.gated_delta_update, qwen4_model.delta_rule_kernel
     monkeypatch.setattr(qwen4_model, "on", lambda name: switched and name == "mlx-delta")
     monkeypatch.setattr(mx.fast, "gated_delta_update", lambda *a: used.append(True) or theirs(*a))
@@ -926,42 +931,57 @@ def test_dense_a8_leaves_other_calls_alone():
         assert not dense_a8.fits(x, [layer, other])
 
 
-@pytest.mark.parametrize("T, switched, taken", [(128, True, [4, 3]), (127, True, []), (128, False, [])])
-def test_dense_a8_runs_only_when_switched_on(T, switched, taken, monkeypatch):
+@pytest.mark.parametrize(
+    "bits, use_kernels, T, switched, taken",
+    [
+        (4, True, 128, True, [4, 3]),
+        (4, True, 127, True, []),
+        (4, True, 128, False, []),
+        (4, False, 128, True, []),
+        (3, True, 128, True, []),
+        (2, True, 128, True, []),
+    ],
+)
+def test_dense_a8_runs_only_on_the_4bit_models_prompt_chunks(bits, use_kernels, T, switched, taken, monkeypatch):
     """With the switch on, a prompt chunk's four DeltaNet input projections and the attention's q, k and v take
-    dense_a8, and the indexer's projection does not; shorter calls and the default, off, do not use it."""
+    dense_a8, and the indexer's projection does not; shorter calls, plain ops and other models do not use it."""
     from breakaway.kernels import dense_a8
     from breakaway.models.qwen4 import model as qwen4_model
     from breakaway.models.qwen4.cache import DeltaNetState
     from breakaway.models.qwen4.config import Qwen4Config
-    from breakaway.switches import NAMES
 
     from .test_ngram import _TINY_DEFAULTS
 
     _tensor_ops_or_skip()
-    assert NAMES["dense-a8"] is False
     heads = dict(linear_num_key_heads=16, linear_num_value_heads=32, linear_key_head_dim=128, linear_value_head_dim=128)
     c = Qwen4Config(**{**_TINY_DEFAULTS, **heads, "bits": 8})
     calls, products = [], dense_a8.products
     monkeypatch.setattr(dense_a8, "products", lambda x, layers: calls.append(len(layers)) or products(x, layers))
     x = mx.zeros((1, T, 64), dtype=mx.bfloat16)
-    for kind in (qwen4_model.GatedDeltaNet, qwen4_model.Attention):
-        monkeypatch.setattr(kind, "a8", switched)
-    y = qwen4_model.GatedDeltaNet(c)(x, DeltaNetState())
-    q, k, v, qk = qwen4_model.Attention(c)._projections(x)
+    delta, attention = (kind(c, use_kernels) for kind in (qwen4_model.GatedDeltaNet, qwen4_model.Attention))
+    for layer in (delta, attention):
+        monkeypatch.setattr(type(layer), "a8", switched)
+        layer.bits = bits  # the model's default; the 4-bit files keep these projections in 8 bits
+    y = delta(x, DeltaNetState())
+    q, k, v, qk = attention._projections(x)
     mx.eval(y, q, k, v)
     assert calls == taken
     assert y.shape == x.shape and (q.shape[-1], k.shape[-1], v.shape[-1], qk) == (256, 64, 64, None)
 
 
-def test_dense_a8_leaves_the_draft_layer_alone(monkeypatch):
+def test_the_draft_layer_follows_the_main_models_switches(monkeypatch):
+    from dataclasses import replace
+
     from breakaway.models.qwen4.model import Attention
     from breakaway.models.qwen4.mtp import Qwen4MTP
 
     from .test_speculative import _random_tiny
 
     monkeypatch.setattr(Attention, "a8", True)
-    assert not Qwen4MTP(_random_tiny()).layers[0].self_attn.a8
+    main = _random_tiny()
+    assert not Qwen4MTP(main).layers[0].self_attn.a8
+    main.config = replace(main.config, bits=3)
+    assert Qwen4MTP(main).layers[0].self_attn.indexer.bits == 3  # the head is in 4 bits beside every model
 
 
 def test_fused_moe_leaves_batched_calls_alone(monkeypatch):
